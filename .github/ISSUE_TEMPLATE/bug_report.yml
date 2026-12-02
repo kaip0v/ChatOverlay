@@ -1,0 +1,52 @@
+name: Сообщить об ошибке
+description: Если чат не появляется, вылетает или работает неправильно
+title: "[Баг]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Версия ChatOverlay
+      description: Указана в заголовке окна настроек (⚙) или при наведении на значок в трее.
+      placeholder: "например, v0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Версия Windows
+      options:
+        - Windows 11
+        - Windows 10
+        - Другая
+    validations:
+      required: true
+
+  - type: dropdown
+    id: client_type
+    attributes:
+      label: Как запущен Roblox
+      options:
+        - Обычный клиент (с сайта roblox.com)
+        - Microsoft Store (UWP)
+        - Не знаю
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Что пошло не так
+      description: Опишите проблему простыми словами и по возможности шаги, как её повторить.
+      placeholder: "Запустил оверлей, открыл игру, нажал / ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Скриншот или лог (необязательно)
+      description: Сюда можно перетащить скриншот или приложить содержимое, которое открывается по кнопке «Лог» в настройках.
+    validations:
+      required: false

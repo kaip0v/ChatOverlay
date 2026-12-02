@@ -1,0 +1,21 @@
+name: Предложить идею или улучшение
+description: Новая функция, удобство интерфейса или доработка чата
+title: "[Идея]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Что хочется добавить или улучшить
+      description: Опишите идею и как она должна работать в игре.
+      placeholder: "Было бы удобно, если бы..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: reason
+    attributes:
+      label: Почему это полезно (необязательно)
+      placeholder: "Поможет быстрее..."
+    validations:
+      required: false
