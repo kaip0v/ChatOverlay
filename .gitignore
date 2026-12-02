@@ -1,0 +1,48 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Environment and secrets
+.env
+.env.*
+.endpoints.env
+.admin.key
+.build_code.key
+.release_signing.key
+.release_signing.pub
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Internal planning, ops docs & E2E screenshot artifacts
+info.txt
+Job.md
+ARCHITECTURE_AND_PLAN.md
+RELEASE_PLAYBOOK.md
+tests/e2e/artifacts/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.log
+/dist/
+
+# SQLite databases & journals
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/data/
+
+# Self-update & runtime artifacts
+*.old
+*.new.exe
+ChatOverlay.exe
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

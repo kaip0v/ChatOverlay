@@ -1,0 +1,729 @@
+use crate::config::{
+    clear_session_credentials_for, embedded_build_code, embedded_update_pubkey,
+    save_session_credentials_for,
+};
+use crate::updater::{
+    apply_self_update_and_relaunch, check_latest_manifest, download_and_verify_update,
+};
+use chatoverlay_shared::{
+    decode_server_packet, encode_client_packet, AdminBanRequest, AdminReportView, ApiErrorResponse,
+    AuthResponse, AutoAuthRequest, ChatMessage, ClientPacket, RefreshRequest, ServerPacket,
+    UpdateManifest, UserSummary, PROTOCOL_VERSION,
+};
+use futures_util::{SinkExt, StreamExt};
+use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+fn client_build_code() -> String {
+    embedded_build_code()
+}
+
+#[derive(Debug)]
+pub enum NetCommand {
+    RefreshSession {
+        refresh_token: String,
+    },
+    AutoAuth {
+        device_key: String,
+        game_user_id: Option<String>,
+        game_username: Option<String>,
+        display_name: Option<String>,
+    },
+    UpdateGameIdentity {
+        game_user_id: Option<String>,
+        game_username: Option<String>,
+        display_name: Option<String>,
+    },
+    SubscribeRoom {
+        room_id: String,
+    },
+    UnsubscribeRoom {
+        room_id: String,
+    },
+    SendMessage {
+        room_id: String,
+        text: String,
+        client_nonce: Option<String>,
+    },
+    ReportMessage {
+        room_id: String,
+        message_id: String,
+        reason: String,
+    },
+    SetActiveBadge {
+        badge_id: Option<String>,
+    },
+    SetHideVerification {
+        hide: bool,
+    },
+    FetchReports,
+    AdminBan(AdminBanRequest),
+    DismissReport(String),
+    CheckForUpdate,
+    InstallUpdate(UpdateManifest),
+}
+
+#[derive(Debug, Clone)]
+pub enum NetEvent {
+    Authenticated {
+        user: UserSummary,
+        is_admin: bool,
+    },
+    LoggedOut,
+    WsConnected,
+    WsDisconnected,
+    RoomHistory {
+        room_id: String,
+        messages: Vec<ChatMessage>,
+    },
+    MessageCreate {
+        message: ChatMessage,
+    },
+    UserUpdated {
+        user: UserSummary,
+    },
+    DmIncoming {
+        room_id: String,
+        peer: UserSummary,
+        message: ChatMessage,
+    },
+    RoomOnlineCount {
+        room_id: String,
+        count: u32,
+    },
+    PurgeUserMessages {
+        user_ids: Vec<String>,
+        external_user_id: Option<String>,
+    },
+    AdminReports(Vec<AdminReportView>),
+    UpdateAvailable(UpdateManifest),
+    UpdateUpToDate,
+    UpdateProgress(String),
+    UpdateError(String),
+    VersionUnsupported,
+    Notice(String),
+    Error(String),
+}
+
+pub struct NetHandle {
+    cmd_tx: mpsc::UnboundedSender<NetCommand>,
+    evt_rx: std_mpsc::Receiver<NetEvent>,
+}
+
+impl NetHandle {
+    pub fn spawn(
+        api_base: String,
+        ws_url: String,
+        hwid_hash: String,
+        device_key: String,
+        ctx: egui::Context,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (evt_tx, evt_rx) = std_mpsc::channel();
+
+        std::thread::Builder::new()
+            .name("chatoverlay-net".to_string())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("Failed to create tokio runtime");
+                rt.block_on(network_loop(
+                    api_base,
+                    ws_url,
+                    hwid_hash,
+                    device_key,
+                    cmd_rx,
+                    evt_tx,
+                    ctx,
+                ));
+            })
+            .expect("Failed to spawn network thread");
+
+        Self { cmd_tx, evt_rx }
+    }
+
+    pub fn send(&self, cmd: NetCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn try_recv(&self) -> Option<NetEvent> {
+        self.evt_rx.try_recv().ok()
+    }
+
+    #[cfg(test)]
+    pub fn mock() -> (
+        Self,
+        mpsc::UnboundedReceiver<NetCommand>,
+        std_mpsc::Sender<NetEvent>,
+    ) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (evt_tx, evt_rx) = std_mpsc::channel();
+        (Self { cmd_tx, evt_rx }, cmd_rx, evt_tx)
+    }
+}
+
+fn emit(evt_tx: &std_mpsc::Sender<NetEvent>, ctx: &egui::Context, evt: NetEvent) {
+    let _ = evt_tx.send(evt);
+    ctx.request_repaint();
+}
+
+async fn parse_http_error(resp: reqwest::Response) -> String {
+    let status = resp.status();
+    if let Ok(err) = resp.json::<ApiErrorResponse>().await {
+        return err.message;
+    }
+    format!("HTTP {status}")
+}
+
+struct NetSessionState {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    device_key: Option<String>,
+    subscribed_rooms: Vec<String>,
+    game_user_id: Option<String>,
+    game_username: Option<String>,
+    game_display_name: Option<String>,
+    hwid_hash: String,
+    ws_needs_reconnect: bool,
+}
+
+async fn network_loop(
+    api_base: String,
+    ws_url: String,
+    hwid_hash: String,
+    device_key: String,
+    mut cmd_rx: mpsc::UnboundedReceiver<NetCommand>,
+    evt_tx: std_mpsc::Sender<NetEvent>,
+    ctx: egui::Context,
+) {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client");
+
+    let mut st = NetSessionState {
+        access_token: None,
+        refresh_token: None,
+        device_key: Some(device_key),
+        subscribed_rooms: Vec::new(),
+        game_user_id: None,
+        game_username: None,
+        game_display_name: None,
+        hwid_hash,
+        ws_needs_reconnect: false,
+    };
+    let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    // Background startup check for client updates (non-blocking)
+    {
+        let http_upd = http.clone();
+        let api_upd = api_base.clone();
+        let evt_upd = evt_tx.clone();
+        let ctx_upd = ctx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Ok(Some(manifest)) = check_latest_manifest(&http_upd, &api_upd).await {
+                emit(&evt_upd, &ctx_upd, NetEvent::UpdateAvailable(manifest));
+            }
+        });
+    }
+
+    loop {
+        if let Some(ref token) = st.access_token {
+            match connect_async(&ws_url).await {
+                Ok((ws_stream, _)) => {
+                    emit(&evt_tx, &ctx, NetEvent::WsConnected);
+
+                    let (mut write, mut read) = ws_stream.split();
+                    if let Ok(hello) = encode_client_packet(&ClientPacket::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        client_hash: Some(client_build_code()),
+                        access_token: token.clone(),
+                        hwid_hash: st.hwid_hash.clone(),
+                        game_user_id: st.game_user_id.clone(),
+                        game_username: st.game_username.clone(),
+                    }) {
+                        let _ = write.send(Message::Binary(hello.into())).await;
+                    }
+                    for rid in &st.subscribed_rooms {
+                        if let Ok(sub) = encode_client_packet(&ClientPacket::SubscribeRoom {
+                            room_id: rid.clone(),
+                        }) {
+                            let _ = write.send(Message::Binary(sub.into())).await;
+                        }
+                    }
+
+                    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+                    ping_interval.tick().await;
+
+                    loop {
+                        tokio::select! {
+                            Some(cmd) = cmd_rx.recv() => {
+                                handle_cmd(cmd, &http, &api_base, &mut st, &ws_out_tx, &evt_tx, &ctx).await;
+                                if st.access_token.is_none() || st.ws_needs_reconnect {
+                                    st.ws_needs_reconnect = false;
+                                    break;
+                                }
+                            }
+                            Some(bytes) = ws_out_rx.recv() => {
+                                if write.send(Message::Binary(bytes.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = ping_interval.tick() => {
+                                if let Ok(ping) = encode_client_packet(&ClientPacket::Ping {
+                                    ts: chrono::Utc::now().timestamp_millis(),
+                                }) {
+                                    if write.send(Message::Binary(ping.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            msg = read.next() => {
+                                match msg {
+                                    Some(Ok(Message::Binary(b))) => {
+                                        if let Ok(pkt) = decode_server_packet(&b) {
+                                            match pkt {
+                                                ServerPacket::Welcome { user, is_admin, .. } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::Authenticated { user, is_admin });
+                                                }
+                                                ServerPacket::RoomHistory { room_id, messages } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::RoomHistory { room_id, messages });
+                                                }
+                                                ServerPacket::MessageCreate { message, .. } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::MessageCreate { message });
+                                                }
+                                                ServerPacket::UserUpdated { user } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::UserUpdated { user });
+                                                }
+                                                ServerPacket::DmIncoming { room_id, peer, message } => {
+                                                    emit(
+                                                        &evt_tx,
+                                                        &ctx,
+                                                        NetEvent::DmIncoming {
+                                                            room_id,
+                                                            peer,
+                                                            message,
+                                                        },
+                                                    );
+                                                }
+                                                ServerPacket::RoomOnlineCount { room_id, count } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::RoomOnlineCount { room_id, count });
+                                                }
+                                                ServerPacket::PurgeUserMessages { user_ids, external_user_id } => {
+                                                    emit(
+                                                        &evt_tx,
+                                                        &ctx,
+                                                        NetEvent::PurgeUserMessages {
+                                                            user_ids,
+                                                            external_user_id,
+                                                        },
+                                                    );
+                                                }
+                                                ServerPacket::ReportSubmitted { .. } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::Notice("Жалоба отправлена модератору".to_string()));
+                                                }
+                                                ServerPacket::Error { code, message } => {
+                                                    if code == "unauthorized" {
+                                                        break;
+                                                    }
+                                                    if code == "unsupported_version" {
+                                                        emit(&evt_tx, &ctx, NetEvent::VersionUnsupported);
+                                                        emit(&evt_tx, &ctx, NetEvent::Error(message));
+                                                        let http_upd = http.clone();
+                                                        let api_upd = api_base.clone();
+                                                        let evt_upd = evt_tx.clone();
+                                                        let ctx_upd = ctx.clone();
+                                                        tokio::spawn(async move {
+                                                            if let Ok(Some(m)) = check_latest_manifest(&http_upd, &api_upd).await {
+                                                                emit(&evt_upd, &ctx_upd, NetEvent::UpdateAvailable(m));
+                                                            }
+                                                        });
+                                                        break;
+                                                    }
+                                                    if code == "banned" {
+                                                        clear_session_credentials_for(st.game_user_id.as_deref());
+                                                        st.access_token = None;
+                                                        st.refresh_token = None;
+                                                        emit(&evt_tx, &ctx, NetEvent::Error(message));
+                                                        emit(&evt_tx, &ctx, NetEvent::LoggedOut);
+                                                        break;
+                                                    }
+                                                    emit(&evt_tx, &ctx, NetEvent::Error(message));
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+
+                    emit(&evt_tx, &ctx, NetEvent::WsDisconnected);
+
+                    if let Some(ref rt_tok) = st.refresh_token {
+                        if let Ok(resp) = http
+                            .post(format!("{api_base}/api/auth/refresh"))
+                            .header("X-ChatOverlay-Build", client_build_code())
+                            .json(&RefreshRequest {
+                                refresh_token: rt_tok.clone(),
+                                hwid_hash: Some(st.hwid_hash.clone()),
+                            })
+                            .send()
+                            .await
+                        {
+                            if resp.status().is_success() {
+                                if let Ok(auth) = resp.json::<AuthResponse>().await {
+                                    let scope_id = auth
+                                        .user
+                                        .external_user_id
+                                        .as_deref()
+                                        .or(st.game_user_id.as_deref());
+                                    save_session_credentials_for(scope_id, &auth.user.username, &auth.refresh_token);
+                                    st.access_token = Some(auth.access_token);
+                                    st.refresh_token = Some(auth.refresh_token);
+                                    emit(
+                                        &evt_tx,
+                                        &ctx,
+                                        NetEvent::Authenticated {
+                                            user: auth.user,
+                                            is_admin: auth.is_admin,
+                                        },
+                                    );
+                                }
+                            } else if matches!(resp.status().as_u16(), 401 | 403) {
+                                clear_session_credentials_for(st.game_user_id.as_deref());
+                                st.access_token = None;
+                                st.refresh_token = None;
+                                emit(&evt_tx, &ctx, NetEvent::LoggedOut);
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "WebSocket connect failed");
+                    emit(&evt_tx, &ctx, NetEvent::WsDisconnected);
+                    tokio::select! {
+                        Some(cmd) = cmd_rx.recv() => {
+                            handle_cmd(cmd, &http, &api_base, &mut st, &ws_out_tx, &evt_tx, &ctx).await;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    }
+                    continue;
+                }
+            }
+        }
+
+        match cmd_rx.recv().await {
+            Some(cmd) => {
+                handle_cmd(cmd, &http, &api_base, &mut st, &ws_out_tx, &evt_tx, &ctx).await;
+            }
+            None => break,
+        }
+    }
+}
+
+async fn handle_cmd(
+    cmd: NetCommand,
+    http: &reqwest::Client,
+    api_base: &str,
+    st: &mut NetSessionState,
+    ws_out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+    evt_tx: &std_mpsc::Sender<NetEvent>,
+    ctx: &egui::Context,
+) {
+    match cmd {
+        NetCommand::RefreshSession { refresh_token } => {
+            let had_session = st.access_token.is_some();
+            let build_code = client_build_code();
+            let res = http
+                .post(format!("{api_base}/api/auth/refresh"))
+                .header("X-ChatOverlay-Build", &build_code)
+                .json(&RefreshRequest {
+                    refresh_token,
+                    hwid_hash: Some(st.hwid_hash.clone()),
+                })
+                .send()
+                .await;
+            let ok = match &res {
+                Ok(r) => r.status().is_success(),
+                Err(_) => false,
+            };
+            if ok {
+                handle_auth_response(res, st, evt_tx, ctx, had_session).await;
+            } else {
+                // If refresh token expired/invalidated, seamlessly re-auth with device key (unless 403 banned)
+                let status = res.as_ref().ok().map(|r| r.status().as_u16()).unwrap_or(0);
+                if status == 403 {
+                    handle_auth_response(res, st, evt_tx, ctx, false).await;
+                } else if let Some(ref dk) = st.device_key {
+                    clear_session_credentials_for(st.game_user_id.as_deref());
+                    let auto_res = http
+                        .post(format!("{api_base}/api/auth/auto"))
+                        .header("X-ChatOverlay-Build", &build_code)
+                        .json(&AutoAuthRequest {
+                            device_key: dk.clone(),
+                            hwid_hash: Some(st.hwid_hash.clone()),
+                            game_user_id: st.game_user_id.clone(),
+                            game_username: st.game_username.clone(),
+                            display_name: st.game_display_name.clone(),
+                        })
+                        .send()
+                        .await;
+                    handle_auth_response(auto_res, st, evt_tx, ctx, true).await;
+                } else {
+                    handle_auth_response(res, st, evt_tx, ctx, false).await;
+                }
+            }
+        }
+        NetCommand::AutoAuth {
+            device_key,
+            game_user_id,
+            game_username,
+            display_name,
+        } => {
+            let had_session = st.access_token.is_some();
+            st.device_key = Some(device_key.clone());
+            if game_user_id.is_some() {
+                st.game_user_id = game_user_id.clone();
+            }
+            if game_username.is_some() {
+                st.game_username = game_username.clone();
+            }
+            if display_name.is_some() {
+                st.game_display_name = display_name.clone();
+            }
+            let res = http
+                .post(format!("{api_base}/api/auth/auto"))
+                .header("X-ChatOverlay-Build", client_build_code())
+                .json(&AutoAuthRequest {
+                    device_key,
+                    hwid_hash: Some(st.hwid_hash.clone()),
+                    game_user_id: st.game_user_id.clone(),
+                    game_username: st.game_username.clone(),
+                    display_name: st.game_display_name.clone(),
+                })
+                .send()
+                .await;
+            handle_auth_response(res, st, evt_tx, ctx, had_session).await;
+        }
+        NetCommand::UpdateGameIdentity {
+            game_user_id,
+            game_username,
+            display_name,
+        } => {
+            st.game_user_id = game_user_id.clone();
+            st.game_username = game_username.clone();
+            st.game_display_name = display_name.clone();
+            if st.access_token.is_some() {
+                if let Ok(bytes) = encode_client_packet(&ClientPacket::UpdateProfile {
+                    game_user_id,
+                    game_username,
+                    display_name,
+                }) {
+                    let _ = ws_out_tx.send(bytes);
+                }
+            }
+        }
+        NetCommand::SubscribeRoom { room_id } => {
+            if !st.subscribed_rooms.contains(&room_id) {
+                st.subscribed_rooms.push(room_id.clone());
+            }
+            if let Ok(bytes) = encode_client_packet(&ClientPacket::SubscribeRoom { room_id }) {
+                let _ = ws_out_tx.send(bytes);
+            }
+        }
+        NetCommand::UnsubscribeRoom { room_id } => {
+            st.subscribed_rooms.retain(|r| r != &room_id);
+            if let Ok(bytes) = encode_client_packet(&ClientPacket::UnsubscribeRoom { room_id }) {
+                let _ = ws_out_tx.send(bytes);
+            }
+        }
+        NetCommand::SendMessage {
+            room_id,
+            text,
+            client_nonce,
+        } => {
+            if let Ok(bytes) = encode_client_packet(&ClientPacket::SendMessage {
+                room_id,
+                text,
+                client_nonce,
+            }) {
+                let _ = ws_out_tx.send(bytes);
+            }
+        }
+        NetCommand::ReportMessage {
+            room_id,
+            message_id,
+            reason,
+        } => {
+            if let Ok(bytes) = encode_client_packet(&ClientPacket::ReportMessage {
+                room_id,
+                message_id,
+                reason,
+            }) {
+                let _ = ws_out_tx.send(bytes);
+            }
+        }
+        NetCommand::SetActiveBadge { badge_id } => {
+            if let Ok(bytes) = encode_client_packet(&ClientPacket::SetActiveBadge { badge_id }) {
+                let _ = ws_out_tx.send(bytes);
+            }
+        }
+        NetCommand::SetHideVerification { hide } => {
+            if let Ok(bytes) = encode_client_packet(&ClientPacket::SetHideVerification { hide }) {
+                let _ = ws_out_tx.send(bytes);
+            }
+        }
+        NetCommand::FetchReports => {
+            let Some(tok) = st.access_token.as_ref() else {
+                return;
+            };
+            match http
+                .get(format!("{api_base}/api/admin/reports"))
+                .bearer_auth(tok)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(list) = resp.json::<Vec<AdminReportView>>().await {
+                        emit(evt_tx, ctx, NetEvent::AdminReports(list));
+                    }
+                }
+                Ok(resp) => emit(evt_tx, ctx, NetEvent::Error(parse_http_error(resp).await)),
+                Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),
+            }
+        }
+        NetCommand::AdminBan(req) => {
+            let Some(tok) = st.access_token.as_ref() else {
+                return;
+            };
+            match http
+                .post(format!("{api_base}/api/admin/ban"))
+                .bearer_auth(tok)
+                .json(&req)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    emit(evt_tx, ctx, NetEvent::Notice("Блокировка применена".to_string()));
+                }
+                Ok(resp) => emit(evt_tx, ctx, NetEvent::Error(parse_http_error(resp).await)),
+                Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),
+            }
+        }
+        NetCommand::DismissReport(report_id) => {
+            let Some(tok) = st.access_token.as_ref() else {
+                return;
+            };
+            match http
+                .post(format!("{api_base}/api/admin/reports/{report_id}/dismiss"))
+                .bearer_auth(tok)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    emit(evt_tx, ctx, NetEvent::Notice("Жалоба отклонена".to_string()));
+                }
+                Ok(resp) => emit(evt_tx, ctx, NetEvent::Error(parse_http_error(resp).await)),
+                Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),
+            }
+        }
+        NetCommand::CheckForUpdate => {
+            let http_upd = http.clone();
+            let api_upd = api_base.to_string();
+            let evt_upd = evt_tx.clone();
+            let ctx_upd = ctx.clone();
+            tokio::spawn(async move {
+                match check_latest_manifest(&http_upd, &api_upd).await {
+                    Ok(Some(m)) => emit(&evt_upd, &ctx_upd, NetEvent::UpdateAvailable(m)),
+                    Ok(None) => emit(&evt_upd, &ctx_upd, NetEvent::UpdateUpToDate),
+                    Err(e) => emit(&evt_upd, &ctx_upd, NetEvent::UpdateError(e)),
+                }
+            });
+        }
+        NetCommand::InstallUpdate(manifest) => {
+            let http_upd = http.clone();
+            let evt_upd = evt_tx.clone();
+            let ctx_upd = ctx.clone();
+            tokio::spawn(async move {
+                emit(
+                    &evt_upd,
+                    &ctx_upd,
+                    NetEvent::UpdateProgress(format!("Скачивание v{}...", manifest.version)),
+                );
+                let pubkey = embedded_update_pubkey();
+                match download_and_verify_update(&http_upd, &manifest, &pubkey).await {
+                    Ok(bytes) => {
+                        emit(
+                            &evt_upd,
+                            &ctx_upd,
+                            NetEvent::UpdateProgress("Установка и перезапуск...".to_string()),
+                        );
+                        match apply_self_update_and_relaunch(&bytes) {
+                            Ok(()) => std::process::exit(0),
+                            Err(e) => emit(&evt_upd, &ctx_upd, NetEvent::UpdateError(e)),
+                        }
+                    }
+                    Err(e) => emit(&evt_upd, &ctx_upd, NetEvent::UpdateError(e)),
+                }
+            });
+        }
+    }
+}
+
+async fn handle_auth_response(
+    res: Result<reqwest::Response, reqwest::Error>,
+    st: &mut NetSessionState,
+    evt_tx: &std_mpsc::Sender<NetEvent>,
+    ctx: &egui::Context,
+    reconnect_ws: bool,
+) {
+    match res {
+        Ok(resp) if resp.status().is_success() => match resp.json::<AuthResponse>().await {
+            Ok(auth) => {
+                let scope_id = auth
+                    .user
+                    .external_user_id
+                    .as_deref()
+                    .or(st.game_user_id.as_deref());
+                save_session_credentials_for(scope_id, &auth.user.username, &auth.refresh_token);
+                st.access_token = Some(auth.access_token);
+                st.refresh_token = Some(auth.refresh_token);
+                if reconnect_ws {
+                    st.ws_needs_reconnect = true;
+                }
+                emit(
+                    evt_tx,
+                    ctx,
+                    NetEvent::Authenticated {
+                        user: auth.user,
+                        is_admin: auth.is_admin,
+                    },
+                );
+            }
+            Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка ответа сервера: {err}"))),
+        },
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let msg = parse_http_error(resp).await;
+            if status == 401 || status == 403 {
+                clear_session_credentials_for(st.game_user_id.as_deref());
+            }
+            emit(evt_tx, ctx, NetEvent::Error(msg));
+        }
+        Err(err) => {
+            emit(evt_tx, ctx, NetEvent::Error(format!("Нет связи с сервером: {err}")));
+        }
+    }
+}

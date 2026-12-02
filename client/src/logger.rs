@@ -1,0 +1,167 @@
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::EnvFilter;
+
+const MAX_RAM_LOG_LINES: usize = 200;
+
+static RAM_LOG_LINES: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+
+fn ram_buffer() -> &'static Mutex<VecDeque<String>> {
+    RAM_LOG_LINES.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RAM_LOG_LINES)))
+}
+
+fn push_ram_line(line: String) {
+    if let Ok(mut buf) = ram_buffer().lock() {
+        if buf.len() >= MAX_RAM_LOG_LINES {
+            buf.pop_front();
+        }
+        buf.push_back(line);
+    }
+}
+
+pub fn log_file_path() -> PathBuf {
+    if std::env::var_os("CHATOVERLAY_E2E_DIR").is_some() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return dir.join("ChatOverlay.log");
+            }
+        }
+    }
+    std::env::temp_dir().join("ChatOverlay.log")
+}
+
+/// Flushes the in-memory ring buffer to `%TEMP%\ChatOverlay.log` on demand
+/// so no stray log files are created next to `ChatOverlay.exe` during normal use.
+pub fn export_log_for_viewing() -> PathBuf {
+    let path = log_file_path();
+    let content = if let Ok(buf) = ram_buffer().lock() {
+        let mut s = String::new();
+        for line in buf.iter() {
+            s.push_str(line);
+            if !line.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        s
+    } else {
+        String::new()
+    };
+    let _ = std::fs::write(&path, content);
+    path
+}
+
+#[derive(Clone)]
+struct HybridLogWriter {
+    e2e_file: Option<Arc<Mutex<File>>>,
+}
+
+impl<'a> MakeWriter<'a> for HybridLogWriter {
+    type Writer = HybridGuardWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        HybridGuardWriter {
+            buf: Vec::new(),
+            e2e_file: self.e2e_file.clone(),
+        }
+    }
+}
+
+struct HybridGuardWriter {
+    buf: Vec<u8>,
+    e2e_file: Option<Arc<Mutex<File>>>,
+}
+
+impl Write for HybridGuardWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if let Some(ref f_mtx) = self.e2e_file {
+            if let Ok(mut f) = f_mtx.lock() {
+                let _ = f.write_all(data);
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(ref f_mtx) = self.e2e_file {
+            if let Ok(mut f) = f_mtx.lock() {
+                let _ = f.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HybridGuardWriter {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let text = String::from_utf8_lossy(&self.buf).into_owned();
+            for line in text.lines() {
+                if !line.trim().is_empty() {
+                    push_ram_line(line.to_string());
+                }
+            }
+        }
+    }
+}
+
+pub fn init_logging() -> PathBuf {
+    let e2e_mode = std::env::var_os("CHATOVERLAY_E2E_DIR").is_some();
+    let path = log_file_path();
+
+    let e2e_file = if e2e_mode {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 2 * 1024 * 1024 {
+                let _ = std::fs::write(&path, b"");
+            }
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()
+            .map(|f| Arc::new(Mutex::new(f)))
+    } else {
+        None
+    };
+
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("ChatOverlay=info,chatoverlay_client=info"));
+
+    let writer = HybridLogWriter { e2e_file };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(writer)
+        .init();
+
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        e2e_mode,
+        "=== ChatOverlay started ==="
+    );
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ram_log_ring_buffer_caps_and_exports_to_temp() {
+        for i in 0..(MAX_RAM_LOG_LINES + 25) {
+            push_ram_line(format!("line-{i}"));
+        }
+        let buf_len = ram_buffer().lock().unwrap().len();
+        assert_eq!(buf_len, MAX_RAM_LOG_LINES);
+
+        let exported = export_log_for_viewing();
+        assert_eq!(exported, std::env::temp_dir().join("ChatOverlay.log"));
+        let txt = std::fs::read_to_string(&exported).unwrap();
+        assert!(txt.contains(&format!("line-{}", MAX_RAM_LOG_LINES + 24)));
+    }
+}

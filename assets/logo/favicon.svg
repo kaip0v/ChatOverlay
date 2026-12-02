@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><title>ChatOverlay logo</title><g transform="translate(-7.55 -7.55) scale(1.059)">
+  <title id="title">ChatOverlay Concept C — Pulse Bubble</title>
+  <!-- Outer dark circle -->
+  <circle cx="128" cy="128" r="116" fill="#111216"/>
+  <!-- White speech circle with negative-space black message bars -->
+  <path fill="#FFFFFF" fill-rule="evenodd" d="
+    M 128 40
+    A 88 88 0 1 1 65.8 190.2
+    L 40 208
+    L 52.8 174.4
+    A 88 88 0 0 1 128 40 Z
+    M 84 102
+    H 172
+    A 10 10 0 0 1 172 122
+    H 84
+    A 10 10 0 0 1 84 102 Z
+    M 84 140
+    H 144
+    A 10 10 0 0 1 144 160
+    H 84
+    A 10 10 0 0 1 84 140 Z
+  "/>
+</g></svg>

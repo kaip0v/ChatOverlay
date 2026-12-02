@@ -1,0 +1,5712 @@
+use crate::config::{load_or_create_device_key, load_refresh_token_for, AppConfig};
+use crate::emoji::{active_emoji_query, EmojiRegistry, TextOrEmoji};
+use crate::game_adapter::GameLogAdapter;
+use crate::hwid::compute_hwid_hash;
+use crate::logger::export_log_for_viewing;
+use crate::net::{NetCommand, NetEvent, NetHandle};
+use crate::tray::{TrayAction, TrayHandle};
+use crate::updater::CURRENT_VERSION;
+use crate::win32::{OverlayWin32, TargetWindowState};
+use chatoverlay_shared::{
+    dm_room_id, parse_nick_color, procedural_nick_rgb, AdminBanRequest, AdminReportView,
+    ChatMessage, MessageKind, NickColorSpec, UpdateManifest, UserSummary, MAX_MESSAGE_LEN,
+};
+use egui::{
+    Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Layout,
+    Margin, Pos2, Rect, RichText, ScrollArea, Stroke, TextEdit, Vec2,
+};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_BUFFER_MESSAGES: usize = 50;
+const BASE_CHAT_WIDTH: f32 = 474.0;
+const BASE_MESSAGES_HEIGHT: f32 = 331.0;
+
+const FONT_MONTSERRAT_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Montserrat-Medium.ttf");
+const FONT_MONTSERRAT_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Montserrat-SemiBold.ttf");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModalPanel {
+    None,
+    Settings,
+    AdminReports,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChatTab {
+    General,
+    Dm(String),
+}
+
+#[derive(Debug, Clone)]
+struct DmThread {
+    room_id: String,
+    peer_name: String,
+    peer_user: Option<UserSummary>,
+    messages: VecDeque<ChatMessage>,
+    unread: u32,
+}
+
+#[derive(Debug, Clone)]
+struct TabScrollState {
+    pinned_to_bottom: bool,
+    anchor_msg_id: Option<String>,
+    anchor_delta_y: f32,
+    last_offset_y: f32,
+}
+
+impl Default for TabScrollState {
+    fn default() -> Self {
+        Self {
+            pinned_to_bottom: true,
+            anchor_msg_id: None,
+            anchor_delta_y: 0.0,
+            last_offset_y: 0.0,
+        }
+    }
+}
+
+fn effective_user_nick<'a>(user: &'a UserSummary, show_username: bool) -> &'a str {
+    if let Some(ref cn) = user.custom_nick {
+        let trimmed = cn.trim();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    if show_username {
+        if let Some(ref ext) = user.external_username {
+            let trimmed = ext.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    if !user.display_name.trim().is_empty() {
+        &user.display_name
+    } else {
+        &user.username
+    }
+}
+
+fn resolve_tag_spec(raw: Option<&str>) -> NickColorSpec {
+    raw.and_then(parse_nick_color)
+        .unwrap_or(NickColorSpec::Solid([255, 255, 255]))
+}
+
+#[derive(Debug, Clone)]
+struct MessageContextMenu {
+    pos: Pos2,
+    message: ChatMessage,
+}
+
+#[derive(Debug, Clone)]
+struct ReportDraft {
+    room_id: String,
+    message_id: String,
+    author_label: String,
+    text_preview: String,
+    custom_reason: String,
+}
+
+enum RowAction {
+    OpenDm(UserSummary),
+    OpenContextMenu(Pos2, ChatMessage),
+}
+
+pub struct ChatOverlayApp {
+    config: AppConfig,
+    win32: OverlayWin32,
+    tray: TrayHandle,
+    game_logs: GameLogAdapter,
+    net: NetHandle,
+    device_key: String,
+    current_user: Option<UserSummary>,
+    is_admin: bool,
+    ws_connected: bool,
+    chat_collapsed: bool,
+    input_active: bool,
+    input_got_fg: bool,
+    input_opened_at: Option<Instant>,
+    request_input_focus: bool,
+    eat_opening_slash_frames: u8,
+    input_text: String,
+    active_room_id: Option<String>,
+    messages: VecDeque<ChatMessage>,
+    unread_general: u32,
+    active_tab: ChatTab,
+    dm_threads: Vec<DmThread>,
+    context_menu: Option<MessageContextMenu>,
+    modal: ModalPanel,
+    report_draft: Option<ReportDraft>,
+    admin_reports: Vec<AdminReportView>,
+    admin_ban_ext_id: String,
+    admin_ban_reason: String,
+    toast: Option<(String, Color32, Instant)>,
+    dm_toast_room_id: Option<String>,
+    last_pointer_over_click: bool,
+    last_pointer_over_hover: bool,
+    last_viewport_size: Vec2,
+    last_log_poll: Instant,
+    last_sent_identity: (Option<String>, Option<String>, Option<String>),
+    last_auth_ext_id: Option<String>,
+    e2e_driver: Option<E2eVisualDriver>,
+    /// Timestamp of last ui_scale change — used to debounce InnerSize resize.
+    scale_changed_at: Option<Instant>,
+    /// True while the user is actively dragging the scale slider in Settings.
+    scale_dragging: bool,
+    /// True on the frame after InnerSize was dispatched, to refresh HWND_TOPMOST cleanly.
+    pending_topmost_refresh: bool,
+    /// Clear egui widget focus on the next frame after closing input.
+    pending_surrender_focus: bool,
+    /// Timestamp of last DM notification toast to avoid spam.
+    last_dm_toast_at: Option<Instant>,
+    /// Bundled Twemoji sprite atlas + Discord shortcode matcher.
+    emoji: EmojiRegistry,
+    emoji_selected_idx: usize,
+    emoji_last_query: String,
+    input_cursor_char_idx: Option<usize>,
+    /// Background fade cooldown (3s hold + 0.3s smooth fade-out).
+    last_interactive_at: Option<Instant>,
+    bg_fade: f32,
+    /// Number of active ChatOverlay users in the current server instance.
+    room_online_count: u32,
+    /// Pending UI scale edited in Settings, applied on clicking "Готово".
+    pending_ui_scale: Option<f32>,
+    /// Per-tab smart scroll state surviving Settings/collapse/new messages.
+    scroll_states: HashMap<String, TabScrollState>,
+    msg_layout_cache: HashMap<String, Vec<(String, f32, f32)>>,
+    feed_was_hidden: bool,
+    last_frame_time: f64,
+    pending_cursor_to_end: bool,
+    game_missing_since: Option<Instant>,
+    available_update: Option<UpdateManifest>,
+    update_busy: bool,
+    update_status_note: Option<String>,
+    version_unsupported: bool,
+}
+
+struct E2eVisualDriver {
+    out_dir: std::path::PathBuf,
+    started_at: Instant,
+    stage: u8,
+    requested_shot: bool,
+}
+
+impl E2eVisualDriver {
+    fn from_env() -> Option<Self> {
+        let dir = std::env::var_os("CHATOVERLAY_E2E_DIR")?;
+        let out_dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&out_dir);
+        Some(Self {
+            out_dir,
+            started_at: Instant::now(),
+            stage: 0,
+            requested_shot: false,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OverlayLayoutMetrics {
+    topbar_scale: f32,
+    chat_scale: f32,
+    anchor_pad_x: f32,
+    anchor_pad_y: f32,
+    pill_offset_x: f32,
+    pill_offset_y: f32,
+    pill_h: f32,
+    slot_w: f32,
+    header_reserve_y: f32,
+    chat_width: f32,
+    msg_height: f32,
+    font_px: f32,
+}
+
+impl OverlayLayoutMetrics {
+    /// Resolution grid calibrated to the 2560x1440 (2K) template:
+    /// - Topbar pill sits at screen (172, 12), 92x44, matching Roblox's topbar controls on 1080p/2K/4K.
+    /// - Chat panel sits at screen (8, 62), 474x331 @ 15px on 2K, scaling smoothly on 1080p/HD/4K.
+    fn compute(logical_w: f32, logical_h: f32, manual_ui_scale: f32) -> Self {
+        let lw = logical_w.max(640.0);
+        let lh = logical_h.max(360.0);
+
+        // Roblox keeps its 44px topbar controls at fixed logical coordinates across resolutions;
+        // keep topbar_scale = 1.0 (OS DPI is handled via pixels_per_point) so the pill never overlaps Roblox's [≡ | 💬].
+        let topbar_scale = 1.0;
+
+        let chat_scale = if manual_ui_scale > 0.0 {
+            manual_ui_scale.clamp(0.70, 1.40)
+        } else {
+            let raw = (lh / 1440.0).min(lw / 2560.0);
+            // Gentle curve anchored at 1.00 on 2560x1440 (2K) and 0.875 on 1920x1080 (Full HD).
+            (0.5 + 0.5 * raw).clamp(0.80, 1.25)
+        };
+
+        Self {
+            topbar_scale,
+            chat_scale,
+            anchor_pad_x: 8.0 * topbar_scale,
+            anchor_pad_y: 8.0 * topbar_scale,
+            pill_offset_x: 164.0 * topbar_scale,
+            pill_offset_y: 4.0 * topbar_scale,
+            pill_h: 44.0 * topbar_scale,
+            slot_w: 46.0 * topbar_scale,
+            header_reserve_y: 54.0 * topbar_scale,
+            chat_width: BASE_CHAT_WIDTH * chat_scale,
+            msg_height: BASE_MESSAGES_HEIGHT * chat_scale,
+            font_px: 15.0 * chat_scale,
+        }
+    }
+}
+
+impl ChatOverlayApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_montserrat_fonts(&cc.egui_ctx);
+
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::TRANSPARENT;
+        visuals.window_fill = Color32::TRANSPARENT;
+        visuals.extreme_bg_color = Color32::from_rgba_unmultiplied(12, 13, 18, 210);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        cc.egui_ctx.set_visuals(visuals);
+
+        let config = AppConfig::load();
+        let hwid_hash = compute_hwid_hash();
+        let device_key = load_or_create_device_key();
+        let game_logs = GameLogAdapter::new();
+        let win32 = OverlayWin32::new(
+            cc.egui_ctx.clone(),
+            config.target_process_name.clone(),
+            config.only_when_game_active,
+        );
+        let tray = TrayHandle::spawn(cc.egui_ctx.clone(), win32.own_hwnd_shared.clone());
+
+        let effective_api = config.effective_api_base();
+        let effective_ws = config.effective_ws_url();
+        let net = NetHandle::spawn(
+            effective_api.clone(),
+            effective_ws,
+            hwid_hash,
+            device_key.clone(),
+            cc.egui_ctx.clone(),
+        );
+
+        let initial_id = (
+            game_logs.state.game_user_id.clone(),
+            game_logs.state.game_username.clone(),
+            game_logs.state.game_display_name.clone(),
+        );
+
+        tracing::info!(
+            version = CURRENT_VERSION,
+            api_base = %effective_api,
+            game_user_id = ?initial_id.0,
+            game_username = ?initial_id.1,
+            game_display_name = ?initial_id.2,
+            only_when_game_active = config.only_when_game_active,
+            "ChatOverlayApp initialized"
+        );
+
+        if initial_id.0.is_some() || initial_id.1.is_some() || initial_id.2.is_some() {
+            net.send(NetCommand::UpdateGameIdentity {
+                game_user_id: initial_id.0.clone(),
+                game_username: initial_id.1.clone(),
+                display_name: initial_id.2.clone(),
+            });
+        }
+
+        if let Some((_maybe_name, rt)) = load_refresh_token_for(initial_id.0.as_deref()) {
+            net.send(NetCommand::RefreshSession { refresh_token: rt });
+        } else if initial_id.0.is_some() && (initial_id.1.is_some() || initial_id.2.is_some()) {
+            net.send(NetCommand::AutoAuth {
+                device_key: device_key.clone(),
+                game_user_id: initial_id.0.clone(),
+                game_username: initial_id.1.clone(),
+                display_name: initial_id.2.clone(),
+            });
+        }
+
+        let last_auth_ext_id = if initial_id.0.is_some() && (initial_id.1.is_some() || initial_id.2.is_some()) {
+            initial_id.0.clone()
+        } else {
+            None
+        };
+
+        Self {
+            config,
+            win32,
+            tray,
+            game_logs,
+            net,
+            device_key,
+            current_user: None,
+            is_admin: false,
+            ws_connected: false,
+            chat_collapsed: false,
+            input_active: false,
+            input_got_fg: false,
+            input_opened_at: None,
+            request_input_focus: false,
+            eat_opening_slash_frames: 0,
+            input_text: String::new(),
+            active_room_id: None,
+            messages: VecDeque::new(),
+            unread_general: 0,
+            active_tab: ChatTab::General,
+            dm_threads: Vec::new(),
+            context_menu: None,
+            modal: ModalPanel::None,
+            report_draft: None,
+            admin_reports: Vec::new(),
+            admin_ban_ext_id: String::new(),
+            admin_ban_reason: "Нарушение правил чата".to_string(),
+            toast: None,
+            dm_toast_room_id: None,
+            last_pointer_over_click: false,
+            last_pointer_over_hover: false,
+            last_viewport_size: Vec2::ZERO,
+            last_log_poll: Instant::now() - Duration::from_secs(1),
+            last_sent_identity: initial_id,
+            last_auth_ext_id,
+            e2e_driver: E2eVisualDriver::from_env(),
+            scale_changed_at: None,
+            scale_dragging: false,
+            pending_topmost_refresh: false,
+            pending_surrender_focus: false,
+            last_dm_toast_at: None,
+            emoji: EmojiRegistry::load(),
+            emoji_selected_idx: 0,
+            emoji_last_query: String::new(),
+            input_cursor_char_idx: None,
+            last_interactive_at: None,
+            bg_fade: 0.0,
+            room_online_count: 0,
+            pending_ui_scale: None,
+            scroll_states: HashMap::new(),
+            msg_layout_cache: HashMap::new(),
+            feed_was_hidden: false,
+            last_frame_time: 0.0,
+            pending_cursor_to_end: false,
+            game_missing_since: None,
+            available_update: None,
+            update_busy: false,
+            update_status_note: None,
+            version_unsupported: false,
+        }
+    }
+
+    fn push_toast(&mut self, msg: String, is_error: bool) {
+        tracing::info!(is_error, toast = %msg, "Toast shown");
+        let color = if is_error {
+            Color32::from_rgb(0xFF, 0x3B, 0x3B)
+        } else {
+            Color32::from_rgba_unmultiplied(45, 155, 95, 235)
+        };
+        self.dm_toast_room_id = None;
+        self.toast = Some((msg, color, Instant::now() + Duration::from_secs(3)));
+    }
+
+    fn push_dm_toast(&mut self, peer_name: &str, text: &str, room_id: String) {
+        let now = Instant::now();
+        if self
+            .last_dm_toast_at
+            .map(|t| now.duration_since(t) < Duration::from_millis(1200))
+            .unwrap_or(false)
+            && self.dm_toast_room_id.as_deref() == Some(room_id.as_str())
+        {
+            return;
+        }
+        self.last_dm_toast_at = Some(now);
+        let preview: String = text.chars().take(46).collect();
+        let suffix = if text.chars().count() > 46 { "…" } else { "" };
+        let label = format!("PM от {peer_name}: {preview}{suffix}");
+        tracing::info!(room_id = %room_id, peer = %peer_name, "DM notification shown");
+        self.dm_toast_room_id = Some(room_id);
+        self.toast = Some((
+            label,
+            Color32::from_rgba_unmultiplied(16, 62, 138, 240),
+            now + Duration::from_secs(4),
+        ));
+    }
+
+    fn is_general_chat_visible(&self) -> bool {
+        !self.chat_collapsed
+            && self.modal == ModalPanel::None
+            && self.active_tab == ChatTab::General
+    }
+
+    fn is_dm_visible(&self, room_id: &str) -> bool {
+        !self.chat_collapsed
+            && self.modal == ModalPanel::None
+            && matches!(&self.active_tab, ChatTab::Dm(r) if r == room_id)
+    }
+
+    fn layout_metrics(&self, target: TargetWindowState, pixels_per_point: f32) -> OverlayLayoutMetrics {
+        let ppp = pixels_per_point.max(0.5);
+        let logical_w = target.width as f32 / ppp;
+        let logical_h = target.height as f32 / ppp;
+        OverlayLayoutMetrics::compute(logical_w, logical_h, self.config.ui_scale)
+    }
+
+    fn sync_game_session(&mut self) {
+        if self.last_log_poll.elapsed() < Duration::from_millis(450) {
+            return;
+        }
+        self.last_log_poll = Instant::now();
+
+        if !self.config.target_process_name.trim().is_empty() && self.active_room_id.is_some() {
+            if self
+                .win32
+                .is_target_process_running(&self.config.target_process_name)
+            {
+                self.game_missing_since = None;
+            } else {
+                let since = self.game_missing_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(3) {
+                    self.game_logs.clear_room();
+                    if let Some(old_room) = self.active_room_id.take() {
+                        tracing::info!(room_id = %old_room, "Target game process exited; unsubscribing from room");
+                        self.net
+                            .send(NetCommand::UnsubscribeRoom { room_id: old_room });
+                    }
+                    self.messages.clear();
+                    self.unread_general = 0;
+                    self.room_online_count = 0;
+                    self.scroll_states.remove("general");
+                    self.msg_layout_cache.remove("general");
+                    self.report_draft = None;
+                    self.context_menu = None;
+                    self.game_missing_since = None;
+                }
+            }
+        } else {
+            self.game_missing_since = None;
+        }
+
+        if !self.game_logs.poll() {
+            return;
+        }
+
+        let current_id = (
+            self.game_logs.state.game_user_id.clone(),
+            self.game_logs.state.game_username.clone(),
+            self.game_logs.state.game_display_name.clone(),
+        );
+        if current_id != self.last_sent_identity {
+            tracing::info!(
+                game_user_id = ?current_id.0,
+                game_username = ?current_id.1,
+                game_display_name = ?current_id.2,
+                "Detected game identity update"
+            );
+            self.last_sent_identity = current_id.clone();
+
+            let need_account_switch = if let Some(ref detected_uid) = current_id.0 {
+                let has_name = current_id.1.is_some() || current_id.2.is_some();
+                let bound_mismatch = self
+                    .current_user
+                    .as_ref()
+                    .and_then(|u| u.external_user_id.as_deref())
+                    != Some(detected_uid.as_str());
+                has_name
+                    && bound_mismatch
+                    && self.last_auth_ext_id.as_deref() != Some(detected_uid.as_str())
+            } else {
+                false
+            };
+
+            if need_account_switch {
+                self.last_auth_ext_id = current_id.0.clone();
+                if let Some((_maybe_name, rt)) = load_refresh_token_for(current_id.0.as_deref()) {
+                    self.net.send(NetCommand::UpdateGameIdentity {
+                        game_user_id: current_id.0,
+                        game_username: current_id.1,
+                        display_name: current_id.2,
+                    });
+                    self.net.send(NetCommand::RefreshSession { refresh_token: rt });
+                } else {
+                    self.net.send(NetCommand::AutoAuth {
+                        device_key: self.device_key.clone(),
+                        game_user_id: current_id.0,
+                        game_username: current_id.1,
+                        display_name: current_id.2,
+                    });
+                }
+            } else if self.current_user.is_some() {
+                self.net.send(NetCommand::UpdateGameIdentity {
+                    game_user_id: current_id.0,
+                    game_username: current_id.1,
+                    display_name: current_id.2,
+                });
+            }
+        }
+
+        let detected_room = self.game_logs.state.current_room_id();
+        if detected_room != self.active_room_id {
+            if let Some(old_room) = self.active_room_id.take() {
+                tracing::info!(room_id = %old_room, "Unsubscribed from room");
+                self.net
+                    .send(NetCommand::UnsubscribeRoom { room_id: old_room });
+            }
+            self.messages.clear();
+            self.unread_general = 0;
+            self.room_online_count = 0;
+            self.scroll_states.remove("general");
+            self.msg_layout_cache.remove("general");
+            self.report_draft = None;
+            self.context_menu = None;
+            if let Some(new_room) = detected_room {
+                tracing::info!(room_id = %new_room, "Subscribing to detected room");
+                self.net.send(NetCommand::SubscribeRoom {
+                    room_id: new_room.clone(),
+                });
+                self.active_room_id = Some(new_room);
+            }
+        }
+    }
+
+    fn open_dm_with(&mut self, peer: &UserSummary) {
+        let Some(ref me) = self.current_user else {
+            self.push_toast("Подождите подключения к серверу".to_string(), true);
+            return;
+        };
+        if peer.id == me.id {
+            return;
+        }
+        let rid = dm_room_id(&me.id, &peer.id);
+        let shown_peer = effective_user_nick(peer, self.config.show_username).to_string();
+        if let Some(existing) = self.dm_threads.iter_mut().find(|t| t.room_id == rid) {
+            existing.peer_name = shown_peer;
+            existing.peer_user = Some(peer.clone());
+            existing.unread = 0;
+        } else {
+            self.dm_threads.push(DmThread {
+                room_id: rid.clone(),
+                peer_name: shown_peer,
+                peer_user: Some(peer.clone()),
+                messages: VecDeque::new(),
+                unread: 0,
+            });
+            self.net.send(NetCommand::SubscribeRoom {
+                room_id: rid.clone(),
+            });
+        }
+        self.chat_collapsed = false;
+        self.modal = ModalPanel::None;
+        self.active_tab = ChatTab::Dm(rid);
+        self.open_input("dm_open");
+    }
+
+    fn close_dm_tab(&mut self, room_id: &str) {
+        self.dm_threads.retain(|t| t.room_id != room_id);
+        self.scroll_states.remove(room_id);
+        self.msg_layout_cache.remove(room_id);
+        self.net.send(NetCommand::UnsubscribeRoom {
+            room_id: room_id.to_string(),
+        });
+        if matches!(&self.active_tab, ChatTab::Dm(r) if r == room_id) {
+            self.active_tab = ChatTab::General;
+        }
+    }
+
+    fn process_net_events(&mut self) {
+        while let Some(evt) = self.net.try_recv() {
+            match evt {
+                NetEvent::Authenticated { user, is_admin } => {
+                    tracing::info!(
+                        username = %user.username,
+                        display_name = %user.display_name,
+                        verified = user.verified,
+                        active_badge = ?user.active_badge,
+                        is_admin,
+                        "Authenticated"
+                    );
+                    let switched_user = self
+                        .current_user
+                        .as_ref()
+                        .map(|prev| prev.id != user.id)
+                        .unwrap_or(false);
+                    if switched_user {
+                        self.dm_threads.clear();
+                        self.active_tab = ChatTab::General;
+                        self.admin_reports.clear();
+                        self.context_menu = None;
+                        self.report_draft = None;
+                    }
+                    if let Some(ref detected_uid) = self.game_logs.state.game_user_id {
+                        if user.external_user_id.as_deref() != Some(detected_uid.as_str())
+                            && self.last_auth_ext_id.as_deref() != Some(detected_uid.as_str())
+                        {
+                            self.last_auth_ext_id = Some(detected_uid.clone());
+                            self.net.send(NetCommand::AutoAuth {
+                                device_key: self.device_key.clone(),
+                                game_user_id: self.game_logs.state.game_user_id.clone(),
+                                game_username: self.game_logs.state.game_username.clone(),
+                                display_name: self.game_logs.state.game_display_name.clone(),
+                            });
+                        }
+                    }
+                    self.current_user = Some(user);
+                    self.is_admin = is_admin;
+                }
+                NetEvent::LoggedOut => {
+                    tracing::info!("Logged out");
+                    self.current_user = None;
+                    self.is_admin = false;
+                }
+                NetEvent::WsConnected => {
+                    tracing::info!("WebSocket connected");
+                    self.ws_connected = true;
+                }
+                NetEvent::WsDisconnected => {
+                    tracing::warn!("WebSocket disconnected");
+                    self.ws_connected = false;
+                }
+                NetEvent::RoomHistory { room_id, messages } => {
+                    tracing::info!(room_id = %room_id, count = messages.len(), "Received RoomHistory");
+                    if self.active_room_id.as_deref() == Some(room_id.as_str()) {
+                        self.messages.clear();
+                        for m in messages.into_iter().take(MAX_BUFFER_MESSAGES) {
+                            self.messages.push_back(m);
+                        }
+                    } else if let Some(thread) =
+                        self.dm_threads.iter_mut().find(|t| t.room_id == room_id)
+                    {
+                        thread.messages.clear();
+                        for m in messages.into_iter().take(MAX_BUFFER_MESSAGES) {
+                            thread.messages.push_back(m);
+                        }
+                    }
+                }
+                NetEvent::MessageCreate { message } => {
+                    let my_id = self
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.id.clone())
+                        .unwrap_or_default();
+                    let is_mine = !my_id.is_empty() && message.author.id == my_id;
+                    if self.active_room_id.as_deref() == Some(message.room_id.as_str()) {
+                        if !self.messages.iter().any(|m| m.id == message.id) {
+                            let unread = !is_mine && !self.is_general_chat_visible();
+                            if self.messages.len() >= MAX_BUFFER_MESSAGES {
+                                self.messages.pop_front();
+                            }
+                            self.messages.push_back(message);
+                            if unread {
+                                self.unread_general = self.unread_general.saturating_add(1);
+                            }
+                        }
+                    } else if let Some(idx) = self
+                        .dm_threads
+                        .iter()
+                        .position(|t| t.room_id == message.room_id)
+                    {
+                        let room_id = self.dm_threads[idx].room_id.clone();
+                        let peer_name = self.dm_threads[idx]
+                            .peer_user
+                            .as_ref()
+                            .map(|u| effective_user_nick(u, self.config.show_username).to_string())
+                            .unwrap_or_else(|| self.dm_threads[idx].peer_name.clone());
+                        let already = self.dm_threads[idx]
+                            .messages
+                            .iter()
+                            .any(|m| m.id == message.id);
+                        if !already {
+                            let unread = !is_mine && !self.is_dm_visible(&room_id);
+                            let msg_text = message.text.clone();
+                            let thread = &mut self.dm_threads[idx];
+                            if thread.messages.len() >= MAX_BUFFER_MESSAGES {
+                                thread.messages.pop_front();
+                            }
+                            thread.messages.push_back(message);
+                            if unread {
+                                thread.unread = thread.unread.saturating_add(1);
+                                self.push_dm_toast(&peer_name, &msg_text, room_id);
+                            }
+                        }
+                    }
+                }
+                NetEvent::UserUpdated { user } => {
+                    let apply_user = |author: &mut UserSummary| {
+                        author.display_name = user.display_name.clone();
+                        author.verified = user.verified;
+                        author.hide_verification = user.hide_verification;
+                        author.active_badge = user.active_badge.clone();
+                        author.role_color = user.role_color.clone();
+                        author.external_user_id = user.external_user_id.clone();
+                        author.external_username = user.external_username.clone();
+                        author.custom_prefix = user.custom_prefix.clone();
+                        author.custom_prefix_color = user.custom_prefix_color.clone();
+                        author.custom_nick = user.custom_nick.clone();
+                        author.custom_suffix = user.custom_suffix.clone();
+                        author.custom_suffix_color = user.custom_suffix_color.clone();
+                    };
+                    for m in &mut self.messages {
+                        if m.author.id == user.id {
+                            apply_user(&mut m.author);
+                        }
+                    }
+                    for thread in &mut self.dm_threads {
+                        for m in &mut thread.messages {
+                            if m.author.id == user.id {
+                                apply_user(&mut m.author);
+                            }
+                        }
+                        if thread.room_id.strip_prefix("dm:").map(|rest| rest.split(':').any(|p| p == user.id)).unwrap_or(false)
+                            && self.current_user.as_ref().map(|me| me.id.as_str()) != Some(user.id.as_str())
+                        {
+                            thread.peer_user = Some(user.clone());
+                            thread.peer_name = effective_user_nick(&user, self.config.show_username).to_string();
+                        }
+                    }
+                    if let Some(ref mut me) = self.current_user {
+                        if me.id == user.id {
+                            apply_user(me);
+                        }
+                    }
+                }
+                NetEvent::DmIncoming {
+                    room_id,
+                    peer,
+                    message,
+                } => {
+                    let is_active = self.is_dm_visible(&room_id);
+                    let msg_preview = message.text.clone();
+                    let shown_peer = effective_user_nick(&peer, self.config.show_username).to_string();
+                    let mut notify = false;
+                    if let Some(thread) = self.dm_threads.iter_mut().find(|t| t.room_id == room_id)
+                    {
+                        thread.peer_name = shown_peer.clone();
+                        thread.peer_user = Some(peer.clone());
+                        if !thread.messages.iter().any(|m| m.id == message.id) {
+                            if thread.messages.len() >= MAX_BUFFER_MESSAGES {
+                                thread.messages.pop_front();
+                            }
+                            thread.messages.push_back(message);
+                            if !is_active {
+                                thread.unread = thread.unread.saturating_add(1);
+                                notify = true;
+                            }
+                        }
+                    } else {
+                        let mut msgs = VecDeque::new();
+                        msgs.push_back(message);
+                        self.dm_threads.push(DmThread {
+                            room_id: room_id.clone(),
+                            peer_name: shown_peer.clone(),
+                            peer_user: Some(peer.clone()),
+                            messages: msgs,
+                            unread: if is_active { 0 } else { 1 },
+                        });
+                        self.net.send(NetCommand::SubscribeRoom {
+                            room_id: room_id.clone(),
+                        });
+                        if !is_active {
+                            notify = true;
+                        }
+                    }
+                    if notify {
+                        self.push_dm_toast(&shown_peer, &msg_preview, room_id);
+                    }
+                }
+                NetEvent::RoomOnlineCount { room_id, count } => {
+                    if self.active_room_id.as_deref() == Some(room_id.as_str()) {
+                        self.room_online_count = count;
+                    }
+                }
+                NetEvent::PurgeUserMessages {
+                    user_ids,
+                    external_user_id,
+                } => {
+                    let is_target = |author: &UserSummary| -> bool {
+                        user_ids.iter().any(|uid| uid == &author.id)
+                            || external_user_id
+                                .as_deref()
+                                .is_some_and(|eid| author.external_user_id.as_deref() == Some(eid))
+                    };
+                    self.messages.retain(|m| !is_target(&m.author));
+                    for th in &mut self.dm_threads {
+                        th.messages.retain(|m| !is_target(&m.author));
+                    }
+                }
+                NetEvent::AdminReports(list) => {
+                    self.admin_reports = list;
+                }
+                NetEvent::UpdateAvailable(manifest) => {
+                    self.update_busy = false;
+                    self.update_status_note = Some(format!("Доступна v{}", manifest.version));
+                    self.available_update = Some(manifest);
+                }
+                NetEvent::UpdateUpToDate => {
+                    self.update_busy = false;
+                    self.update_status_note = Some(format!("Установлена актуальная версия v{CURRENT_VERSION}"));
+                    self.push_info_toast(format!("Обновлений нет (v{CURRENT_VERSION})"));
+                }
+                NetEvent::UpdateProgress(msg) => {
+                    self.update_busy = true;
+                    self.update_status_note = Some(msg);
+                }
+                NetEvent::UpdateError(err) => {
+                    self.update_busy = false;
+                    self.update_status_note = Some(err.clone());
+                    self.push_toast(err, true);
+                }
+                NetEvent::VersionUnsupported => {
+                    self.version_unsupported = true;
+                }
+                NetEvent::Notice(msg) => {
+                    self.push_toast(msg, false);
+                }
+                NetEvent::Error(err) => {
+                    self.push_toast(err, true);
+                }
+            }
+        }
+    }
+
+    fn process_tray_actions(&mut self) {
+        while let Some(action) = self.tray.try_recv() {
+            tracing::info!(?action, "Tray action received");
+            match action {
+                TrayAction::ToggleChat => {
+                    self.chat_collapsed = !self.chat_collapsed;
+                    if self.chat_collapsed {
+                        self.modal = ModalPanel::None;
+                        self.report_draft = None;
+                        self.context_menu = None;
+                        self.close_input();
+                    } else if self.modal == ModalPanel::None {
+                        self.unread_general = 0;
+                    }
+                }
+                TrayAction::OpenSettings => {
+                    self.chat_collapsed = false;
+                    self.context_menu = None;
+                    self.pending_ui_scale = Some(self.config.ui_scale);
+                    self.modal = ModalPanel::Settings;
+                    self.win32.focus_overlay();
+                }
+            }
+        }
+    }
+
+    fn open_input(&mut self, reason: &'static str) {
+        tracing::info!(reason, "Opening chat input");
+        self.chat_collapsed = false;
+        if self.active_tab == ChatTab::General {
+            self.unread_general = 0;
+        }
+        self.modal = ModalPanel::None;
+        self.context_menu = None;
+        self.input_active = true;
+        self.input_got_fg = false;
+        self.input_opened_at = Some(Instant::now());
+        self.request_input_focus = true;
+        self.pending_surrender_focus = false;
+        self.last_interactive_at = Some(Instant::now());
+        self.win32.sync_lbutton_state();
+        if reason == "hotkey" {
+            self.eat_opening_slash_frames = 3;
+        }
+        self.win32.focus_overlay();
+    }
+
+    fn close_input_internal(&mut self, return_game_focus: bool) {
+        if self.input_active {
+            tracing::info!("Closing chat input");
+        }
+        self.input_active = false;
+        self.input_got_fg = false;
+        self.input_opened_at = None;
+        self.request_input_focus = false;
+        self.pending_surrender_focus = true;
+        self.eat_opening_slash_frames = 0;
+        self.emoji_last_query.clear();
+        self.emoji_selected_idx = 0;
+        if return_game_focus {
+            self.win32.return_focus_to_game();
+        }
+    }
+
+    fn close_input(&mut self) {
+        self.close_input_internal(true);
+    }
+
+    fn current_target_room_id(&self) -> Option<String> {
+        match &self.active_tab {
+            ChatTab::General => self.active_room_id.clone(),
+            ChatTab::Dm(rid) => Some(rid.clone()),
+        }
+    }
+
+    fn send_current_input(&mut self) {
+        if self.input_text.contains(['\r', '\n']) {
+            self.input_text = self
+                .input_text
+                .replace("\r\n", " ")
+                .replace(['\r', '\n'], " ");
+        }
+        let trimmed = self.input_text.trim().to_string();
+        if trimmed.is_empty() {
+            self.close_input();
+            return;
+        }
+        if self.current_user.is_none() {
+            if self.game_logs.state.game_user_id.is_some()
+                && (self.game_logs.state.game_username.is_some()
+                    || self.game_logs.state.game_display_name.is_some())
+            {
+                self.net.send(NetCommand::AutoAuth {
+                    device_key: self.device_key.clone(),
+                    game_user_id: self.game_logs.state.game_user_id.clone(),
+                    game_username: self.game_logs.state.game_username.clone(),
+                    display_name: self.game_logs.state.game_display_name.clone(),
+                });
+                self.push_toast("Подключение к серверу...".to_string(), true);
+            } else {
+                self.push_toast("Зайдите в игру, чтобы писать в чат".to_string(), true);
+            }
+            return;
+        }
+        let Some(room_id) = self.current_target_room_id() else {
+            self.push_toast("Зайдите на сервер игры, чтобы писать в чат".to_string(), true);
+            self.input_text.clear();
+            self.close_input();
+            return;
+        };
+
+        let outbound_text: String = self
+            .emoji
+            .replace_shortcodes_in_text(&trimmed)
+            .chars()
+            .take(MAX_MESSAGE_LEN)
+            .collect();
+        let nonce = format!("{}", chrono::Utc::now().timestamp_millis());
+        self.net.send(NetCommand::SendMessage {
+            room_id,
+            text: outbound_text,
+            client_nonce: Some(nonce),
+        });
+        self.input_text.clear();
+        self.input_cursor_char_idx = None;
+        self.last_interactive_at = Some(Instant::now());
+        self.close_input();
+    }
+
+    fn step_e2e_visual_driver(&mut self, ctx: &egui::Context) {
+        if let Some(ref mut drv) = self.e2e_driver {
+            // Keep seeded E2E preview state deterministic even after live server Welcome/RoomHistory arrives
+            if drv.stage <= 2 && self.messages.is_empty() {
+                let now = chrono::Utc::now().timestamp_millis();
+                let seed_user = UserSummary {
+                    id: "u1".into(),
+                    username: "Tester1".into(),
+                    display_name: "Tester1".into(),
+                    verified: true,
+                    hide_verification: false,
+                    active_badge: Some("developer".into()),
+                    badges: vec![
+                        "alpha_tester".into(),
+                        "developer".into(),
+                    ],
+                    role_color: Some("#64B5F6".into()),
+                    role_name: None,
+                    external_user_id: Some("100001".into()),
+                    external_username: Some("Tester1".into()),
+                    custom_prefix: None,
+                    custom_prefix_color: None,
+                    custom_nick: None,
+                    custom_suffix: None,
+                    custom_suffix_color: None,
+                };
+                self.current_user = Some(seed_user.clone());
+                self.messages.push_back(ChatMessage {
+                    id: "e2e-1".into(),
+                    room_id: "inst:891852901:e2e".into(),
+                    author: seed_user,
+                    text: "Всем привет! Проверяю чат поверх игры".into(),
+                    kind: MessageKind::Normal,
+                    created_at: now,
+                });
+                self.messages.push_back(ChatMessage {
+                    id: "e2e-2".into(),
+                    room_id: "inst:891852901:e2e".into(),
+                    author: UserSummary {
+                        id: "u2".into(),
+                        username: "driver".into(),
+                        display_name: "Alex_RP".into(),
+                        verified: false,
+                        hide_verification: false,
+                        active_badge: Some("alpha_tester".into()),
+                        badges: vec![],
+                        role_color: None,
+                        role_name: None,
+                        external_user_id: Some("55112233".into()),
+                        external_username: Some("Alex_RP".into()),
+                        custom_prefix: None,
+                        custom_prefix_color: None,
+                        custom_nick: None,
+                        custom_suffix: None,
+                        custom_suffix_color: None,
+                    },
+                    text: "*достаёт ключи от Bayro и заводит двигатель*".into(),
+                    kind: MessageKind::RpAction,
+                    created_at: now + 1,
+                });
+                self.messages.push_back(ChatMessage {
+                    id: "e2e-3".into(),
+                    room_id: "inst:891852901:e2e".into(),
+                    author: UserSummary {
+                        id: "u3".into(),
+                        username: "mod".into(),
+                        display_name: "Vega".into(),
+                        verified: false,
+                        hide_verification: false,
+                        active_badge: Some("developer".into()),
+                        badges: vec![],
+                        role_color: None,
+                        role_name: None,
+                        external_user_id: Some("778899".into()),
+                        external_username: Some("VegaDev".into()),
+                        custom_prefix: None,
+                        custom_prefix_color: None,
+                        custom_nick: None,
+                        custom_suffix: None,
+                        custom_suffix_color: None,
+                    },
+                    text: "// @Tester1 всё ровно работает".into(),
+                    kind: MessageKind::Ooc,
+                    created_at: now + 2,
+                });
+            }
+            if drv.stage == 2 {
+                if let Some(ref mut u) = self.current_user {
+                    if u.badges.is_empty() {
+                        u.badges = vec![
+                            "alpha_tester".into(),
+                            "developer".into(),
+                        ];
+                        u.active_badge = Some("developer".into());
+                    }
+                }
+            }
+        }
+        let Some(ref mut drv) = self.e2e_driver else {
+            return;
+        };
+
+        let captured = ctx.input(|i| {
+            i.events.iter().find_map(|ev| {
+                if let egui::Event::Screenshot { image, .. } = ev {
+                    Some(Arc::clone(image))
+                } else {
+                    None
+                }
+            })
+        });
+
+        if let Some(img) = captured {
+            let file_path = drv.out_dir.join(format!("stage_{}.rgba", drv.stage));
+            let mut buf = Vec::with_capacity(8 + img.pixels.len() * 4);
+            buf.extend_from_slice(&(img.width() as u32).to_le_bytes());
+            buf.extend_from_slice(&(img.height() as u32).to_le_bytes());
+            for px in &img.pixels {
+                buf.extend_from_slice(&px.to_array());
+            }
+            let _ = std::fs::write(&file_path, buf);
+            tracing::info!(stage = drv.stage, w = img.width(), h = img.height(), "E2E screenshot saved");
+            drv.stage += 1;
+            drv.requested_shot = false;
+            drv.started_at = Instant::now();
+        }
+
+        if drv.stage == 0 && self.messages.is_empty() {
+            let now = chrono::Utc::now().timestamp_millis();
+            self.current_user = Some(UserSummary {
+                id: "u1".into(),
+                username: "Tester1".into(),
+                display_name: "Tester1".into(),
+                verified: true,
+                hide_verification: false,
+                active_badge: Some("developer".into()),
+                badges: vec![
+                    "alpha_tester".into(),
+                    "developer".into(),
+                ],
+                role_color: Some("#64B5F6".into()),
+                role_name: None,
+                external_user_id: Some("100001".into()),
+                external_username: Some("Tester1".into()),
+                custom_prefix: None,
+                custom_prefix_color: None,
+                custom_nick: None,
+                custom_suffix: None,
+                custom_suffix_color: None,
+            });
+            self.messages.push_back(ChatMessage {
+                id: "e2e-1".into(),
+                room_id: "inst:891852901:e2e".into(),
+                author: self.current_user.clone().unwrap(),
+                text: "Всем привет! Проверяю чат поверх игры".into(),
+                kind: MessageKind::Normal,
+                created_at: now,
+            });
+            self.messages.push_back(ChatMessage {
+                id: "e2e-2".into(),
+                room_id: "inst:891852901:e2e".into(),
+                author: UserSummary {
+                    id: "u2".into(),
+                    username: "driver".into(),
+                    display_name: "Alex_RP".into(),
+                    verified: false,
+                    hide_verification: false,
+                    active_badge: Some("alpha_tester".into()),
+                    badges: vec![],
+                    role_color: None,
+                    role_name: None,
+                    external_user_id: Some("55112233".into()),
+                    external_username: Some("Alex_RP".into()),
+                    custom_prefix: None,
+                    custom_prefix_color: None,
+                    custom_nick: None,
+                    custom_suffix: None,
+                    custom_suffix_color: None,
+                },
+                text: "*достаёт ключи от Bayro и заводит двигатель*".into(),
+                kind: MessageKind::RpAction,
+                created_at: now + 1,
+            });
+            self.messages.push_back(ChatMessage {
+                id: "e2e-3".into(),
+                room_id: "inst:891852901:e2e".into(),
+                author: UserSummary {
+                    id: "u3".into(),
+                    username: "mod".into(),
+                    display_name: "Vega".into(),
+                    verified: false,
+                    hide_verification: false,
+                    active_badge: Some("developer".into()),
+                    badges: vec![],
+                    role_color: None,
+                    role_name: None,
+                    external_user_id: Some("778899".into()),
+                    external_username: Some("VegaDev".into()),
+                    custom_prefix: None,
+                    custom_prefix_color: None,
+                    custom_nick: None,
+                    custom_suffix: None,
+                    custom_suffix_color: None,
+                },
+                text: "// @Tester1 всё ровно работает".into(),
+                kind: MessageKind::Ooc,
+                created_at: now + 2,
+            });
+            self.dm_threads.push(DmThread {
+                room_id: "dm:u1:u2".into(),
+                peer_name: "Alex_RP".into(),
+                peer_user: None,
+                messages: VecDeque::new(),
+                unread: 1,
+            });
+        }
+
+        match drv.stage {
+            0 => {
+                self.chat_collapsed = false;
+                self.input_active = false;
+                self.modal = ModalPanel::None;
+                self.active_tab = ChatTab::General;
+                self.bg_fade = 0.0;
+                self.last_interactive_at = None;
+            }
+            1 => {
+                self.chat_collapsed = false;
+                self.input_active = true;
+                self.modal = ModalPanel::None;
+                self.input_text = "Тестовое сообщение в чат!".into();
+                self.bg_fade = 1.0;
+                self.last_interactive_at = Some(Instant::now());
+            }
+            2 => {
+                self.chat_collapsed = false;
+                self.input_active = false;
+                self.modal = ModalPanel::Settings;
+                self.bg_fade = 1.0;
+                self.last_interactive_at = Some(Instant::now());
+            }
+            3 => {
+                self.chat_collapsed = true;
+                self.input_active = false;
+                self.modal = ModalPanel::None;
+                self.bg_fade = 0.0;
+            }
+            4 => {
+                self.chat_collapsed = false;
+                self.input_active = true;
+                self.modal = ModalPanel::None;
+                self.input_text = ":c".into();
+                self.input_cursor_char_idx = Some(2);
+                self.bg_fade = 1.0;
+                self.last_interactive_at = Some(Instant::now());
+            }
+            5 => {
+                self.chat_collapsed = false;
+                self.input_active = true;
+                self.modal = ModalPanel::None;
+                self.input_text = ":wilt".into();
+                self.input_cursor_char_idx = Some(5);
+                self.bg_fade = 1.0;
+                self.last_interactive_at = Some(Instant::now());
+            }
+            _ => return,
+        }
+
+        if !drv.requested_shot && drv.started_at.elapsed() >= Duration::from_millis(450) {
+            drv.requested_shot = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+    }
+}
+
+impl eframe::App for ChatOverlayApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_frame(ctx);
+    }
+}
+
+impl ChatOverlayApp {
+    fn render_frame(&mut self, ctx: &egui::Context) {
+        self.emoji.ensure_texture(ctx);
+
+        if self.pending_topmost_refresh {
+            self.pending_topmost_refresh = false;
+            self.win32.force_topmost_refresh();
+        }
+        if self.pending_surrender_focus {
+            self.pending_surrender_focus = false;
+            if let Some(fid) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(fid));
+            }
+        }
+
+        self.process_tray_actions();
+        self.process_net_events();
+        self.sync_game_session();
+        self.win32
+            .sync_watch_settings(&self.config.target_process_name, self.config.only_when_game_active);
+        self.step_e2e_visual_driver(ctx);
+
+        if let Some((_, _, until)) = self.toast {
+            if Instant::now() >= until {
+                self.toast = None;
+                self.dm_toast_room_id = None;
+            }
+        }
+
+        let target = self
+            .win32
+            .query_target_window(&self.config.target_process_name);
+        let should_show = if self.config.only_when_game_active {
+            target.running_and_visible && target.foreground
+        } else {
+            true
+        };
+
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let layout = self.layout_metrics(target, ppp);
+        let scale = layout.chat_scale;
+        let modal_open = self.modal != ModalPanel::None;
+        let top_scale = layout.topbar_scale;
+        let chat_width = layout.chat_width;
+        let msg_height = layout.msg_height;
+        let input_gap = 5.0 * scale;
+        let input_bar_est_h = 40.0 * scale;
+        let modal_width = chat_width;
+        let modal_height = msg_height + input_gap + input_bar_est_h;
+        let modal_scale = scale;
+        let effective_w = chat_width;
+        let effective_h = modal_height;
+        let desired_size = Vec2::new(
+            (effective_w + 16.0 * scale)
+                .ceil()
+                .max((layout.pill_offset_x + layout.slot_w * 2.0 + 16.0).ceil())
+                .max(380.0),
+            (layout.header_reserve_y + effective_h + 120.0 * scale)
+                .ceil()
+                .max(430.0),
+        );
+        // Never call InnerSize while the user is dragging or holding mouse button,
+        // and debounce by 180 ms so winit/OpenGL never stalls on Windows during scale adjustment.
+        let pointer_down = ctx.input(|i| i.pointer.primary_down());
+        if !pointer_down {
+            self.scale_dragging = false;
+        }
+        let scale_settled = !self.scale_dragging
+            && !pointer_down
+            && self
+                .scale_changed_at
+                .map(|t| t.elapsed() >= Duration::from_millis(180))
+                .unwrap_or(true);
+        if (self.last_viewport_size - desired_size).length_sq() > 1.0 && scale_settled {
+            self.last_viewport_size = desired_size;
+            self.scale_changed_at = None;
+            self.pending_topmost_refresh = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(desired_size));
+        } else if self.scale_changed_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(190));
+        }
+
+        let anchor = if !self.config.target_process_name.trim().is_empty() && target.running_and_visible
+        {
+            let ppp = ctx.pixels_per_point().max(0.5);
+            let pad_x = (layout.anchor_pad_x * ppp).round() as i32;
+            let pad_y = (layout.anchor_pad_y * ppp).round() as i32;
+            Some((target.left + pad_x, target.top + pad_y))
+        } else {
+            None
+        };
+
+        self.win32
+            .set_overlay_visible_and_anchor(should_show, anchor);
+
+        let game_is_fg = self
+            .win32
+            .is_target_game_foreground(&self.config.target_process_name);
+        let allow_hotkey_now = should_show
+            && !self.input_active
+            && self.modal == ModalPanel::None
+            && self.report_draft.is_none()
+            && self.context_menu.is_none()
+            && game_is_fg;
+
+        if self
+            .win32
+            .poll_open_hotkey(self.config.bare_slash_hotkey, allow_hotkey_now)
+        {
+            self.open_input("hotkey");
+        }
+
+        if self.input_active {
+            let own_fg = self.win32.is_own_window_foreground();
+            if own_fg {
+                self.input_got_fg = true;
+            } else if self.input_got_fg {
+                tracing::info!("Input lost foreground after acquiring focus -> closing input");
+                self.close_input_internal(false);
+            } else {
+                let past_grace = self
+                    .input_opened_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(80))
+                    .unwrap_or(true);
+                if past_grace
+                    && self
+                        .win32
+                        .poll_left_click_outside(self.last_pointer_over_click)
+                {
+                    tracing::info!("Left-clicked outside overlay while input open -> closing input");
+                    self.close_input();
+                } else if self
+                    .input_opened_at
+                    .map(|t| t.elapsed() < Duration::from_millis(220))
+                    .unwrap_or(false)
+                {
+                    self.win32.focus_overlay();
+                }
+            }
+        } else {
+            self.win32.sync_lbutton_state();
+        }
+
+        let mut click_rects: Vec<Rect> = Vec::new();
+        let mut hover_rects: Vec<Rect> = Vec::new();
+        let mut has_shimmer_nick = false;
+        let now_time_sec = ctx.input(|i| i.time);
+        let dt = if self.last_frame_time > 0.0 {
+            ((now_time_sec - self.last_frame_time) as f32).clamp(0.001, 0.1)
+        } else {
+            0.016
+        };
+        self.last_frame_time = now_time_sec;
+
+        if should_show {
+            let font_px = layout.font_px * self.config.chat_font_scale.clamp(0.75, 1.35);
+            let rounding = CornerRadius::same((6.0 * scale).round() as u8);
+            let btn_rounding = CornerRadius::same((4.0 * scale).round() as u8);
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(Margin::ZERO))
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let dot_color = if !self.ws_connected || self.current_user.is_none() {
+                        Color32::from_rgb(0x74, 0x7F, 0x8D)
+                    } else if self.active_room_id.is_some() {
+                        Color32::from_rgb(0x43, 0xB5, 0x81)
+                    } else {
+                        Color32::from_rgb(0xFA, 0xA6, 0x1A)
+                    };
+
+                    let panel_min = ui.max_rect().min;
+                    // Top bar pill [ 💬 | ⚙ ] placed right beside Roblox's [≡ | 💬] pill (44px tall, y=12..56, x=172)
+                    let pill_h = layout.pill_h;
+                    let slot_w = layout.slot_w;
+                    let pill_w = slot_w * 2.0;
+                    let pill_rounding = CornerRadius::same((pill_h * 0.5).round() as u8);
+                    let pill_origin = Pos2::new(
+                        panel_min.x + layout.pill_offset_x,
+                        panel_min.y + layout.pill_offset_y,
+                    );
+                    let pill_rect = Rect::from_min_size(pill_origin, Vec2::new(pill_w, pill_h));
+                    click_rects.push(pill_rect);
+
+                    let mut top_hovered = false;
+                    let mut toggle_clicked = false;
+                    let mut settings_clicked = false;
+                    let mut pill_tooltip: Option<(Rect, &'static str)> = None;
+
+                    let chat_is_open = !self.chat_collapsed && self.modal == ModalPanel::None;
+                    if self.is_general_chat_visible() {
+                        self.unread_general = 0;
+                    } else if chat_is_open {
+                        if let ChatTab::Dm(ref rid) = self.active_tab {
+                            if let Some(th) = self.dm_threads.iter_mut().find(|t| &t.room_id == rid) {
+                                th.unread = 0;
+                            }
+                        }
+                    }
+                    let dm_unread_total: u32 = self.dm_threads.iter().map(|t| t.unread).sum();
+                    let total_unread = self.unread_general.saturating_add(dm_unread_total);
+                    let pulse = ((ctx.input(|i| i.time) * 3.2).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+
+                    let bubble_badge = if chat_is_open {
+                        if dm_unread_total > 0 {
+                            ChatBubbleBadge::UnreadCount(dm_unread_total)
+                        } else {
+                            ChatBubbleBadge::StatusDot(dot_color)
+                        }
+                    } else if total_unread > 0 {
+                        ChatBubbleBadge::UnreadCount(total_unread)
+                    } else {
+                        ChatBubbleBadge::None
+                    };
+
+                    egui::Area::new(egui::Id::new("top_bar_pill"))
+                        .fixed_pos(pill_origin)
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            ui.set_min_size(Vec2::new(pill_w, pill_h));
+                            ui.set_max_size(Vec2::new(pill_w, pill_h));
+                            ui.painter().rect_filled(
+                                pill_rect,
+                                pill_rounding,
+                                Color32::from_rgba_unmultiplied(18, 18, 22, 232),
+                            );
+
+                            let icon_scale = top_scale * 1.28;
+                            let circle_r = 18.0 * top_scale;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+
+                                // Slot 1: Open / Close chat
+                                let (r1, resp1) = ui.allocate_exact_size(
+                                    Vec2::new(slot_w, pill_h),
+                                    egui::Sense::click(),
+                                );
+                                let has_pill_unread = total_unread > 0 && (!chat_is_open || dm_unread_total > 0);
+                                if has_pill_unread {
+                                    let glow_a = (55.0 + pulse * 105.0).round() as u8;
+                                    ui.painter().circle_filled(
+                                        r1.center(),
+                                        circle_r,
+                                        Color32::from_rgba_unmultiplied(0, 102, 255, glow_a),
+                                    );
+                                    ui.painter().circle_stroke(
+                                        r1.center(),
+                                        circle_r,
+                                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(96, 165, 250, (120.0 + pulse * 120.0).round() as u8)),
+                                    );
+                                }
+                                if resp1.hovered() {
+                                    top_hovered = true;
+                                    ui.painter().circle_filled(
+                                        r1.center(),
+                                        circle_r,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                                    );
+                                    pill_tooltip = Some((
+                                        r1,
+                                        if self.chat_collapsed {
+                                            "Открыть чат"
+                                        } else {
+                                            "Закрыть чат"
+                                        },
+                                    ));
+                                }
+                                let icon_color1 = if has_pill_unread {
+                                    let mix = 0.45 + 0.55 * pulse;
+                                    Color32::from_rgb(
+                                        (135.0 + 120.0 * mix).round() as u8,
+                                        (190.0 + 65.0 * mix).round() as u8,
+                                        255,
+                                    )
+                                } else if !self.chat_collapsed {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+                                };
+                                draw_chat_bubble_icon(
+                                    ui.painter(),
+                                    r1.center(),
+                                    icon_scale,
+                                    icon_color1,
+                                    bubble_badge,
+                                );
+                                if resp1.clicked() {
+                                    toggle_clicked = true;
+                                }
+
+                                // Slot 2: Settings
+                                let (r2, resp2) = ui.allocate_exact_size(
+                                    Vec2::new(slot_w, pill_h),
+                                    egui::Sense::click(),
+                                );
+                                if resp2.hovered() || self.modal != ModalPanel::None {
+                                    if resp2.hovered() {
+                                        top_hovered = true;
+                                        pill_tooltip = Some((r2, "Настройки"));
+                                    }
+                                    ui.painter().circle_filled(
+                                        r2.center(),
+                                        circle_r,
+                                        Color32::from_rgba_unmultiplied(
+                                            255,
+                                            255,
+                                            255,
+                                            if resp2.hovered() { 20 } else { 12 },
+                                        ),
+                                    );
+                                }
+                                draw_gear_icon(ui.painter(), r2.center(), icon_scale, Color32::WHITE);
+                                if resp2.clicked() {
+                                    settings_clicked = true;
+                                }
+                            });
+                        });
+
+                    if let Some((anchor_rect, tip_text)) = pill_tooltip {
+                        draw_roblox_tooltip(ctx, anchor_rect, tip_text, top_scale);
+                    }
+
+                    // Reserve the exact 54px top header strip so the chat window sits at y = 62 (matching main.js & Roblox!)
+                    ui.add_space(layout.header_reserve_y);
+
+                    if toggle_clicked {
+                        if self.modal != ModalPanel::None {
+                            self.pending_ui_scale = None;
+                            self.modal = ModalPanel::None;
+                            self.chat_collapsed = false;
+                            if self.active_tab == ChatTab::General {
+                                self.unread_general = 0;
+                            }
+                            self.win32.return_focus_to_game();
+                        } else {
+                            self.chat_collapsed = !self.chat_collapsed;
+                            if self.chat_collapsed {
+                                self.report_draft = None;
+                                self.context_menu = None;
+                                self.close_input();
+                            } else if self.active_tab == ChatTab::General {
+                                self.unread_general = 0;
+                            }
+                        }
+                    }
+                    if settings_clicked {
+                        self.chat_collapsed = false;
+                        self.context_menu = None;
+                        self.report_draft = None;
+                        self.modal = if self.modal == ModalPanel::Settings {
+                            self.pending_ui_scale = None;
+                            if self.active_tab == ChatTab::General {
+                                self.unread_general = 0;
+                            }
+                            self.win32.return_focus_to_game();
+                            ModalPanel::None
+                        } else {
+                            self.close_input();
+                            self.pending_ui_scale = Some(self.config.ui_scale);
+                            self.win32.focus_overlay();
+                            ModalPanel::Settings
+                        };
+                    }
+
+                    // Unified chat box: shows either message feed OR settings container!
+                    if !self.chat_collapsed {
+                        let is_actively_used = modal_open
+                            || self.input_active
+                            || self.report_draft.is_some()
+                            || self.context_menu.is_some()
+                            || self.last_pointer_over_hover
+                            || top_hovered;
+
+                        if self.e2e_driver.is_none() {
+                            if is_actively_used {
+                                self.last_interactive_at = Some(Instant::now());
+                                self.bg_fade = (self.bg_fade + dt / 0.12).min(1.0);
+                            } else if let Some(t) = self.last_interactive_at {
+                                let elapsed = t.elapsed().as_secs_f32();
+                                if elapsed < 3.0 {
+                                    self.bg_fade = 1.0;
+                                } else if elapsed < 3.3 {
+                                    let p = ((elapsed - 3.0) / 0.3).clamp(0.0, 1.0);
+                                    let ease = 1.0 - p * p * (3.0 - 2.0 * p);
+                                    self.bg_fade = ease;
+                                } else {
+                                    self.bg_fade = 0.0;
+                                    self.last_interactive_at = None;
+                                }
+                            } else {
+                                self.bg_fade = 0.0;
+                            }
+                        }
+
+                        let fade = if modal_open { 1.0 } else { self.bg_fade };
+                        let chat_bg = if fade <= 0.005 {
+                            Color32::TRANSPARENT
+                        } else {
+                            Color32::from_rgba_unmultiplied(15, 16, 20, (184.0 * fade).round() as u8)
+                        };
+
+                        let mut row_action: Option<RowAction> = None;
+                        let mut tab_switch: Option<ChatTab> = None;
+                        let mut tab_close: Option<String> = None;
+                        let feed_origin = ui.cursor().min;
+
+                        let ui_scale_active = if modal_open { modal_scale } else { scale };
+                        let box_w = if modal_open { modal_width } else { chat_width };
+                        let total_feed_h = if modal_open { modal_height } else { msg_height };
+                        let has_tabs = !self.dm_threads.is_empty();
+                        let list_inner_h = (total_feed_h - 20.0 * scale).max(80.0);
+
+                        let modal_rounding = CornerRadius::same((8.0 * modal_scale).round() as u8);
+                        let modal_btn_rounding = CornerRadius::same((5.0 * modal_scale).round() as u8);
+
+                        // Frameless borderless containers across chat, input, and settings
+                        let feed_frame = egui::Frame::NONE
+                            .fill(chat_bg)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(if modal_open { modal_rounding } else { rounding })
+                            .inner_margin(Margin::same((10.0 * ui_scale_active).round() as i8));
+
+                        let tab_key = match &self.active_tab {
+                            ChatTab::General => "general".to_string(),
+                            ChatTab::Dm(rid) => rid.clone(),
+                        };
+
+                        let feed_resp = feed_frame.show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = if modal_open { 5.0 * modal_scale } else { 2.0 * scale };
+                            // Keep scrollbar width fixed on hover/drag so only its color brightens.
+                            {
+                                let scroll_st = &mut ui.style_mut().spacing.scroll;
+                                let bar_w = (4.0 * ui_scale_active).max(3.0);
+                                scroll_st.floating = true;
+                                scroll_st.bar_width = bar_w;
+                                scroll_st.floating_width = bar_w;
+                                scroll_st.floating_allocated_width = 0.0;
+                            }
+                            ui.set_width(box_w - 20.0 * ui_scale_active);
+                            ui.set_height(total_feed_h - 20.0 * ui_scale_active);
+
+                            if modal_open {
+                                self.feed_was_hidden = true;
+                                ScrollArea::vertical()
+                                    .id_salt("modal_scroll")
+                                    .max_height((total_feed_h - 20.0 * modal_scale).max(160.0))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0 * modal_scale;
+                                        ui.set_width(box_w - 22.0 * modal_scale);
+                                        self.render_modal(
+                                            ui,
+                                            modal_scale,
+                                            ctx,
+                                            modal_rounding,
+                                            modal_btn_rounding,
+                                        );
+                                    });
+                                return;
+                            }
+
+                            let self_username = self
+                                .current_user
+                                .as_ref()
+                                .map(|u| u.username.as_str())
+                                .unwrap_or("");
+                            let self_ext_username = self
+                                .current_user
+                                .as_ref()
+                                .and_then(|u| u.external_username.as_deref())
+                                .unwrap_or("");
+                            let self_display = self
+                                .current_user
+                                .as_ref()
+                                .map(|u| u.display_name.as_str())
+                                .unwrap_or("");
+                            let self_custom_nick = self
+                                .current_user
+                                .as_ref()
+                                .and_then(|u| u.custom_nick.as_deref())
+                                .unwrap_or("");
+
+                            let active_msgs: Vec<ChatMessage> = match &self.active_tab {
+                                ChatTab::General => self.messages.iter().cloned().collect(),
+                                ChatTab::Dm(rid) => self
+                                    .dm_threads
+                                    .iter()
+                                    .find(|t| &t.room_id == rid)
+                                    .map(|t| t.messages.iter().cloned().collect())
+                                    .unwrap_or_default(),
+                            };
+
+                            let mut scroll_state = self
+                                .scroll_states
+                                .get(&tab_key)
+                                .cloned()
+                                .unwrap_or_default();
+
+                            let mut restore_offset: Option<f32> = None;
+                            if self.feed_was_hidden {
+                                if scroll_state.pinned_to_bottom {
+                                    restore_offset = Some(1_000_000.0);
+                                } else if let Some(ref anchor_id) = scroll_state.anchor_msg_id {
+                                    if let Some(prev_rows) = self.msg_layout_cache.get(&tab_key) {
+                                        if let Some((_, rel_y, _)) =
+                                            prev_rows.iter().find(|(id, _, _)| id == anchor_id)
+                                        {
+                                            restore_offset = Some((rel_y + scroll_state.anchor_delta_y).max(0.0));
+                                        } else {
+                                            restore_offset = Some(scroll_state.last_offset_y);
+                                        }
+                                    } else {
+                                        restore_offset = Some(scroll_state.last_offset_y);
+                                    }
+                                } else {
+                                    restore_offset = Some(scroll_state.last_offset_y);
+                                }
+                            } else if !scroll_state.pinned_to_bottom {
+                                // Keep anchored message pinned at the exact same pixel even if new messages arrive or front trims!
+                                if let Some(ref anchor_id) = scroll_state.anchor_msg_id {
+                                    if let Some(prev_rows) = self.msg_layout_cache.get(&tab_key) {
+                                        if let Some((_, cur_rel_y, _)) =
+                                            prev_rows.iter().find(|(id, _, _)| id == anchor_id)
+                                        {
+                                            let expected = (cur_rel_y + scroll_state.anchor_delta_y).max(0.0);
+                                            if (expected - scroll_state.last_offset_y).abs() > 0.5 {
+                                                restore_offset = Some(expected);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let mut scroll_area = ScrollArea::vertical()
+                                .id_salt(("chat_feed_scroll", &tab_key))
+                                .max_height(list_inner_h)
+                                .auto_shrink([false, false])
+                                .stick_to_bottom(scroll_state.pinned_to_bottom);
+                            if let Some(off_y) = restore_offset {
+                                scroll_area = scroll_area.vertical_scroll_offset(off_y);
+                            }
+
+                            let mut row_positions: Vec<(String, f32, f32)> = Vec::with_capacity(active_msgs.len());
+                            let scroll_out = scroll_area.show(ui, |ui| {
+                                ui.set_max_width(chat_width - 26.0 * scale);
+                                let content_origin_y = ui.cursor().min.y;
+
+                                if active_msgs.is_empty() && fade > 0.05 {
+                                    if has_tabs {
+                                        ui.add_space(28.0 * scale);
+                                    }
+                                    let hint = match &self.active_tab {
+                                        ChatTab::Dm(rid) => {
+                                            let peer = self
+                                                .dm_threads
+                                                .iter()
+                                                .find(|t| &t.room_id == rid)
+                                                .map(|t| {
+                                                    t.peer_user
+                                                        .as_ref()
+                                                        .map(|u| effective_user_nick(u, self.config.show_username))
+                                                        .unwrap_or(t.peer_name.as_str())
+                                                })
+                                                .unwrap_or("игроком");
+                                            format!("Личный чат с {peer} — напишите сообщение ниже")
+                                        }
+                                        ChatTab::General => {
+                                            if self.active_room_id.is_some() {
+                                                "Чат сервера — нажмите / чтобы написать".to_string()
+                                            } else {
+                                                "Чат подключится автоматически при входе на сервер".to_string()
+                                            }
+                                        }
+                                    };
+                                    shadowed_label(
+                                        ui,
+                                        &hint,
+                                        13.0 * scale,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, (190.0 * fade).round() as u8),
+                                        false,
+                                    );
+                                }
+
+                                let is_dm_tab = matches!(self.active_tab, ChatTab::Dm(_));
+
+                                for msg in &active_msgs {
+                                    let mentioned = text_mentions_any(
+                                        &msg.text,
+                                        &[self_username, self_ext_username, self_display, self_custom_nick],
+                                    );
+
+                                    let row_start_y = ui.cursor().min.y;
+                                    let (act, used_shimmer) = render_message_row(
+                                        ui,
+                                        msg,
+                                        &self.config,
+                                        &self.emoji,
+                                        mentioned,
+                                        font_px,
+                                        scale,
+                                        is_dm_tab,
+                                        self_username,
+                                        now_time_sec,
+                                    );
+                                    let row_end_y = ui.cursor().min.y;
+                                    row_positions.push((
+                                        msg.id.clone(),
+                                        row_start_y - content_origin_y,
+                                        (row_end_y - row_start_y).max(1.0),
+                                    ));
+                                    has_shimmer_nick |= used_shimmer;
+                                    if let Some(act) = act {
+                                        row_action = Some(act);
+                                    }
+                                }
+                            });
+
+                            self.feed_was_hidden = false;
+                            let max_scroll = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                            let cur_y = scroll_out.state.offset.y.clamp(0.0, max_scroll);
+                            let user_interacted_scroll = ctx.input(|i| {
+                                i.raw_scroll_delta.y.abs() > 0.01
+                                    || i.smooth_scroll_delta.y.abs() > 0.01
+                                    || (i.pointer.primary_down()
+                                        && i.pointer
+                                            .interact_pos()
+                                            .map(|p| scroll_out.inner_rect.expand(12.0).contains(p))
+                                            .unwrap_or(false))
+                            });
+
+                            if max_scroll <= 1.0 {
+                                scroll_state.pinned_to_bottom = true;
+                                scroll_state.anchor_msg_id = None;
+                                scroll_state.anchor_delta_y = 0.0;
+                                scroll_state.last_offset_y = 0.0;
+                            } else if user_interacted_scroll {
+                                scroll_state.pinned_to_bottom = cur_y >= max_scroll - 4.0;
+                                scroll_state.last_offset_y = cur_y;
+                                if !scroll_state.pinned_to_bottom {
+                                    if let Some((aid, ay, _)) = row_positions
+                                        .iter()
+                                        .find(|(_, ry, rh)| ry + rh > cur_y)
+                                        .or_else(|| row_positions.last())
+                                    {
+                                        scroll_state.anchor_msg_id = Some(aid.clone());
+                                        scroll_state.anchor_delta_y = cur_y - *ay;
+                                    }
+                                } else {
+                                    scroll_state.anchor_msg_id = None;
+                                    scroll_state.anchor_delta_y = 0.0;
+                                }
+                            } else {
+                                // Preserve pinned/unpinned status across new messages & frame restores
+                                scroll_state.last_offset_y = cur_y;
+                                if !scroll_state.pinned_to_bottom {
+                                    if let Some(ref aid) = scroll_state.anchor_msg_id {
+                                        if !row_positions.iter().any(|(id, _, _)| id == aid) {
+                                            if let Some((first_id, fy, _)) = row_positions.first() {
+                                                scroll_state.anchor_msg_id = Some(first_id.clone());
+                                                scroll_state.anchor_delta_y = cur_y - *fy;
+                                            }
+                                        }
+                                    } else if let Some((aid, ay, _)) = row_positions
+                                        .iter()
+                                        .find(|(_, ry, rh)| ry + rh > cur_y)
+                                        .or_else(|| row_positions.last())
+                                    {
+                                        scroll_state.anchor_msg_id = Some(aid.clone());
+                                        scroll_state.anchor_delta_y = cur_y - *ay;
+                                    }
+                                }
+                            }
+
+                            self.scroll_states.insert(tab_key.clone(), scroll_state);
+                            self.msg_layout_cache.insert(tab_key.clone(), row_positions);
+                        });
+
+                        let feed_rect = Rect::from_min_size(
+                            feed_origin,
+                            Vec2::new(box_w, total_feed_h.max(feed_resp.response.rect.height())),
+                        );
+
+                        if modal_open {
+                            hover_rects.push(feed_rect);
+                            click_rects.push(feed_rect);
+                        } else {
+                            let has_any_unread =
+                                self.unread_general > 0 || self.dm_threads.iter().any(|t| t.unread > 0);
+                            let tab_alpha = if has_any_unread { 1.0 } else { fade };
+
+                            // Floating Channel / DM tabs overlaid directly on top of the feed with a full-width dark curtain gradient behind buttons
+                            if has_tabs && tab_alpha > 0.01 {
+                                let tab_h = 23.0 * scale;
+                                let tabs_origin = feed_rect.min + Vec2::new(10.0 * scale, 7.0 * scale);
+                                let tabs_area = egui::Area::new(egui::Id::new("overlay_dm_tabs"))
+                                    .fixed_pos(tabs_origin)
+                                    .order(egui::Order::Foreground)
+                                    .show(ctx, |ui| {
+                                        ui.set_max_width(chat_width - 20.0 * scale);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::splat(5.0 * scale);
+                                            let gen_active = self.active_tab == ChatTab::General;
+                                            let gen_unread = !gen_active && self.unread_general > 0;
+                                            let (gen_bg, gen_stroke) = if gen_active {
+                                                (
+                                                    Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 * tab_alpha).round() as u8),
+                                                    Stroke::NONE,
+                                                )
+                                            } else if gen_unread {
+                                                (
+                                                    Color32::from_rgba_unmultiplied(0, 102, 255, (125.0 * tab_alpha).round() as u8),
+                                                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(59, 130, 246, (230.0 * tab_alpha).round() as u8)),
+                                                )
+                                            } else {
+                                                (
+                                                    Color32::from_rgba_unmultiplied(12, 13, 18, (185.0 * tab_alpha).round() as u8),
+                                                    Stroke::NONE,
+                                                )
+                                            };
+                                            let gen_label = if gen_unread {
+                                                format!("Общий ({})", self.unread_general)
+                                            } else {
+                                                "Общий".to_string()
+                                            };
+                                            egui::Frame::NONE
+                                                .fill(gen_bg)
+                                                .stroke(gen_stroke)
+                                                .corner_radius(btn_rounding)
+                                                .inner_margin(Margin::symmetric((8.0 * scale).round() as i8, 0))
+                                                .show(ui, |ui| {
+                                                    ui.set_height(tab_h);
+                                                    ui.horizontal_centered(|ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    RichText::new(gen_label)
+                                                                        .font(semibold_font(12.0 * scale))
+                                                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * tab_alpha).round() as u8)),
+                                                                )
+                                                                .sense(egui::Sense::click()),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            tab_switch = Some(ChatTab::General);
+                                                        }
+                                                    });
+                                                });
+
+                                            for thread in &self.dm_threads {
+                                                let shown_peer = thread
+                                                    .peer_user
+                                                    .as_ref()
+                                                    .map(|u| effective_user_nick(u, self.config.show_username))
+                                                    .unwrap_or(thread.peer_name.as_str());
+                                                let is_curr = matches!(&self.active_tab, ChatTab::Dm(r) if r == &thread.room_id);
+                                                let has_unread_dm = !is_curr && thread.unread > 0;
+                                                let (bg, tab_stroke) = if is_curr {
+                                                    (
+                                                        Color32::from_rgba_unmultiplied(0, 102, 255, (150.0 * tab_alpha).round() as u8),
+                                                        Stroke::NONE,
+                                                    )
+                                                } else if has_unread_dm {
+                                                    let a = (85.0 + pulse * 105.0).round() as u8;
+                                                    let ba = (140.0 + pulse * 115.0).round() as u8;
+                                                    (
+                                                        Color32::from_rgba_unmultiplied(0, 102, 255, a),
+                                                        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(96, 165, 250, ba)),
+                                                    )
+                                                } else {
+                                                    (
+                                                        Color32::from_rgba_unmultiplied(12, 13, 18, (185.0 * tab_alpha).round() as u8),
+                                                        Stroke::NONE,
+                                                    )
+                                                };
+                                                let label = if thread.unread > 0 {
+                                                    format!("@{} ({})", shown_peer, thread.unread)
+                                                } else {
+                                                    format!("@{}", shown_peer)
+                                                };
+                                                egui::Frame::NONE
+                                                    .fill(bg)
+                                                    .stroke(tab_stroke)
+                                                    .corner_radius(btn_rounding)
+                                                    .inner_margin(Margin::symmetric((8.0 * scale).round() as i8, 0))
+                                                    .show(ui, |ui| {
+                                                        ui.set_height(tab_h);
+                                                        ui.horizontal_centered(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0 * scale;
+                                                            if ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(label)
+                                                                            .font(semibold_font(12.0 * scale))
+                                                                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * tab_alpha).round() as u8)),
+                                                                    )
+                                                                    .sense(egui::Sense::click()),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                tab_switch =
+                                                                    Some(ChatTab::Dm(thread.room_id.clone()));
+                                                            }
+                                                            if ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        RichText::new("×")
+                                                                            .font(semibold_font(12.5 * scale))
+                                                                            .color(Color32::from_rgba_unmultiplied(220, 224, 232, (255.0 * tab_alpha).round() as u8)),
+                                                                    )
+                                                                    .sense(egui::Sense::click()),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                tab_close = Some(thread.room_id.clone());
+                                                            }
+                                                        });
+                                                    });
+                                            }
+                                        });
+                                    });
+                                let tabs_rect = tabs_area.response.rect;
+                                let solid_y = (tabs_rect.bottom() + 4.0 * scale).min(feed_rect.bottom());
+                                let fade_y = (solid_y + 24.0 * scale).min(feed_rect.bottom());
+                                let solid_col = Color32::from_rgba_unmultiplied(
+                                    14,
+                                    15,
+                                    20,
+                                    (242.0 * tab_alpha).round() as u8,
+                                );
+                                let bot_col = Color32::from_rgba_unmultiplied(14, 15, 20, 0);
+                                let mut mesh = egui::Mesh::default();
+                                let v0 = mesh.vertices.len() as u32;
+                                mesh.colored_vertex(feed_rect.left_top(), solid_col);
+                                mesh.colored_vertex(feed_rect.right_top(), solid_col);
+                                mesh.colored_vertex(Pos2::new(feed_rect.right(), solid_y), solid_col);
+                                mesh.colored_vertex(Pos2::new(feed_rect.left(), solid_y), solid_col);
+                                mesh.add_triangle(v0, v0 + 1, v0 + 2);
+                                mesh.add_triangle(v0, v0 + 2, v0 + 3);
+                                if fade_y > solid_y {
+                                    let v1 = mesh.vertices.len() as u32;
+                                    mesh.colored_vertex(Pos2::new(feed_rect.left(), solid_y), solid_col);
+                                    mesh.colored_vertex(Pos2::new(feed_rect.right(), solid_y), solid_col);
+                                    mesh.colored_vertex(Pos2::new(feed_rect.right(), fade_y), bot_col);
+                                    mesh.colored_vertex(Pos2::new(feed_rect.left(), fade_y), bot_col);
+                                    mesh.add_triangle(v1, v1 + 1, v1 + 2);
+                                    mesh.add_triangle(v1, v1 + 2, v1 + 3);
+                                }
+                                ctx.layer_painter(egui::LayerId::new(
+                                    egui::Order::Middle,
+                                    egui::Id::new("dm_tabs_grad"),
+                                ))
+                                .add(egui::Shape::mesh(mesh));
+
+                                hover_rects.push(tabs_rect);
+                                if is_actively_used || has_any_unread {
+                                    click_rects.push(tabs_rect);
+                                }
+                            }
+
+                            if !is_actively_used {
+                                // Allow hovering anywhere over the chat feed or the 1-line input slot below it
+                                // to reveal the interactive chat & input bar without blocking idle clicks.
+                                let idle_hover_rect = Rect::from_min_size(
+                                    feed_rect.min,
+                                    Vec2::new(chat_width, feed_rect.height() + input_gap + 42.0 * scale),
+                                );
+                                hover_rects.push(idle_hover_rect);
+                            }
+
+                            if let Some(t) = tab_switch {
+                                match t {
+                                    ChatTab::General => {
+                                        self.unread_general = 0;
+                                    }
+                                    ChatTab::Dm(ref rid) => {
+                                        if let Some(th) =
+                                            self.dm_threads.iter_mut().find(|x| &x.room_id == rid)
+                                        {
+                                            th.unread = 0;
+                                        }
+                                    }
+                                }
+                                self.active_tab = t;
+                                self.feed_was_hidden = true;
+                            }
+                            if let Some(rid) = tab_close {
+                                self.close_dm_tab(&rid);
+                                self.feed_was_hidden = true;
+                            }
+                            if let Some(act) = row_action {
+                                match act {
+                                    RowAction::OpenDm(peer) => self.open_dm_with(&peer),
+                                    RowAction::OpenContextMenu(pos, msg) => {
+                                        self.context_menu = Some(MessageContextMenu { pos, message: msg });
+                                        self.win32.focus_overlay();
+                                    }
+                                }
+                            }
+
+                            // Input bar (frameless borderless dark translucent, 3s cooldown + 0.3s fade)
+                            if fade > 0.005 {
+                                ui.add_space(input_gap);
+                                let input_bg = Color32::from_rgba_unmultiplied(
+                                    15,
+                                    16,
+                                    20,
+                                    (204.0 * fade).round() as u8,
+                                );
+                                let input_frame = egui::Frame::NONE
+                                    .fill(input_bg)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(rounding)
+                                    .inner_margin(Margin::same((10.0 * scale).round() as i8));
+
+                                // Check emoji autocomplete query before TextEdit so Up/Down/Enter/Tab are intercepted cleanly
+                                let active_query = if self.input_active {
+                                    active_emoji_query(&self.input_text, self.input_cursor_char_idx)
+                                } else {
+                                    None
+                                };
+                                let mut emoji_query_changed = false;
+                                let suggestions: Vec<crate::emoji::EmojiEntry> = active_query
+                                    .as_ref()
+                                    .map(|(_, _, q)| {
+                                        if q != &self.emoji_last_query {
+                                            self.emoji_last_query = q.clone();
+                                            self.emoji_selected_idx = 0;
+                                            emoji_query_changed = true;
+                                        }
+                                        self.emoji.suggest(q, 24).into_iter().cloned().collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !suggestions.is_empty() {
+                                    self.emoji_selected_idx =
+                                        self.emoji_selected_idx.min(suggestions.len() - 1);
+                                } else if active_query.is_none() {
+                                    self.emoji_last_query.clear();
+                                    self.emoji_selected_idx = 0;
+                                }
+
+                                let mut pick_emoji: Option<String> = None;
+                                let mut nav_moved = false;
+                                let mut submit_on_enter = false;
+                                if self.input_active {
+                                    if !suggestions.is_empty() {
+                                        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+                                            self.emoji_selected_idx = if self.emoji_selected_idx == 0 {
+                                                suggestions.len() - 1
+                                            } else {
+                                                self.emoji_selected_idx - 1
+                                            };
+                                            nav_moved = true;
+                                        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
+                                            self.emoji_selected_idx =
+                                                (self.emoji_selected_idx + 1) % suggestions.len();
+                                            nav_moved = true;
+                                        } else if ctx.input_mut(|i| {
+                                            i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                                                || i.consume_key(egui::Modifiers::NONE, Key::Tab)
+                                        }) {
+                                            if let Some(entry) = suggestions.get(self.emoji_selected_idx) {
+                                                pick_emoji = Some(entry.unicode.clone());
+                                            }
+                                        }
+                                    } else if ctx.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                                    }) {
+                                        submit_on_enter = true;
+                                    }
+                                }
+
+                                let mut send_clicked = false;
+                                let mut edit_id_opt: Option<egui::Id> = None;
+                                let mut edit_clicked = false;
+                                let text_alpha = (255.0 * fade).round() as u8;
+                                let hint_alpha = (115.0 * fade).round() as u8;
+
+                                let input_resp = input_frame.show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0 * scale, 3.0 * scale);
+                                    ui.set_width(chat_width - 20.0 * scale);
+                                    ui.set_min_height(20.0 * scale);
+                                    ui.horizontal(|ui| {
+                                        let placeholder = match &self.active_tab {
+                                            ChatTab::Dm(rid) => {
+                                                let peer = self
+                                                    .dm_threads
+                                                    .iter()
+                                                    .find(|t| &t.room_id == rid)
+                                                    .map(|t| {
+                                                        t.peer_user
+                                                            .as_ref()
+                                                            .map(|u| effective_user_nick(u, self.config.show_username))
+                                                            .unwrap_or(t.peer_name.as_str())
+                                                    })
+                                                    .unwrap_or("PM");
+                                                format!("Сообщение для {peer}...")
+                                            }
+                                            ChatTab::General => {
+                                                if self.config.bare_slash_hotkey {
+                                                    "Чтобы писать, нажмите сюда или на кнопку /".to_string()
+                                                } else {
+                                                    "Нажмите Alt + / для ввода".to_string()
+                                                }
+                                            }
+                                        };
+                                        let edit_w = chat_width - 84.0 * scale;
+                                        let input_font = FontId::proportional(14.0 * scale);
+                                        let emoji_ref = &self.emoji;
+                                        let mut emoji_overlay_positions: Vec<(u16, usize, usize)> = Vec::new();
+                                        let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                                            let mut job = egui::text::LayoutJob::default();
+                                            job.wrap.max_width = wrap_width;
+                                            let mut char_cursor = 0usize;
+                                            for seg in emoji_ref.split_text(text) {
+                                                match seg {
+                                                    TextOrEmoji::Text(s) => {
+                                                        let cnt = s.chars().count();
+                                                        job.append(
+                                                            s,
+                                                            0.0,
+                                                            egui::TextFormat {
+                                                                font_id: input_font.clone(),
+                                                                color: Color32::from_rgba_unmultiplied(255, 255, 255, text_alpha),
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                        char_cursor += cnt;
+                                                    }
+                                                    TextOrEmoji::Emoji { unicode, index } => {
+                                                        let cnt = unicode.chars().count();
+                                                        let glyph_w = ui.fonts(|f| {
+                                                            f.layout_no_wrap(
+                                                                unicode.to_owned(),
+                                                                input_font.clone(),
+                                                                Color32::WHITE,
+                                                            )
+                                                            .size()
+                                                            .x
+                                                        });
+                                                        let target_w = 16.0 * scale;
+                                                        let extra = (target_w - glyph_w).max(0.0);
+                                                        job.append(
+                                                            unicode,
+                                                            0.0,
+                                                            egui::TextFormat {
+                                                                font_id: input_font.clone(),
+                                                                color: Color32::TRANSPARENT,
+                                                                extra_letter_spacing: extra,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                        emoji_overlay_positions.push((index, char_cursor, char_cursor + cnt));
+                                                        char_cursor += cnt;
+                                                    }
+                                                }
+                                            }
+                                            ui.fonts(|f| f.layout_job(job))
+                                        };
+
+                                        let te_id = egui::Id::new("chat_input_edit");
+                                        if self.pending_cursor_to_end {
+                                            let end_idx = self.input_text.chars().count();
+                                            if let Some(mut state) = egui::TextEdit::load_state(ctx, te_id) {
+                                                let c = egui::text::CCursor::new(end_idx);
+                                                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(c)));
+                                                state.store(ctx, te_id);
+                                            }
+                                            self.input_cursor_char_idx = Some(end_idx);
+                                        }
+
+                                        let te = TextEdit::multiline(&mut self.input_text)
+                                            .id(te_id)
+                                            .hint_text(
+                                                RichText::new(placeholder)
+                                                    .color(Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, hint_alpha,
+                                                    ))
+                                                    .size(14.0 * scale),
+                                            )
+                                            .desired_rows(1)
+                                            .desired_width(edit_w)
+                                            .frame(false)
+                                            .layouter(&mut layouter);
+                                        let te_out = te.show(ui);
+                                        let edit_resp = te_out.response;
+                                        edit_id_opt = Some(edit_resp.id);
+                                        edit_clicked = edit_resp.clicked() || edit_resp.gained_focus();
+
+                                        if self.input_text.contains(['\r', '\n']) {
+                                            self.input_text = self
+                                                .input_text
+                                                .replace("\r\n", " ")
+                                                .replace(['\r', '\n'], " ");
+                                        }
+
+                                        if self.pending_cursor_to_end {
+                                            let end_idx = self.input_text.chars().count();
+                                            if let Some(mut state) = egui::TextEdit::load_state(ctx, edit_resp.id) {
+                                                let c = egui::text::CCursor::new(end_idx);
+                                                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(c)));
+                                                state.store(ctx, edit_resp.id);
+                                            }
+                                            self.input_cursor_char_idx = Some(end_idx);
+                                            if edit_resp.has_focus() {
+                                                self.pending_cursor_to_end = false;
+                                            }
+                                        }
+
+                                        // Draw crisp Twemoji sprites over emoji chars inside TextEdit
+                                        if !emoji_overlay_positions.is_empty() {
+                                            let gp = te_out.galley_pos;
+                                            let p = ui.painter();
+                                            for (e_idx, sc, ec) in emoji_overlay_positions {
+                                                let c0 = te_out.galley.from_ccursor(egui::text::CCursor::new(sc));
+                                                let c1 = te_out.galley.from_ccursor(egui::text::CCursor::new(ec));
+                                                let r0 = te_out.galley.pos_from_cursor(&c0);
+                                                let r1 = te_out.galley.pos_from_cursor(&c1);
+                                                let cx = if (r0.min.y - r1.min.y).abs() < 2.0 {
+                                                    gp.x + (r0.min.x + r1.max.x) * 0.5
+                                                } else {
+                                                    gp.x + r0.min.x + 8.0 * scale
+                                                };
+                                                let cy = gp.y + r0.center().y;
+                                                self.emoji.draw_at(p, Pos2::new(cx, cy), 15.5 * scale, e_idx, text_alpha);
+                                            }
+                                        }
+
+                                        self.input_cursor_char_idx = te_out
+                                            .state
+                                            .cursor
+                                            .char_range()
+                                            .map(|cr| cr.primary.index);
+
+                                        if edit_clicked && !self.input_active {
+                                            self.open_input("input_click");
+                                        }
+                                        if self.input_active
+                                            && self.modal == ModalPanel::None
+                                            && self.report_draft.is_none()
+                                            && self.context_menu.is_none()
+                                            && (self.request_input_focus || !edit_resp.has_focus())
+                                        {
+                                            edit_resp.request_focus();
+                                            self.request_input_focus = false;
+                                        }
+
+                                        if self.eat_opening_slash_frames > 0 {
+                                            self.eat_opening_slash_frames -= 1;
+                                            if matches!(self.input_text.as_str(), "/" | "." | "?" | ",") {
+                                                self.input_text.clear();
+                                            }
+                                        }
+
+                                        let char_len = self.input_text.chars().count();
+                                        if char_len > MAX_MESSAGE_LEN {
+                                            self.input_text =
+                                                self.input_text.chars().take(MAX_MESSAGE_LEN).collect();
+                                        }
+
+                                        ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
+                                            let (send_rect, send_resp) = ui.allocate_exact_size(
+                                                Vec2::splat(20.0 * scale),
+                                                egui::Sense::click(),
+                                            );
+                                            let send_color = if send_resp.hovered() {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, text_alpha)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, hint_alpha)
+                                            };
+                                            draw_send_icon(ui.painter(), send_rect, send_color);
+                                            if send_resp.clicked() {
+                                                send_clicked = true;
+                                                self.send_current_input();
+                                            }
+
+                                            if char_len > 0 {
+                                                let counter_color = if char_len >= 250 {
+                                                    Color32::from_rgba_unmultiplied(0xFA, 0x77, 0x7C, text_alpha)
+                                                } else if char_len >= 200 {
+                                                    Color32::from_rgba_unmultiplied(0xFE, 0xE7, 0x5C, text_alpha)
+                                                } else {
+                                                    Color32::from_rgba_unmultiplied(255, 255, 255, hint_alpha)
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!("{char_len}"))
+                                                        .font(semibold_font(12.0 * scale))
+                                                        .color(counter_color),
+                                                );
+                                            }
+                                        });
+                                    });
+                                });
+
+                                let input_rect = input_resp.response.rect;
+
+                                // Emoji autocomplete popup anchored from its bottom edge right above the input bar
+                                if self.input_active && !suggestions.is_empty() {
+                                    let row_h = 28.0 * scale;
+                                    let spacing_y = 2.0 * scale;
+                                    let pad = (6.0 * scale).round() as i8;
+                                    let anchor_y = input_rect.min.y - 4.0 * scale;
+                                    let max_popup_h = (anchor_y - layout.header_reserve_y)
+                                        .max(row_h + (pad as f32) * 2.0 + 2.0);
+                                    let scroll_max_h = (5.0 * row_h + 4.0 * spacing_y)
+                                        .min((max_popup_h - (pad as f32) * 2.0).max(row_h));
+                                    let visible_rows = suggestions.len().min(5);
+                                    let est_h = (visible_rows as f32) * row_h
+                                        + (visible_rows.saturating_sub(1) as f32) * spacing_y
+                                        + (pad as f32) * 2.0;
+
+                                    let popup_resp = egui::Area::new(egui::Id::new("emoji_autocomplete_popup"))
+                                        .pivot(egui::Align2::LEFT_BOTTOM)
+                                        .fixed_pos(Pos2::new(input_rect.min.x, anchor_y))
+                                        .default_size(Vec2::new(chat_width, est_h))
+                                        .constrain(false)
+                                        .fade_in(false)
+                                        .sense(egui::Sense::hover())
+                                        .order(egui::Order::Foreground)
+                                        .show(ctx, |ui| {
+                                            egui::Frame::NONE
+                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 242))
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(rounding)
+                                                .inner_margin(Margin::same(pad))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(chat_width - (pad as f32) * 2.0);
+                                                    let mut scroll = ScrollArea::vertical()
+                                                        .id_salt("emoji_ac_scroll")
+                                                        .max_height(scroll_max_h)
+                                                        .auto_shrink([false, true]);
+                                                    if emoji_query_changed {
+                                                        scroll = scroll.vertical_scroll_offset(0.0);
+                                                    }
+                                                    scroll.show(ui, |ui| {
+                                                        ui.spacing_mut().item_spacing.y = spacing_y;
+                                                        for (idx, entry) in suggestions.iter().enumerate() {
+                                                            let selected = idx == self.emoji_selected_idx;
+                                                            let (r, resp) = ui.allocate_exact_size(
+                                                                Vec2::new(ui.available_width(), row_h),
+                                                                egui::Sense::click(),
+                                                            );
+                                                            if selected && nav_moved {
+                                                                resp.scroll_to_me(None);
+                                                            }
+                                                            if selected || resp.hovered() {
+                                                                ui.painter().rect_filled(
+                                                                    r,
+                                                                    btn_rounding,
+                                                                    Color32::from_rgba_unmultiplied(
+                                                                        255,
+                                                                        255,
+                                                                        255,
+                                                                        if selected { 30 } else { 16 },
+                                                                    ),
+                                                                );
+                                                            }
+                                                            let icon_c = Pos2::new(r.left() + 14.0 * scale, r.center().y);
+                                                            self.emoji.draw_at(ui.painter(), icon_c, 17.5 * scale, entry.index, 255);
+                                                            let label_galley = ui.fonts(|f| {
+                                                                f.layout_no_wrap(
+                                                                    format!(":{}", entry.primary),
+                                                                    semibold_font(13.0 * scale),
+                                                                    Color32::WHITE,
+                                                                )
+                                                            });
+                                                            let text_pos = Pos2::new(
+                                                                r.left() + 30.0 * scale,
+                                                                r.center().y - label_galley.size().y * 0.5,
+                                                            );
+                                                            ui.painter().galley(text_pos, label_galley, Color32::TRANSPARENT);
+                                                            if resp.hovered() {
+                                                                self.emoji_selected_idx = idx;
+                                                            }
+                                                            if resp.clicked() {
+                                                                pick_emoji = Some(entry.unicode.clone());
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                        });
+                                    let p_rect = popup_resp.response.rect;
+                                    if (p_rect.bottom() - anchor_y).abs() > 0.5 {
+                                        ctx.request_repaint();
+                                    }
+                                    hover_rects.push(p_rect);
+                                    click_rects.push(p_rect);
+                                }
+
+                                if let Some(chosen_uni) = pick_emoji {
+                                    if let Some((b_start, b_end, _)) = active_query {
+                                        if b_start <= b_end && b_end <= self.input_text.len() {
+                                            self.input_text.replace_range(b_start..b_end, &chosen_uni);
+                                            if self.input_text.chars().count() > MAX_MESSAGE_LEN {
+                                                self.input_text =
+                                                    self.input_text.chars().take(MAX_MESSAGE_LEN).collect();
+                                            }
+                                            let new_char_pos = (self.input_text[..b_start.min(self.input_text.len())]
+                                                .chars()
+                                                .count()
+                                                + chosen_uni.chars().count())
+                                            .min(self.input_text.chars().count());
+                                            self.input_cursor_char_idx = Some(new_char_pos);
+                                            self.emoji_last_query.clear();
+                                            self.emoji_selected_idx = 0;
+                                            self.request_input_focus = true;
+                                            if let Some(eid) = edit_id_opt {
+                                                ctx.memory_mut(|m| m.request_focus(eid));
+                                                if let Some(mut state) = egui::TextEdit::load_state(ctx, eid) {
+                                                    let c = egui::text::CCursor::new(new_char_pos);
+                                                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(c)));
+                                                    state.store(ctx, eid);
+                                                }
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                }
+
+                                if !self.input_active && !send_clicked && self.context_menu.is_none() {
+                                    let clicked_box = edit_clicked
+                                        || ctx.input(|i| {
+                                            (i.pointer.primary_clicked() || i.pointer.primary_pressed())
+                                                && i.pointer
+                                                    .interact_pos()
+                                                    .map(|p| input_rect.contains(p))
+                                                    .unwrap_or(false)
+                                        });
+                                    if clicked_box {
+                                        self.open_input("input_box_click");
+                                    }
+                                }
+
+                                // Bridge feed_rect -> input_rect continuously so moving across the 5px gap
+                                // or hovering the input bar never drops `is_interactive`.
+                                let bridge_rect = Rect::from_min_max(
+                                    feed_rect.min,
+                                    Pos2::new(feed_rect.max.x.max(input_rect.max.x), input_rect.max.y),
+                                );
+                                hover_rects.push(bridge_rect.expand2(Vec2::splat(3.0 * scale)));
+                                if is_actively_used {
+                                    click_rects.push(bridge_rect);
+                                }
+
+                                if self.input_active {
+                                    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                                        self.close_input();
+                                    } else if submit_on_enter
+                                        || ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift)
+                                    {
+                                        if self.input_text.ends_with('\n') {
+                                            self.input_text.pop();
+                                        }
+                                        self.send_current_input();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.feed_was_hidden = true;
+                    }
+
+                    // Update available banner (1-click verified update)
+                    if let Some(manifest) = self.available_update.clone() {
+                        ui.add_space(5.0 * scale);
+                        let banner_fill = if manifest.mandatory || self.version_unsupported {
+                            Color32::from_rgba_unmultiplied(180, 56, 58, 240)
+                        } else {
+                            Color32::from_rgba_unmultiplied(36, 94, 196, 238)
+                        };
+                        let upd_resp = egui::Frame::NONE
+                            .fill(banner_fill)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(btn_rounding)
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(chat_width - 20.0 * scale);
+                                ui.horizontal(|ui| {
+                                    let label = if self.update_busy {
+                                        self.update_status_note
+                                            .clone()
+                                            .unwrap_or_else(|| "Обновление...".to_string())
+                                    } else {
+                                        format!("Доступно обновление v{}", manifest.version)
+                                    };
+                                    ui.label(
+                                        RichText::new(label)
+                                            .font(semibold_font(12.0 * scale))
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !self.update_busy
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Обновить")
+                                                            .font(semibold_font(11.5 * scale))
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 110))
+                                                    .corner_radius(btn_rounding),
+                                                )
+                                                .clicked()
+                                        {
+                                            self.update_busy = true;
+                                            self.net.send(NetCommand::InstallUpdate(manifest.clone()));
+                                        }
+                                    });
+                                });
+                            });
+                        click_rects.push(upd_resp.response.rect);
+                    }
+
+                    // Toast banner (PM notifications are blue & clickable to jump straight into the PM)
+                    if let Some((msg, color, _)) = self.toast.clone() {
+                        ui.add_space(5.0 * scale);
+                        let is_dm_toast = self.dm_toast_room_id.is_some();
+                        let mut dm_toast_clicked = false;
+                        let toast = egui::Frame::NONE
+                            .fill(color)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(btn_rounding)
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                let sense = if is_dm_toast {
+                                    egui::Sense::click()
+                                } else {
+                                    egui::Sense::hover()
+                                };
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg)
+                                            .font(semibold_font(12.0 * scale))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .sense(sense),
+                                );
+                                if is_dm_toast && resp.clicked() {
+                                    dm_toast_clicked = true;
+                                }
+                            });
+                        if dm_toast_clicked {
+                            if let Some(rid) = self.dm_toast_room_id.take() {
+                                self.chat_collapsed = false;
+                                self.modal = ModalPanel::None;
+                                self.active_tab = ChatTab::Dm(rid.clone());
+                                self.feed_was_hidden = true;
+                                if let Some(th) =
+                                    self.dm_threads.iter_mut().find(|t| t.room_id == rid)
+                                {
+                                    th.unread = 0;
+                                }
+                                self.toast = None;
+                                self.open_input("dm_toast");
+                            }
+                        }
+                        click_rects.push(toast.response.rect);
+                    }
+
+                    // Report confirmation popover
+                    if self.report_draft.is_some() {
+                        ui.add_space(5.0 * scale);
+                        let rep_resp = egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(20, 22, 29, 244))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(rounding)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0 * scale;
+                                ui.set_width(chat_width - 20.0 * scale);
+                                self.render_report_popover(ui, scale);
+                            });
+                        click_rects.push(rep_resp.response.rect);
+                    }
+                });
+
+            // Floating right-click message context menu
+            if let Some(menu_rect) = self.render_context_menu(ctx, scale, desired_size, layout.header_reserve_y) {
+                click_rects.push(menu_rect);
+            }
+        }
+
+        let allow_keyboard_focus = self.input_active
+            || self.modal != ModalPanel::None
+            || self.report_draft.is_some()
+            || self.context_menu.is_some();
+        let (over_click, over_hover) = self.win32.update_hit_test(
+            &click_rects,
+            &hover_rects,
+            ctx.pixels_per_point(),
+            allow_keyboard_focus && should_show,
+        );
+        self.last_pointer_over_click = over_click;
+        self.last_pointer_over_hover = over_hover;
+
+        let dm_unread_total_outer: u32 = self.dm_threads.iter().map(|t| t.unread).sum();
+        let total_unread_outer = self.unread_general.saturating_add(dm_unread_total_outer);
+        let has_pulse = total_unread_outer > 0
+            && (self.chat_collapsed
+                || self.modal != ModalPanel::None
+                || dm_unread_total_outer > 0);
+        let preview_shimmer = self.modal == ModalPanel::Settings
+            && self
+                .current_user
+                .as_ref()
+                .map(|u| {
+                    [
+                        u.role_color.as_deref(),
+                        u.custom_prefix_color.as_deref(),
+                        u.custom_suffix_color.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_nick_color)
+                    .any(|s| matches!(s, NickColorSpec::Shimmer(_)))
+                })
+                .unwrap_or(false);
+        let active_ui = should_show
+            && (over_hover
+                || self.bg_fade > 0.005
+                || self.input_active
+                || self.modal != ModalPanel::None
+                || self.toast.is_some()
+                || self.context_menu.is_some()
+                || self.report_draft.is_some()
+                || has_pulse
+                || has_shimmer_nick
+                || preview_shimmer
+                || self.e2e_driver.is_some());
+        ctx.request_repaint_after(Duration::from_millis(if active_ui { 20 } else { 150 }));
+    }
+}
+
+impl ChatOverlayApp {
+    fn push_info_toast(&mut self, msg: String) {
+        self.dm_toast_room_id = None;
+        self.toast = Some((
+            msg,
+            Color32::from_rgba_unmultiplied(16, 62, 138, 240),
+            Instant::now() + Duration::from_secs(3),
+        ));
+    }
+
+    fn render_context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        scale: f32,
+        viewport_size: Vec2,
+        header_reserve_y: f32,
+    ) -> Option<Rect> {
+        let menu = self.context_menu.clone()?;
+        let self_id = self
+            .current_user
+            .as_ref()
+            .map(|u| u.id.as_str())
+            .unwrap_or("");
+        let is_self = menu.message.author.id == self_id;
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.context_menu = None;
+            self.win32.return_focus_to_game();
+            return None;
+        }
+
+        let shown_nick = effective_user_nick(&menu.message.author, self.config.show_username).to_string();
+        let mention_handle = shown_nick.clone();
+        let ext_id = menu
+            .message
+            .author
+            .external_user_id
+            .as_deref()
+            .unwrap_or("—");
+        let secondary_handle = menu
+            .message
+            .author
+            .external_username
+            .as_deref()
+            .unwrap_or(&menu.message.author.username);
+
+        let outer_r = CornerRadius::same((10.0 * scale).round() as u8);
+        let item_r = CornerRadius::same((5.0 * scale).round() as u8);
+        let pad = (5.0 * scale).round() as i8;
+        let menu_w = 224.0 * scale;
+        let est_h = if is_self { 155.0 * scale } else if self.is_admin { 255.0 * scale } else { 225.0 * scale };
+        let clamped_pos = Pos2::new(
+            menu.pos.x.clamp(4.0, (viewport_size.x - menu_w - 14.0 * scale).max(4.0)),
+            menu.pos.y.clamp(header_reserve_y, (viewport_size.y - est_h - 8.0 * scale).max(header_reserve_y)),
+        );
+
+        let mut close_menu = false;
+        let mut opened_input_for_mention = false;
+
+        let area_resp = egui::Area::new(egui::Id::new("msg_context_menu"))
+            .fixed_pos(clamped_pos)
+            .constrain(true)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 248))
+                    .stroke(Stroke::NONE)
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                    })
+                    .corner_radius(outer_r)
+                    .inner_margin(Margin::same(pad))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_w);
+                        ui.spacing_mut().item_spacing.y = 2.0 * scale;
+
+                        // Header card with author identity
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 8))
+                            .corner_radius(item_r)
+                            .inner_margin(Margin::symmetric((8.0 * scale).round() as i8, (6.0 * scale).round() as i8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let nick_spec = resolve_nick_spec(
+                                    menu.message.author.external_username.as_deref(),
+                                    &menu.message.author.username,
+                                    menu.message.author.role_color.as_deref(),
+                                );
+                                let header_font = semibold_font(12.5 * scale);
+                                let emoji_sz = 14.0 * scale;
+                                let (emoji_sp, emoji_sp_w) = badge_spacer_text(ui, &header_font, emoji_sz);
+                                let expanded_nick = self.emoji.replace_shortcodes_in_text(&shown_nick);
+                                let mut job = egui::text::LayoutJob::default();
+                                let mut cursor = 0usize;
+                                let mut emoji_pos = Vec::new();
+                                append_nickname_with_spec(
+                                    &mut job,
+                                    &expanded_nick,
+                                    "",
+                                    &header_font,
+                                    &nick_spec,
+                                    &self.emoji,
+                                    &emoji_sp,
+                                    ctx.input(|i| i.time),
+                                    false,
+                                    &mut cursor,
+                                    &mut emoji_pos,
+                                );
+                                let galley = ui.fonts(|f| f.layout_job(job));
+                                let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+                                ui.painter().galley(rect.min, galley.clone(), Color32::TRANSPARENT);
+                                draw_galley_emojis(
+                                    ui.painter(),
+                                    rect.min,
+                                    &galley,
+                                    &self.emoji,
+                                    &emoji_pos,
+                                    emoji_sz,
+                                    emoji_sp_w,
+                                );
+                                ui.label(
+                                    RichText::new(format!("@{secondary_handle} • ID: {ext_id}"))
+                                        .size(10.5 * scale)
+                                        .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
+                                );
+                            });
+
+                        ui.add_space(2.0 * scale);
+
+                        if ctx_menu_action(ui, CtxIcon::Mention, &format!("Упомянуть (@{mention_handle})"), scale, item_r, false) {
+                            if !self.input_text.is_empty()
+                                && !self.input_text.chars().last().map(|c| c.is_whitespace()).unwrap_or(true)
+                            {
+                                self.input_text.push(' ');
+                            }
+                            self.input_text.push('@');
+                            self.input_text.push_str(&mention_handle);
+                            self.input_text.push(' ');
+                            self.input_cursor_char_idx = Some(self.input_text.chars().count());
+                            self.pending_cursor_to_end = true;
+                            self.context_menu = None;
+                            self.open_input("mention_ctx");
+                            opened_input_for_mention = true;
+                            close_menu = true;
+                        }
+
+                        if !is_self {
+                            if ctx_menu_action(ui, CtxIcon::Dm, "Личное сообщение", scale, item_r, false) {
+                                self.open_dm_with(&menu.message.author);
+                                opened_input_for_mention = true;
+                                close_menu = true;
+                            }
+                        }
+
+                        if ctx_menu_action(ui, CtxIcon::Copy, "Копировать сообщение", scale, item_r, false) {
+                            ctx.copy_text(menu.message.text.clone());
+                            self.push_toast("Сообщение скопировано".to_string(), false);
+                            close_menu = true;
+                        }
+
+                        if ctx_menu_action(ui, CtxIcon::Id, &format!("Копировать ник и ID ({ext_id})"), scale, item_r, false) {
+                            let label = format!(
+                                "{} (@{}, ID:{})",
+                                shown_nick,
+                                secondary_handle,
+                                ext_id
+                            );
+                            ctx.copy_text(label);
+                            self.push_toast("Ник и ID скопированы".to_string(), false);
+                            close_menu = true;
+                        }
+
+                        if !is_self {
+                            ui.add_space(2.0 * scale);
+                            let (sep_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                sep_rect,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                            );
+                            ui.add_space(2.0 * scale);
+
+                            if ctx_menu_action(ui, CtxIcon::Report, "Пожаловаться", scale, item_r, true) {
+                                self.report_draft = Some(ReportDraft {
+                                    room_id: menu.message.room_id.clone(),
+                                    message_id: menu.message.id.clone(),
+                                    author_label: shown_nick.clone(),
+                                    text_preview: menu.message.text.chars().take(60).collect(),
+                                    custom_reason: String::new(),
+                                });
+                                close_menu = true;
+                            }
+
+                            if self.is_admin {
+                                if let Some(ref eid) = menu.message.author.external_user_id {
+                                    if ctx_menu_action(ui, CtxIcon::Shield, "Модерация / Бан по ID", scale, item_r, true) {
+                                        self.admin_ban_ext_id = eid.clone();
+                                        self.modal = ModalPanel::AdminReports;
+                                        self.net.send(NetCommand::FetchReports);
+                                        close_menu = true;
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+
+        let menu_rect = area_resp.response.rect;
+        if close_menu {
+            self.context_menu = None;
+            if !opened_input_for_mention
+                && self.report_draft.is_none()
+                && self.modal == ModalPanel::None
+                && !self.input_active
+            {
+                self.win32.return_focus_to_game();
+            }
+        } else if ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !menu_rect.contains(pos) {
+                    self.context_menu = None;
+                    if !self.input_active {
+                        self.win32.return_focus_to_game();
+                    }
+                }
+            }
+        }
+        Some(menu_rect)
+    }
+
+    fn render_report_popover(&mut self, ui: &mut egui::Ui, scale: f32) {
+        let Some(mut draft) = self.report_draft.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut submit_reason: Option<String> = None;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Пожаловаться на {}", draft.author_label))
+                    .font(semibold_font(13.5 * scale))
+                    .color(Color32::WHITE),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Отмена").clicked() {
+                    close = true;
+                }
+            });
+        });
+        ui.label(
+            RichText::new(format!("«{}»", draft.text_preview))
+                .size(12.0 * scale)
+                .color(Color32::LIGHT_GRAY),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for quick in ["Спам / флуд", "Оскорбления", "Скам / ссылки"] {
+                if ui.button(quick).clicked() {
+                    submit_reason = Some(quick.to_string());
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut draft.custom_reason).hint_text("Своя причина..."));
+            if ui.button("Отправить").clicked() && !draft.custom_reason.trim().is_empty() {
+                submit_reason = Some(draft.custom_reason.trim().to_string());
+            }
+        });
+
+        if let Some(reason) = submit_reason {
+            self.net.send(NetCommand::ReportMessage {
+                room_id: draft.room_id,
+                message_id: draft.message_id,
+                reason,
+            });
+            self.report_draft = None;
+            self.win32.return_focus_to_game();
+        } else if close {
+            self.report_draft = None;
+            self.win32.return_focus_to_game();
+        } else {
+            self.report_draft = Some(draft);
+        }
+    }
+
+    fn render_modal(
+        &mut self,
+        ui: &mut egui::Ui,
+        scale: f32,
+        ctx: &egui::Context,
+        rounding: CornerRadius,
+        btn_rounding: CornerRadius,
+    ) {
+        match self.modal {
+            ModalPanel::Settings => {
+                // Force pure white widget text inside Settings (checkboxes, buttons, labels)
+                {
+                    let visuals = &mut ui.style_mut().visuals;
+                    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+                    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+                    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+                    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+                }
+
+                // ── Заголовок ────────────────────────────────────────────────
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Настройки ChatOverlay  v{CURRENT_VERSION}"))
+                            .font(semibold_font(15.0 * scale))
+                            .color(Color32::WHITE),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (x_rect, x_resp) =
+                            ui.allocate_exact_size(Vec2::splat(24.0 * scale), egui::Sense::click());
+                        let x_bg = if x_resp.hovered() {
+                            Color32::from_rgb(0xD8, 0x3C, 0x3E)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                        };
+                        ui.painter().rect_filled(x_rect, btn_rounding, x_bg);
+                        draw_close_icon(ui.painter(), x_rect.center(), scale, Color32::WHITE);
+                        if x_resp.on_hover_text("Закрыть настройки").clicked() {
+                            self.pending_ui_scale = None;
+                            self.modal = ModalPanel::None;
+                            self.win32.return_focus_to_game();
+                        }
+
+                        let server_online_label = if self.active_room_id.is_some() {
+                            format!("На сервере: {}", self.room_online_count.max(1))
+                        } else {
+                            "На сервере: —".to_string()
+                        };
+                        ui.label(
+                            RichText::new(server_online_label)
+                                .font(semibold_font(11.5 * scale))
+                                .color(Color32::from_rgba_unmultiplied(220, 228, 240, 220)),
+                        );
+
+                        if self.is_admin
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Модерация")
+                                            .font(semibold_font(12.0 * scale))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(0x4E, 0x5D, 0x94))
+                                    .corner_radius(btn_rounding),
+                                )
+                                .clicked()
+                        {
+                            self.modal = ModalPanel::AdminReports;
+                            self.net.send(NetCommand::FetchReports);
+                        }
+                    });
+                });
+                ui.add_space(4.0 * scale);
+
+                // ── Предпросмотр профиля (вверху, без лишнего текста, borderless) ──
+                let card_bg = Color32::from_rgba_unmultiplied(0, 0, 0, 115);
+                let time_sec = ctx.input(|i| i.time);
+                {
+                    let nick = self
+                        .current_user
+                        .as_ref()
+                        .map(|u| effective_user_nick(u, self.config.show_username))
+                        .or_else(|| {
+                            if self.config.show_username {
+                                self.game_logs.state.game_username.as_deref()
+                            } else {
+                                self.game_logs.state.game_display_name.as_deref()
+                            }
+                        })
+                        .or(self.game_logs.state.game_username.as_deref())
+                        .unwrap_or("Определяется...");
+                    let uname = self
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.username.as_str())
+                        .unwrap_or(nick);
+                    let game_id_str = self
+                        .game_logs
+                        .state
+                        .game_user_id
+                        .as_deref()
+                        .or_else(|| {
+                            self.current_user
+                                .as_ref()
+                                .and_then(|u| u.external_user_id.as_deref())
+                        })
+                        .unwrap_or("—");
+                    let is_verified = self
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.verified)
+                        .unwrap_or(false);
+                    let hide_verif = self
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.hide_verification)
+                        .unwrap_or(false);
+                    let active_badge = self
+                        .current_user
+                        .as_ref()
+                        .and_then(|u| u.active_badge.clone());
+                    let custom_prefix = self
+                        .current_user
+                        .as_ref()
+                        .and_then(|u| u.custom_prefix.clone())
+                        .filter(|s| !s.trim().is_empty());
+                    let custom_prefix_spec = resolve_tag_spec(
+                        self.current_user
+                            .as_ref()
+                            .and_then(|u| u.custom_prefix_color.as_deref()),
+                    );
+                    let custom_suffix = self
+                        .current_user
+                        .as_ref()
+                        .and_then(|u| u.custom_suffix.clone())
+                        .filter(|s| !s.trim().is_empty());
+                    let custom_suffix_spec = resolve_tag_spec(
+                        self.current_user
+                            .as_ref()
+                            .and_then(|u| u.custom_suffix_color.as_deref()),
+                    );
+                    let ext_uname = self
+                        .current_user
+                        .as_ref()
+                        .and_then(|u| u.external_username.as_deref())
+                        .or(self.game_logs.state.game_username.as_deref());
+                    let nick_spec = resolve_nick_spec(
+                        ext_uname,
+                        uname,
+                        self.current_user
+                            .as_ref()
+                            .and_then(|u| u.role_color.as_deref()),
+                    );
+
+                    egui::Frame::NONE
+                        .fill(card_bg)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(rounding)
+                        .inner_margin(Margin::symmetric((10.0 * scale).round() as i8, (8.0 * scale).round() as i8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Профиль в чате")
+                                        .font(semibold_font(11.5 * scale))
+                                        .color(Color32::WHITE),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("Roblox ID: {game_id_str}"))
+                                            .font(FontId::proportional(11.0 * scale))
+                                            .color(Color32::from_rgb(0xC2, 0xCA, 0xD8)),
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0 * scale);
+                            // Строка предпросмотра: (бейдж/префикс) nick (галочка/суффикс)
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                let preview_font = semibold_font(14.5 * scale);
+                                let preview_emoji_sz = (14.5 * scale * 1.12).max(13.0 * scale);
+                                let (preview_sp, preview_sp_w) = badge_spacer_text(ui, &preview_font, preview_emoji_sz);
+                                if let Some(ref pref) = custom_prefix {
+                                    let exp_pref = self.emoji.replace_shortcodes_in_text(pref.trim());
+                                    let mut pref_job = egui::text::LayoutJob::default();
+                                    let mut cur = 0usize;
+                                    let mut ep = Vec::new();
+                                    append_nickname_with_spec(
+                                        &mut pref_job,
+                                        &exp_pref,
+                                        " ",
+                                        &preview_font,
+                                        &custom_prefix_spec,
+                                        &self.emoji,
+                                        &preview_sp,
+                                        time_sec,
+                                        false,
+                                        &mut cur,
+                                        &mut ep,
+                                    );
+                                    let galley = ui.fonts(|f| f.layout_job(pref_job));
+                                    let (r, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+                                    ui.painter().galley(r.min, galley.clone(), Color32::TRANSPARENT);
+                                    draw_galley_emojis(ui.painter(), r.min, &galley, &self.emoji, &ep, preview_emoji_sz, preview_sp_w);
+                                } else if let Some(ref badge_id) = active_badge {
+                                    draw_badge_icon(ui, badge_id, scale * 1.05);
+                                    ui.add_space(5.0 * scale);
+                                }
+                                let exp_nick = self.emoji.replace_shortcodes_in_text(nick);
+                                let mut nick_job = egui::text::LayoutJob::default();
+                                let mut n_cur = 0usize;
+                                let mut n_ep = Vec::new();
+                                append_nickname_with_spec(
+                                    &mut nick_job,
+                                    &exp_nick,
+                                    "",
+                                    &preview_font,
+                                    &nick_spec,
+                                    &self.emoji,
+                                    &preview_sp,
+                                    time_sec,
+                                    false,
+                                    &mut n_cur,
+                                    &mut n_ep,
+                                );
+                                let n_galley = ui.fonts(|f| f.layout_job(nick_job));
+                                let (n_r, _) = ui.allocate_exact_size(n_galley.size(), egui::Sense::hover());
+                                ui.painter().galley(n_r.min, n_galley.clone(), Color32::TRANSPARENT);
+                                draw_galley_emojis(ui.painter(), n_r.min, &n_galley, &self.emoji, &n_ep, preview_emoji_sz, preview_sp_w);
+                                if let Some(ref suf) = custom_suffix {
+                                    let exp_suf = self.emoji.replace_shortcodes_in_text(suf.trim());
+                                    let mut suf_job = egui::text::LayoutJob::default();
+                                    suf_job.append(
+                                        " ",
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: preview_font.clone(),
+                                            color: Color32::TRANSPARENT,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    let mut s_cur = 1usize;
+                                    let mut s_ep = Vec::new();
+                                    append_nickname_with_spec(
+                                        &mut suf_job,
+                                        &exp_suf,
+                                        "",
+                                        &preview_font,
+                                        &custom_suffix_spec,
+                                        &self.emoji,
+                                        &preview_sp,
+                                        time_sec,
+                                        false,
+                                        &mut s_cur,
+                                        &mut s_ep,
+                                    );
+                                    let s_galley = ui.fonts(|f| f.layout_job(suf_job));
+                                    let (s_r, _) = ui.allocate_exact_size(s_galley.size(), egui::Sense::hover());
+                                    ui.painter().galley(s_r.min, s_galley.clone(), Color32::TRANSPARENT);
+                                    draw_galley_emojis(ui.painter(), s_r.min, &s_galley, &self.emoji, &s_ep, preview_emoji_sz, preview_sp_w);
+                                } else if is_verified && !hide_verif {
+                                    ui.add_space(5.0 * scale);
+                                    draw_verified_checkmark_inline(ui, scale);
+                                }
+                            });
+                        });
+                }
+
+                // ── Верификация (отдельный блок, синхронизируется с сервером) ─
+                {
+                    let is_verified = self
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.verified)
+                        .unwrap_or(false);
+                    if is_verified {
+                        let mut hide_verif = self
+                            .current_user
+                            .as_ref()
+                            .map(|u| u.hide_verification)
+                            .unwrap_or(false);
+                        egui::Frame::NONE
+                            .fill(card_bg)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(rounding)
+                            .inner_margin(Margin::symmetric((10.0 * scale).round() as i8, (7.0 * scale).round() as i8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                                    draw_verified_checkmark_inline(ui, scale * 0.95);
+                                    ui.label(
+                                        RichText::new("Верификация")
+                                            .font(semibold_font(12.5 * scale))
+                                            .color(Color32::from_rgb(0x60, 0xA5, 0xFA)),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .checkbox(
+                                                &mut hide_verif,
+                                                RichText::new("Скрыть визуально для всех")
+                                                    .size(11.5 * scale)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .changed()
+                                        {
+                                            if let Some(ref mut user_mut) = self.current_user {
+                                                user_mut.hide_verification = hide_verif;
+                                            }
+                                            self.net.send(NetCommand::SetHideVerification {
+                                                hide: hide_verif,
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                }
+
+                // ── Бейджи (рисуются ПЕРЕД ником, как на Twitch) ─────────────
+                let badge_opts = self
+                    .current_user
+                    .as_ref()
+                    .map(|u| {
+                        let owned: Vec<String> = u
+                            .badges
+                            .iter()
+                            .filter(|b| b.as_str() != "verified")
+                            .cloned()
+                            .collect();
+                        (owned, u.active_badge.clone())
+                    })
+                    .filter(|(owned, _)| !owned.is_empty());
+                if let Some((owned, current_active)) = badge_opts {
+                    let mut picked_badge: Option<Option<String>> = None;
+                    egui::Frame::NONE
+                        .fill(card_bg)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(rounding)
+                        .inner_margin(Margin::symmetric((10.0 * scale).round() as i8, (7.0 * scale).round() as i8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Значок перед именем")
+                                        .font(semibold_font(12.5 * scale))
+                                        .color(Color32::WHITE),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let active_text = current_active
+                                        .as_deref()
+                                        .map(badge_label)
+                                        .unwrap_or("Скрыт");
+                                    ui.label(
+                                        RichText::new(active_text)
+                                            .size(11.0 * scale)
+                                            .color(Color32::from_rgb(0xC2, 0xCA, 0xD8)),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0 * scale);
+                            let tile_sz = Vec2::splat(28.0 * scale);
+                            let sel_rounding = CornerRadius::same(
+                                ((btn_rounding.nw as f32) + 2.5 * scale).round() as u8,
+                            );
+                            let sel_stroke = Stroke::new((1.8 * scale).max(1.4), Color32::WHITE);
+                            ui.horizontal(|ui| {
+                                ui.add_space(3.0 * scale);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::splat(8.0 * scale);
+
+                                    for badge_id in &owned {
+                                        let selected =
+                                            current_active.as_deref() == Some(badge_id.as_str());
+                                        let (rect, resp) =
+                                            ui.allocate_exact_size(tile_sz, egui::Sense::click());
+                                        let bg = if resp.hovered() {
+                                            Color32::from_rgb(0x2B, 0x2E, 0x3A)
+                                        } else {
+                                            Color32::from_rgb(0x1B, 0x1C, 0x22)
+                                        };
+                                        ui.painter().rect_filled(rect, btn_rounding, bg);
+                                        draw_badge_icon_at(
+                                            ui.painter(),
+                                            rect.center(),
+                                            15.5 * scale,
+                                            badge_id,
+                                        );
+                                        if selected {
+                                            ui.painter().rect_stroke(
+                                                rect.expand(2.5 * scale),
+                                                sel_rounding,
+                                                sel_stroke,
+                                                egui::StrokeKind::Outside,
+                                            );
+                                        }
+                                        if resp.on_hover_text(badge_label(badge_id)).clicked() {
+                                            picked_badge = Some(Some(badge_id.clone()));
+                                        }
+                                    }
+
+                                    // Кнопка «без значка»
+                                    let none_selected = current_active.is_none();
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(tile_sz, egui::Sense::click());
+                                    let bg = if resp.hovered() {
+                                        Color32::from_rgb(0x2B, 0x2E, 0x3A)
+                                    } else {
+                                        Color32::from_rgb(0x1B, 0x1C, 0x22)
+                                    };
+                                    ui.painter().rect_filled(rect, btn_rounding, bg);
+                                    draw_no_badge_icon(ui.painter(), rect.center(), scale * 0.85);
+                                    if none_selected {
+                                        ui.painter().rect_stroke(
+                                            rect.expand(2.5 * scale),
+                                            sel_rounding,
+                                            sel_stroke,
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
+                                    if resp.on_hover_text("Скрыть значок").clicked() {
+                                        picked_badge = Some(None);
+                                    }
+                                });
+                            });
+                            ui.add_space(3.0 * scale);
+                        });
+
+                    if let Some(choice) = picked_badge {
+                        self.net.send(NetCommand::SetActiveBadge {
+                            badge_id: choice.clone(),
+                        });
+                        if let Some(ref mut user_mut) = self.current_user {
+                            user_mut.active_badge = choice;
+                        }
+                    }
+                }
+
+                // ── Настройки поведения ───────────────────────────────────────
+                egui::Frame::NONE
+                    .fill(card_bg)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(rounding)
+                    .inner_margin(Margin::symmetric((10.0 * scale).round() as i8, (7.0 * scale).round() as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let mut changed = false;
+                        ui.label(
+                            RichText::new("Поведение и внешний вид")
+                                .font(semibold_font(12.5 * scale))
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(3.0 * scale);
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.rp_mode,
+                                RichText::new("Ролеплей режим (*текст*, /me, /b)")
+                                    .size(12.0 * scale)
+                                    .color(Color32::WHITE),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.bare_slash_hotkey,
+                                RichText::new("Открывать ввод по / (или . в RU раскладке)")
+                                    .size(12.0 * scale)
+                                    .color(Color32::WHITE),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.only_when_game_active,
+                                RichText::new("Показывать только при активном окне игры")
+                                    .size(12.0 * scale)
+                                    .color(Color32::WHITE),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.show_username,
+                                RichText::new("Отображать Username вместо DisplayName")
+                                    .size(12.0 * scale)
+                                    .color(Color32::WHITE),
+                            )
+                            .changed();
+
+                        ui.add_space(4.0 * scale);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0 * scale;
+                            ui.label(
+                                RichText::new("Размер текста:")
+                                    .font(semibold_font(11.5 * scale))
+                                    .color(Color32::WHITE),
+                            );
+                            let font_resp = ui.add(
+                                egui::Slider::new(&mut self.config.chat_font_scale, 0.75..=1.35)
+                                    .fixed_decimals(2)
+                                    .suffix("x"),
+                            );
+                            if font_resp.changed() {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_label((self.config.chat_font_scale - 1.0).abs() < 0.02, RichText::new("Сброс").color(Color32::WHITE))
+                                .clicked()
+                            {
+                                self.config.chat_font_scale = 1.0;
+                                changed = true;
+                            }
+                        });
+
+                        ui.add_space(3.0 * scale);
+                        let mut draft_scale = self.pending_ui_scale.unwrap_or(self.config.ui_scale);
+                        let mut scale_edited = false;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0 * scale;
+                            ui.label(
+                                RichText::new("Масштаб чата:")
+                                    .font(semibold_font(11.5 * scale))
+                                    .color(Color32::WHITE),
+                            );
+                            let is_auto = draft_scale <= 0.0;
+                            if ui.selectable_label(is_auto, RichText::new("Авто").color(Color32::WHITE)).clicked() && !is_auto {
+                                draft_scale = 0.0;
+                                scale_edited = true;
+                            }
+                            if ui.selectable_label(!is_auto, RichText::new("Свой").color(Color32::WHITE)).clicked() && is_auto {
+                                draft_scale = 1.0;
+                                scale_edited = true;
+                            }
+                            if draft_scale > 0.0 {
+                                let scale_resp = ui.add(
+                                    egui::Slider::new(&mut draft_scale, 0.70..=1.40)
+                                        .fixed_decimals(2)
+                                        .suffix("x"),
+                                );
+                                if scale_resp.changed() {
+                                    scale_edited = true;
+                                }
+                            }
+                        });
+                        if scale_edited {
+                            self.pending_ui_scale = Some(draft_scale);
+                            if (draft_scale - self.config.ui_scale).abs() > 0.005 {
+                                self.push_info_toast(
+                                    "Размер чата изменён — нажмите «Готово», чтобы применить".to_string(),
+                                );
+                            }
+                        }
+
+                        if changed {
+                            self.config.save();
+                        }
+                    });
+
+                ui.add_space(2.0 * scale);
+
+                // ── Кнопки действий ──────────────────────────────────────────
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Готово")
+                                    .font(semibold_font(12.5 * scale))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(0x00, 0x66, 0xFF))
+                            .corner_radius(btn_rounding),
+                        )
+                        .clicked()
+                    {
+                        if let Some(new_scale) = self.pending_ui_scale.take() {
+                            if (new_scale - self.config.ui_scale).abs() > 0.005 {
+                                self.config.ui_scale = new_scale;
+                                self.scale_changed_at = Some(Instant::now());
+                                self.toast = None;
+                            }
+                        }
+                        self.config.save();
+                        self.modal = ModalPanel::None;
+                        self.win32.return_focus_to_game();
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Лог")
+                                    .size(12.0 * scale)
+                                    .color(Color32::WHITE),
+                            )
+                            .corner_radius(btn_rounding),
+                        )
+                        .on_hover_text("Открыть ChatOverlay.log")
+                        .clicked()
+                    {
+                        let _ = std::process::Command::new("notepad.exe")
+                            .arg(export_log_for_viewing())
+                            .spawn();
+                    }
+
+                    if let Some(manifest) = self.available_update.clone() {
+                        if ui
+                            .add_enabled(
+                                !self.update_busy,
+                                egui::Button::new(
+                                    RichText::new(format!("Обновить v{}", manifest.version))
+                                        .font(semibold_font(11.5 * scale))
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(0x2D, 0x7D, 0x46))
+                                .corner_radius(btn_rounding),
+                            )
+                            .clicked()
+                        {
+                            self.update_busy = true;
+                            self.net.send(NetCommand::InstallUpdate(manifest));
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !self.update_busy,
+                            egui::Button::new(
+                                RichText::new("Обновления")
+                                    .size(11.5 * scale)
+                                    .color(Color32::WHITE),
+                            )
+                            .corner_radius(btn_rounding),
+                        )
+                        .on_hover_text(
+                            self.update_status_note
+                                .as_deref()
+                                .unwrap_or("Проверить наличие новой версии"),
+                        )
+                        .clicked()
+                    {
+                        self.update_busy = true;
+                        self.update_status_note = Some("Проверка обновлений...".to_string());
+                        self.net.send(NetCommand::CheckForUpdate);
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Закрыть программу")
+                                        .font(semibold_font(12.0 * scale))
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(0xD8, 0x3C, 0x3E))
+                                .corner_radius(btn_rounding),
+                            )
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
+            }
+            ModalPanel::AdminReports => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Открытые репорты")
+                            .font(semibold_font(14.5 * scale))
+                            .color(Color32::WHITE),
+                    );
+                    if ui.button("Обновить").clicked() {
+                        self.net.send(NetCommand::FetchReports);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (x_rect, x_resp) =
+                            ui.allocate_exact_size(Vec2::splat(24.0 * scale), egui::Sense::click());
+                        ui.painter().rect_filled(
+                            x_rect,
+                            btn_rounding,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                        );
+                        draw_close_icon(ui.painter(), x_rect.center(), scale, Color32::WHITE);
+                        if x_resp.clicked() {
+                            self.modal = ModalPanel::None;
+                            self.win32.return_focus_to_game();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.admin_ban_ext_id)
+                            .hint_text("Roblox User ID")
+                            .desired_width(120.0 * scale),
+                    );
+                    ui.add(
+                        TextEdit::singleline(&mut self.admin_ban_reason)
+                            .hint_text("Причина")
+                            .desired_width(140.0 * scale),
+                    );
+                    if ui.button("Бан по ID").clicked() && !self.admin_ban_ext_id.trim().is_empty()
+                    {
+                        let reason = if self.admin_ban_reason.trim().is_empty() {
+                            "Нарушение правил".to_string()
+                        } else {
+                            self.admin_ban_reason.trim().to_string()
+                        };
+                        self.net.send(NetCommand::AdminBan(AdminBanRequest {
+                            report_id: None,
+                            target_user_id: None,
+                            external_user_id: Some(self.admin_ban_ext_id.trim().to_string()),
+                            reason,
+                            duration_hours: None,
+                            ban_ip: true,
+                            ban_hwid: true,
+                            ban_external_id: true,
+                            delete_messages: false,
+                        }));
+                        self.admin_ban_ext_id.clear();
+                    }
+                });
+                ui.separator();
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    if self.admin_reports.is_empty() {
+                        ui.label("Открытых жалоб нет.");
+                        return;
+                    }
+                    let reports = self.admin_reports.clone();
+                    for rep in reports {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+                            .corner_radius(btn_rounding)
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} (GameID: {}) • {}",
+                                        rep.target_username,
+                                        rep.target_external_user_id.as_deref().unwrap_or("—"),
+                                        rep.reason
+                                    ))
+                                    .font(semibold_font(12.5 * scale))
+                                    .color(Color32::from_rgb(0xFA, 0x77, 0x7C)),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Сообщение: {}", rep.message_text))
+                                        .size(12.0 * scale)
+                                        .color(Color32::WHITE),
+                                );
+                                ui.horizontal(|ui| {
+                                    for (label, hours) in [
+                                        ("Бан 24ч", Some(24)),
+                                        ("Бан 7д", Some(168)),
+                                        ("Бан навсегда", None),
+                                    ] {
+                                        if ui.button(label).clicked() {
+                                            self.net.send(NetCommand::AdminBan(AdminBanRequest {
+                                                report_id: Some(rep.id.clone()),
+                                                target_user_id: Some(rep.target_user_id.clone()),
+                                                external_user_id: rep.target_external_user_id.clone(),
+                                                reason: rep.reason.clone(),
+                                                duration_hours: hours,
+                                                ban_ip: true,
+                                                ban_hwid: true,
+                                                ban_external_id: true,
+                                                delete_messages: false,
+                                            }));
+                                            self.net.send(NetCommand::FetchReports);
+                                        }
+                                    }
+                                    if ui.button("Отклонить").clicked() {
+                                        self.net.send(NetCommand::DismissReport(rep.id.clone()));
+                                        self.net.send(NetCommand::FetchReports);
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+            }
+            ModalPanel::None => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CtxIcon {
+    Mention,
+    Dm,
+    Copy,
+    Id,
+    Report,
+    Shield,
+}
+
+fn ctx_menu_action(
+    ui: &mut egui::Ui,
+    icon: CtxIcon,
+    label: &str,
+    scale: f32,
+    rounding: CornerRadius,
+    danger: bool,
+) -> bool {
+    let w = ui.available_width();
+    let h = 28.0 * scale;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+    let bg = if resp.hovered() {
+        if danger {
+            Color32::from_rgba_unmultiplied(216, 60, 62, 46)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+        }
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, rounding, bg);
+    }
+
+    let fg = if danger {
+        Color32::from_rgb(0xFF, 0x7B, 0x82)
+    } else {
+        Color32::WHITE
+    };
+
+    let icon_center = Pos2::new(rect.left() + 14.0 * scale, rect.center().y);
+    draw_ctx_icon(ui.painter(), icon_center, scale, icon, fg);
+
+    let galley = ui.fonts(|f| {
+        f.layout_no_wrap(label.to_owned(), FontId::proportional(12.5 * scale), fg)
+    });
+    let text_pos = Pos2::new(
+        rect.left() + 28.0 * scale,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, Color32::TRANSPARENT);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn draw_ctx_icon(p: &egui::Painter, c: Pos2, scale: f32, icon: CtxIcon, color: Color32) {
+    let sw = (1.45 * scale).max(1.1);
+    let st = Stroke::new(sw, color);
+    match icon {
+        CtxIcon::Mention => {
+            let g = p.layout_no_wrap("@".to_string(), semibold_font(13.0 * scale), color);
+            p.galley(c - g.size() * 0.5, g, Color32::TRANSPARENT);
+        }
+        CtxIcon::Dm => {
+            let r = Rect::from_center_size(c - Vec2::new(0.0, 0.8 * scale), Vec2::new(11.0 * scale, 8.2 * scale));
+            p.rect_stroke(r, CornerRadius::same((2.0 * scale).round() as u8), st, egui::StrokeKind::Inside);
+            p.line_segment([Pos2::new(r.left() + 2.2 * scale, r.bottom()), Pos2::new(r.left() + 1.5 * scale, r.bottom() + 2.2 * scale)], st);
+        }
+        CtxIcon::Copy => {
+            let r1 = Rect::from_center_size(c + Vec2::new(1.2 * scale, 1.2 * scale), Vec2::new(7.5 * scale, 9.0 * scale));
+            let r2 = Rect::from_center_size(c - Vec2::new(1.5 * scale, 1.5 * scale), Vec2::new(7.5 * scale, 9.0 * scale));
+            p.rect_stroke(r2, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            p.rect_filled(r1, CornerRadius::same(1), Color32::from_rgb(18, 20, 26));
+            p.rect_stroke(r1, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+        }
+        CtxIcon::Id => {
+            let r = Rect::from_center_size(c, Vec2::new(11.5 * scale, 8.5 * scale));
+            p.rect_stroke(r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            p.circle_filled(Pos2::new(r.left() + 3.2 * scale, c.y), 1.4 * scale, color);
+            p.line_segment([Pos2::new(r.left() + 6.0 * scale, c.y - 1.3 * scale), Pos2::new(r.right() - 2.0 * scale, c.y - 1.3 * scale)], st);
+            p.line_segment([Pos2::new(r.left() + 6.0 * scale, c.y + 1.5 * scale), Pos2::new(r.right() - 3.0 * scale, c.y + 1.5 * scale)], st);
+        }
+        CtxIcon::Report => {
+            let x = c.x - 3.2 * scale;
+            p.line_segment([Pos2::new(x, c.y - 5.2 * scale), Pos2::new(x, c.y + 5.2 * scale)], st);
+            let flag = vec![
+                Pos2::new(x, c.y - 5.0 * scale),
+                Pos2::new(x + 7.2 * scale, c.y - 2.6 * scale),
+                Pos2::new(x, c.y - 0.2 * scale),
+            ];
+            p.add(egui::Shape::convex_polygon(flag, color, Stroke::NONE));
+        }
+        CtxIcon::Shield => {
+            let r = 5.4 * scale;
+            let pts = vec![
+                Pos2::new(c.x, c.y - r),
+                Pos2::new(c.x + r * 0.85, c.y - r * 0.45),
+                Pos2::new(c.x + r * 0.65, c.y + r * 0.5),
+                Pos2::new(c.x, c.y + r),
+                Pos2::new(c.x - r * 0.65, c.y + r * 0.5),
+                Pos2::new(c.x - r * 0.85, c.y - r * 0.45),
+            ];
+            p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+    }
+}
+
+fn text_mentions_any(text: &str, candidates: &[&str]) -> bool {
+    let valid: Vec<String> = candidates
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if valid.is_empty() {
+        return false;
+    }
+    for tok in text.split_whitespace() {
+        if let Some(after_at) = tok.strip_prefix('@') {
+            let clean = after_at
+                .trim_end_matches(|c: char| matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | ')'))
+                .to_lowercase();
+            if !clean.is_empty() && valid.iter().any(|cand| cand == &clean) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn install_montserrat_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "Montserrat-Medium".to_owned(),
+        Arc::new(FontData::from_static(FONT_MONTSERRAT_MEDIUM)),
+    );
+    fonts.font_data.insert(
+        "Montserrat-SemiBold".to_owned(),
+        Arc::new(FontData::from_static(FONT_MONTSERRAT_SEMIBOLD)),
+    );
+
+    if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+        fam.insert(0, "Montserrat-Medium".to_owned());
+    }
+    fonts.families.insert(
+        FontFamily::Name("SemiBold".into()),
+        vec![
+            "Montserrat-SemiBold".to_owned(),
+            "Montserrat-Medium".to_owned(),
+        ],
+    );
+    ctx.set_fonts(fonts);
+}
+
+fn semibold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("SemiBold".into()))
+}
+
+fn badge_spacer_text(ui: &egui::Ui, font: &FontId, target_width: f32) -> (String, f32) {
+    let nbsp_w = ui
+        .fonts(|f| f.layout_no_wrap("\u{00A0}".to_owned(), font.clone(), Color32::WHITE).size().x)
+        .max(2.5);
+    let count = ((target_width / nbsp_w).ceil() as usize).clamp(3, 12);
+    let s: String = std::iter::repeat('\u{00A0}').take(count).collect();
+    let w = ui
+        .fonts(|f| f.layout_no_wrap(s.clone(), font.clone(), Color32::WHITE).size().x);
+    (s, w)
+}
+
+fn split_inline_rp_spans(text: &str) -> Vec<(&str, bool)> {
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            let is_double = i + 1 < bytes.len() && bytes[i + 1] == b'*';
+            let delim_len = if is_double { 2 } else { 1 };
+            let inner_start = i + delim_len;
+            let close_pos = if is_double {
+                text[inner_start..]
+                    .find("**")
+                    .map(|rel| inner_start + rel)
+            } else {
+                text[inner_start..]
+                    .find('*')
+                    .map(|rel| inner_start + rel)
+            };
+            if let Some(j) = close_pos {
+                let inner = &text[inner_start..j];
+                if !inner.is_empty()
+                    && !inner.contains('\n')
+                    && inner.chars().any(|c| !c.is_whitespace() && c != '*')
+                {
+                    if i > cursor {
+                        spans.push((&text[cursor..i], false));
+                    }
+                    let end = j + delim_len;
+                    spans.push((&text[i..end], true));
+                    cursor = end;
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+    if cursor < text.len() {
+        spans.push((&text[cursor..], false));
+    }
+    spans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_body_segments(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    emoji: &EmojiRegistry,
+    emoji_spacer: &str,
+    font_px: f32,
+    base_color: Color32,
+    rp_inline_color: Option<Color32>,
+    is_shadow: bool,
+    char_cursor: &mut usize,
+    emoji_positions: &mut Vec<(u16, usize, usize)>,
+    mention_ranges: &mut Vec<(usize, usize)>,
+) {
+    let regular = FontId::proportional(font_px);
+    let semibold = semibold_font(font_px);
+    let shadow_color = Color32::from_rgba_unmultiplied(0, 0, 0, 215);
+
+    let spans = if rp_inline_color.is_some() {
+        split_inline_rp_spans(text)
+    } else {
+        vec![(text, false)]
+    };
+
+    let spacer_chars = emoji_spacer.chars().count();
+
+    for (span_text, is_rp_span) in spans {
+        let seg_color = if is_rp_span {
+            rp_inline_color.unwrap_or(base_color)
+        } else {
+            base_color
+        };
+
+        // Split preserving whitespace runs so word wrapping happens naturally at spaces.
+        let mut i = 0;
+        let bytes = span_text.as_bytes();
+        while i < bytes.len() {
+            if bytes[i].is_ascii_whitespace() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let ws = &span_text[start..i];
+                job.append(
+                    ws,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: regular.clone(),
+                        color: if is_shadow { shadow_color } else { seg_color },
+                        ..Default::default()
+                    },
+                );
+                *char_cursor += ws.chars().count();
+            } else {
+                let start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let tok = &span_text[start..i];
+                let is_mention = tok.starts_with('@') && tok.len() > 1;
+                let (fmt_font, fmt_color) = if is_shadow {
+                    (
+                        if is_mention { semibold.clone() } else { regular.clone() },
+                        shadow_color,
+                    )
+                } else if is_mention {
+                    (semibold.clone(), Color32::from_rgb(0xE0, 0xE5, 0xFF))
+                } else {
+                    (regular.clone(), seg_color)
+                };
+
+                let tok_start = *char_cursor;
+                for piece in emoji.split_text(tok) {
+                    match piece {
+                        TextOrEmoji::Text(sub) => {
+                            let cnt = sub.chars().count();
+                            job.append(
+                                sub,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: fmt_font.clone(),
+                                    color: fmt_color,
+                                    ..Default::default()
+                                },
+                            );
+                            *char_cursor += cnt;
+                        }
+                        TextOrEmoji::Emoji { index, .. } => {
+                            job.append(
+                                emoji_spacer,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: regular.clone(),
+                                    color: Color32::TRANSPARENT,
+                                    ..Default::default()
+                                },
+                            );
+                            if !is_shadow {
+                                emoji_positions.push((index, *char_cursor, *char_cursor + spacer_chars));
+                            }
+                            *char_cursor += spacer_chars;
+                        }
+                    }
+                }
+                if is_mention && !is_shadow {
+                    mention_ranges.push((tok_start, *char_cursor));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_message_row(
+    ui: &mut egui::Ui,
+    msg: &ChatMessage,
+    config: &AppConfig,
+    emoji: &EmojiRegistry,
+    mentioned: bool,
+    font_px: f32,
+    scale: f32,
+    is_dm_tab: bool,
+    self_username: &str,
+    time_sec: f64,
+) -> (Option<RowAction>, bool) {
+    let mut action: Option<RowAction> = None;
+
+    let shown_nick = effective_user_nick(&msg.author, config.show_username);
+    let nick_spec = resolve_nick_spec(
+        msg.author.external_username.as_deref(),
+        &msg.author.username,
+        msg.author.role_color.as_deref(),
+    );
+
+    let rp_color = parse_hex_color(&config.rp_color).unwrap_or(Color32::from_rgb(0xC2, 0xA2, 0xDA));
+    let body_color = match msg.kind {
+        MessageKind::Ooc => Color32::from_rgb(0xB2, 0xB2, 0xB2),
+        MessageKind::RpAction if config.rp_mode => rp_color,
+        MessageKind::System => Color32::from_rgb(0xFE, 0xE7, 0x5C),
+        _ => Color32::WHITE,
+    };
+    let rp_inline_color = if config.rp_mode && msg.kind == MessageKind::Normal {
+        Some(rp_color)
+    } else {
+        None
+    };
+
+    let custom_prefix_expanded = msg
+        .author
+        .custom_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| emoji.replace_shortcodes_in_text(s));
+    let custom_prefix = custom_prefix_expanded.as_deref();
+    let custom_prefix_spec = resolve_tag_spec(msg.author.custom_prefix_color.as_deref());
+    let custom_suffix_expanded = msg
+        .author
+        .custom_suffix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| emoji.replace_shortcodes_in_text(s));
+    let custom_suffix = custom_suffix_expanded.as_deref();
+    let custom_suffix_spec = resolve_tag_spec(msg.author.custom_suffix_color.as_deref());
+    let expanded_nick = emoji.replace_shortcodes_in_text(shown_nick);
+    let shown_nick_ref = expanded_nick.as_str();
+    let is_shimmer = matches!(nick_spec, NickColorSpec::Shimmer(_))
+        || (custom_prefix.is_some() && matches!(custom_prefix_spec, NickColorSpec::Shimmer(_)))
+        || (custom_suffix.is_some() && matches!(custom_suffix_spec, NickColorSpec::Shimmer(_)));
+
+    let effective_badge = if custom_prefix.is_some() {
+        None
+    } else {
+        msg.author
+            .active_badge
+            .as_deref()
+            .filter(|b| *b != "verified")
+    };
+    let show_verified =
+        custom_suffix.is_none() && msg.author.verified && !msg.author.hide_verification;
+
+    let row_frame = if mentioned {
+        egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(250, 166, 26, 36))
+            .inner_margin(Margin::symmetric(6, 2))
+    } else {
+        egui::Frame::NONE.inner_margin(Margin::symmetric(0, 1))
+    };
+
+    let regular_font = FontId::proportional(font_px);
+    let nick_font = semibold_font(font_px);
+    let shadow_color = Color32::from_rgba_unmultiplied(0, 0, 0, 215);
+
+    let dm_tag = if is_dm_tab {
+        if !self_username.is_empty() && msg.author.username.eq_ignore_ascii_case(self_username) {
+            Some("[PM к] ")
+        } else {
+            Some("[PM от] ")
+        }
+    } else {
+        None
+    };
+
+    let badge_sz = (font_px * 0.92).max(11.0 * scale);
+    let emoji_sz = (font_px * 1.12).max(13.0 * scale);
+    let (badge_spacer_str, badge_spacer_w) = if effective_badge.is_some() {
+        badge_spacer_text(ui, &regular_font, badge_sz + 4.0 * scale)
+    } else {
+        (String::new(), 0.0)
+    };
+    let (verif_spacer_str, verif_spacer_w) = if show_verified {
+        badge_spacer_text(ui, &regular_font, badge_sz)
+    } else {
+        (String::new(), 0.0)
+    };
+    let (emoji_spacer_str, emoji_spacer_w) = badge_spacer_text(ui, &regular_font, emoji_sz);
+
+    let dm_w = dm_tag
+        .map(|t| {
+            ui.fonts(|f| {
+                f.layout_no_wrap(t.to_owned(), regular_font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            })
+        })
+        .unwrap_or(0.0);
+    let custom_prefix_w = custom_prefix
+        .map(|p| {
+            let mut job = egui::text::LayoutJob::default();
+            let mut cur = 0usize;
+            let mut ep = Vec::new();
+            append_nickname_with_spec(
+                &mut job,
+                p,
+                " ",
+                &nick_font,
+                &custom_prefix_spec,
+                emoji,
+                &emoji_spacer_str,
+                time_sec,
+                false,
+                &mut cur,
+                &mut ep,
+            );
+            ui.fonts(|f| f.layout_job(job).size().x)
+        })
+        .unwrap_or(0.0);
+    let nick_w = {
+        let mut job = egui::text::LayoutJob::default();
+        let mut cur = 0usize;
+        let mut ep = Vec::new();
+        append_nickname_with_spec(
+            &mut job,
+            shown_nick_ref,
+            "",
+            &nick_font,
+            &nick_spec,
+            emoji,
+            &emoji_spacer_str,
+            time_sec,
+            false,
+            &mut cur,
+            &mut ep,
+        );
+        ui.fonts(|f| f.layout_job(job).size().x)
+    };
+
+    let mut emoji_positions: Vec<(u16, usize, usize)> = Vec::new();
+    let mut mention_ranges: Vec<(usize, usize)> = Vec::new();
+
+    let row_resp = row_frame.show(ui, |ui| {
+        let max_w = ui.available_width().max(60.0);
+
+        let build_job = |is_shadow: bool,
+                         emoji_pos_out: &mut Vec<(u16, usize, usize)>,
+                         mention_out: &mut Vec<(usize, usize)>| {
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = max_w;
+            let mut char_cursor = 0usize;
+
+            if let Some(tag) = dm_tag {
+                job.append(
+                    tag,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: regular_font.clone(),
+                        color: if is_shadow {
+                            shadow_color
+                        } else {
+                            Color32::from_rgb(0xDC, 0xE2, 0xEE)
+                        },
+                        ..Default::default()
+                    },
+                );
+                char_cursor += tag.chars().count();
+            }
+
+            // Custom prefix OR badge slot BEFORE nickname
+            if let Some(pref) = custom_prefix {
+                append_nickname_with_spec(
+                    &mut job,
+                    pref,
+                    " ",
+                    &nick_font,
+                    &custom_prefix_spec,
+                    emoji,
+                    &emoji_spacer_str,
+                    time_sec,
+                    is_shadow,
+                    &mut char_cursor,
+                    emoji_pos_out,
+                );
+            } else if !badge_spacer_str.is_empty() {
+                job.append(
+                    &badge_spacer_str,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: regular_font.clone(),
+                        color: Color32::TRANSPARENT,
+                        ..Default::default()
+                    },
+                );
+                char_cursor += badge_spacer_str.chars().count();
+            }
+
+            if let Some(suf) = custom_suffix {
+                append_nickname_with_spec(
+                    &mut job,
+                    shown_nick_ref,
+                    "",
+                    &nick_font,
+                    &nick_spec,
+                    emoji,
+                    &emoji_spacer_str,
+                    time_sec,
+                    is_shadow,
+                    &mut char_cursor,
+                    emoji_pos_out,
+                );
+                job.append(
+                    " ",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: nick_font.clone(),
+                        color: Color32::TRANSPARENT,
+                        ..Default::default()
+                    },
+                );
+                char_cursor += 1;
+                append_nickname_with_spec(
+                    &mut job,
+                    suf,
+                    ": ",
+                    &nick_font,
+                    &custom_suffix_spec,
+                    emoji,
+                    &emoji_spacer_str,
+                    time_sec,
+                    is_shadow,
+                    &mut char_cursor,
+                    emoji_pos_out,
+                );
+            } else if show_verified {
+                append_nickname_with_spec(
+                    &mut job,
+                    shown_nick_ref,
+                    "",
+                    &nick_font,
+                    &nick_spec,
+                    emoji,
+                    &emoji_spacer_str,
+                    time_sec,
+                    is_shadow,
+                    &mut char_cursor,
+                    emoji_pos_out,
+                );
+                // Space between nickname and checkmark; NO space between checkmark and colon!
+                job.append(
+                    " ",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: nick_font.clone(),
+                        color: Color32::TRANSPARENT,
+                        ..Default::default()
+                    },
+                );
+                char_cursor += 1;
+                job.append(
+                    &verif_spacer_str,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: regular_font.clone(),
+                        color: Color32::TRANSPARENT,
+                        ..Default::default()
+                    },
+                );
+                char_cursor += verif_spacer_str.chars().count();
+                let colon_col = if is_shadow {
+                    shadow_color
+                } else {
+                    nick_end_color(&nick_spec, time_sec)
+                };
+                job.append(
+                    ": ",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: nick_font.clone(),
+                        color: colon_col,
+                        ..Default::default()
+                    },
+                );
+                char_cursor += 2;
+            } else {
+                append_nickname_with_spec(
+                    &mut job,
+                    shown_nick_ref,
+                    ": ",
+                    &nick_font,
+                    &nick_spec,
+                    emoji,
+                    &emoji_spacer_str,
+                    time_sec,
+                    is_shadow,
+                    &mut char_cursor,
+                    emoji_pos_out,
+                );
+            }
+
+            append_body_segments(
+                &mut job,
+                &msg.text,
+                emoji,
+                &emoji_spacer_str,
+                font_px,
+                body_color,
+                rp_inline_color,
+                is_shadow,
+                &mut char_cursor,
+                emoji_pos_out,
+                mention_out,
+            );
+            job
+        };
+
+        let mut dummy_ep = Vec::new();
+        let mut dummy_mr = Vec::new();
+        let color_galley = ui.fonts(|f| f.layout_job(build_job(false, &mut emoji_positions, &mut mention_ranges)));
+        let shadow_galley = ui.fonts(|f| f.layout_job(build_job(true, &mut dummy_ep, &mut dummy_mr)));
+
+        let (rect, _row_base) = ui.allocate_exact_size(color_galley.size(), egui::Sense::hover());
+        let p = ui.painter();
+
+        // Discord-style rounded blue pills behind @mentions
+        let pill_r = CornerRadius::same((4.0 * scale).round() as u8);
+        let pill_col = Color32::from_rgba_unmultiplied(88, 101, 242, 92);
+        for (ms, me) in &mention_ranges {
+            let c0 = color_galley.from_ccursor(egui::text::CCursor::new(*ms));
+            let c1 = color_galley.from_ccursor(egui::text::CCursor::new(*me));
+            let r0 = color_galley.pos_from_cursor(&c0);
+            let r1 = color_galley.pos_from_cursor(&c1);
+            if (r0.min.y - r1.min.y).abs() < 2.0 {
+                let pill_rect = Rect::from_min_max(
+                    Pos2::new(rect.min.x + r0.min.x - 2.5 * scale, rect.min.y + r0.min.y + 0.5),
+                    Pos2::new(rect.min.x + r1.max.x + 2.5 * scale, rect.min.y + r1.max.y - 0.5),
+                );
+                p.rect_filled(pill_rect, pill_r, pill_col);
+            }
+        }
+
+        p.galley(
+            rect.min + Vec2::new(1.0 * scale, 1.0 * scale),
+            shadow_galley,
+            Color32::TRANSPARENT,
+        );
+        p.galley(rect.min, color_galley.clone(), Color32::TRANSPARENT);
+
+        // Draw Twemoji sprites in prefix/nick/suffix/body
+        draw_galley_emojis(p, rect.min, &color_galley, emoji, &emoji_positions, emoji_sz, emoji_spacer_w);
+
+        let space_w = ui.fonts(|f| {
+            f.layout_no_wrap(" ".to_owned(), nick_font.clone(), Color32::WHITE)
+                .size()
+                .x
+        });
+        let line_cy = rect.top() + (font_px * 0.62).min(rect.height() * 0.5);
+        if let Some(badge_id) = effective_badge {
+            let badge_center = Pos2::new(rect.left() + dm_w + badge_sz * 0.5, line_cy);
+            draw_badge_icon_at(p, badge_center, badge_sz, badge_id);
+        }
+        let nick_x_off = dm_w + custom_prefix_w + badge_spacer_w;
+        if show_verified {
+            let verif_center = Pos2::new(
+                rect.left() + nick_x_off + nick_w + space_w + verif_spacer_w * 0.5,
+                line_cy,
+            );
+            draw_badge_icon_at(p, verif_center, badge_sz, "verified");
+        }
+
+        // Clickable nickname region on first line opens DM
+        let nick_rect = Rect::from_min_size(
+            rect.min + Vec2::new(nick_x_off, 0.0),
+            Vec2::new(nick_w.max(12.0), (font_px * 1.25).min(rect.height())),
+        );
+        let nick_resp = ui
+            .interact(
+                nick_rect,
+                ui.id().with(("nick_dm", &msg.id)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Нажмите, чтобы написать в PM");
+        if nick_resp.clicked() {
+            action = Some(RowAction::OpenDm(msg.author.clone()));
+        }
+    });
+
+    if mentioned {
+        let r = row_resp.response.rect;
+        ui.painter().line_segment(
+            [Pos2::new(r.left(), r.top()), Pos2::new(r.left(), r.bottom())],
+            Stroke::new(3.0_f32, Color32::from_rgb(0xFA, 0xA6, 0x1A)),
+        );
+    }
+
+    // Right-click anywhere on message row opens context menu
+    let rmb = ui.interact(
+        row_resp.response.rect,
+        ui.id().with(("msg_rmb", &msg.id)),
+        egui::Sense::click(),
+    );
+    if rmb.secondary_clicked() {
+        let pos = ui
+            .ctx()
+            .pointer_interact_pos()
+            .unwrap_or_else(|| row_resp.response.rect.center());
+        action = Some(RowAction::OpenContextMenu(pos, msg.clone()));
+    }
+
+    (action, is_shimmer)
+}
+
+fn shadowed_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    font_px: f32,
+    color: Color32,
+    semibold: bool,
+) -> egui::Response {
+    let font_id = if semibold {
+        semibold_font(font_px)
+    } else {
+        FontId::proportional(font_px)
+    };
+    let max_w = ui.available_width().max(40.0);
+
+    let mut color_job = egui::text::LayoutJob::default();
+    color_job.wrap.max_width = max_w;
+    color_job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: font_id.clone(),
+            color,
+            ..Default::default()
+        },
+    );
+    let galley = ui.fonts(|f| f.layout_job(color_job));
+
+    let mut drop_job = egui::text::LayoutJob::default();
+    drop_job.wrap.max_width = max_w;
+    drop_job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 215),
+            ..Default::default()
+        },
+    );
+    let drop_galley = ui.fonts(|f| f.layout_job(drop_job));
+
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    let p = ui.painter();
+    p.galley(rect.min + Vec2::new(1.0, 1.0), drop_galley, Color32::TRANSPARENT);
+    p.galley(rect.min, galley, Color32::TRANSPARENT);
+    resp
+}
+
+fn badge_label(badge_id: &str) -> &str {
+    match badge_id {
+        "verified" => "Верифицирован",
+        "alpha_tester" => "Alpha Tester",
+        "developer" => "Developer",
+        "bug_hunter" => "Bug Hunter",
+        "mod" => "Moderator",
+        "vip" => "VIP",
+        other => other,
+    }
+}
+
+/// Client-side badge icon registry mapped from short server string IDs.
+fn draw_badge_icon_at(p: &egui::Painter, c: Pos2, size: f32, badge_id: &str) {
+    let rect = Rect::from_center_size(c, Vec2::splat(size));
+    let scale = size / 14.0;
+
+    match badge_id {
+        "verified" => {
+            let k = size / 28.0;
+            let ox = rect.left();
+            let oy = rect.top();
+            let badge_blue = Color32::from_rgb(0x00, 0x66, 0xFF);
+            let square_pts = vec![
+                Pos2::new(ox + 5.888 * k, oy + 0.0 * k),
+                Pos2::new(ox + 28.0 * k, oy + 5.924 * k),
+                Pos2::new(ox + 22.074 * k, oy + 28.0 * k),
+                Pos2::new(ox + 0.0 * k, oy + 22.110 * k),
+            ];
+            p.add(egui::Shape::convex_polygon(square_pts, badge_blue, Stroke::NONE));
+
+            let p1 = Pos2::new(ox + 8.54 * k, oy + 14.21 * k);
+            let p2 = Pos2::new(ox + 11.82 * k, oy + 17.48 * k);
+            let p3 = Pos2::new(ox + 19.46 * k, oy + 9.84 * k);
+            let stroke_w = (3.08 * k).max(1.3);
+            let check_stroke = Stroke::new(stroke_w, Color32::WHITE);
+            p.line_segment([p1, p2], check_stroke);
+            p.line_segment([p2, p3], check_stroke);
+            let cap_r = stroke_w * 0.5;
+            p.circle_filled(p1, cap_r, Color32::WHITE);
+            p.circle_filled(p2, cap_r, Color32::WHITE);
+            p.circle_filled(p3, cap_r, Color32::WHITE);
+        }
+        "alpha_tester" => {
+            let r = size * 0.48;
+            let pts = vec![
+                Pos2::new(c.x, c.y - r),
+                Pos2::new(c.x + r, c.y),
+                Pos2::new(c.x, c.y + r),
+                Pos2::new(c.x - r, c.y),
+            ];
+            p.add(egui::Shape::convex_polygon(
+                pts,
+                Color32::from_rgb(0x2E, 0xCC, 0x71),
+                Stroke::NONE,
+            ));
+            p.circle_filled(c, (2.2 * scale).max(1.5), Color32::WHITE);
+        }
+        "developer" => {
+            p.rect_filled(
+                rect,
+                CornerRadius::same((3.5 * scale).round() as u8),
+                Color32::from_rgb(0x8E, 0x44, 0xAD),
+            );
+            let stroke = Stroke::new((1.7 * scale).max(1.2), Color32::WHITE);
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 3.2 * scale, c.y + 3.2 * scale),
+                    Pos2::new(c.x + 2.4 * scale, c.y - 2.4 * scale),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x + 0.5 * scale, c.y - 3.8 * scale),
+                    Pos2::new(c.x + 3.8 * scale, c.y - 0.5 * scale),
+                ],
+                Stroke::new((2.2 * scale).max(1.5), Color32::WHITE),
+            );
+        }
+        "bug_hunter" => {
+            p.circle_filled(c, size * 0.48, Color32::from_rgb(0xF3, 0x9C, 0x12));
+            p.circle_stroke(
+                c,
+                size * 0.24,
+                Stroke::new((1.5 * scale).max(1.1), Color32::WHITE),
+            );
+        }
+        "mod" => {
+            let r = size * 0.45;
+            let pts = vec![
+                Pos2::new(c.x, c.y - r),
+                Pos2::new(c.x + r * 0.9, c.y - r * 0.45),
+                Pos2::new(c.x + r * 0.7, c.y + r * 0.5),
+                Pos2::new(c.x, c.y + r),
+                Pos2::new(c.x - r * 0.7, c.y + r * 0.5),
+                Pos2::new(c.x - r * 0.9, c.y - r * 0.45),
+            ];
+            p.add(egui::Shape::convex_polygon(
+                pts,
+                Color32::from_rgb(0xE7, 0x4C, 0x3C),
+                Stroke::NONE,
+            ));
+        }
+        "vip" => {
+            p.circle_filled(c, size * 0.48, Color32::from_rgb(0xF1, 0xC4, 0x0F));
+            p.circle_filled(c, size * 0.20, Color32::from_rgb(0x2B, 0x22, 0x05));
+        }
+        _ => {
+            p.rect_filled(
+                rect,
+                CornerRadius::same((3.5 * scale).round() as u8),
+                Color32::from_rgb(0x58, 0x65, 0xF2),
+            );
+            p.circle_filled(c, (2.3 * scale).max(1.5), Color32::WHITE);
+        }
+    }
+}
+
+fn draw_badge_icon(ui: &mut egui::Ui, badge_id: &str, scale: f32) {
+    let size = 14.0 * scale;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    draw_badge_icon_at(ui.painter(), rect.center(), size, badge_id);
+    resp.on_hover_text(badge_label(badge_id));
+}
+
+fn draw_verified_checkmark_inline(ui: &mut egui::Ui, scale: f32) {
+    draw_badge_icon(ui, "verified", scale);
+}
+
+fn draw_no_badge_icon(p: &egui::Painter, c: Pos2, scale: f32) {
+    let r = 8.0 * scale;
+    let col = Color32::from_rgb(0x9E, 0xA6, 0xB8);
+    let sw = (1.7 * scale).max(1.3);
+    p.circle_stroke(c, r, Stroke::new(sw, col));
+    let d = r * 0.68;
+    p.line_segment(
+        [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+        Stroke::new(sw, col),
+    );
+}
+
+#[derive(Clone, Copy)]
+enum ChatBubbleBadge {
+    None,
+    StatusDot(Color32),
+    UnreadCount(u32),
+}
+
+fn draw_roblox_tooltip(ctx: &egui::Context, anchor_rect: Rect, text: &str, scale: f32) {
+    let tip_font = FontId::proportional(13.0 * scale);
+    let galley = ctx.fonts(|f| f.layout_no_wrap(text.to_owned(), tip_font.clone(), Color32::WHITE));
+    let pad_x = 13.0 * scale;
+    let pad_y = 8.0 * scale;
+    let box_w = galley.size().x + pad_x * 2.0;
+    let box_h = galley.size().y + pad_y * 2.0;
+    let arrow_h = 6.0 * scale;
+    let arrow_half_w = 6.0 * scale;
+    let cx = anchor_rect.center().x;
+    let top_y = anchor_rect.bottom() + 2.0 * scale;
+
+    let total_rect = Rect::from_min_size(
+        Pos2::new((cx - box_w * 0.5).max(4.0), top_y),
+        Vec2::new(box_w, arrow_h + box_h),
+    );
+    let bg = Color32::from_rgba_unmultiplied(38, 40, 46, 245);
+    let box_rect = Rect::from_min_size(
+        Pos2::new(total_rect.left(), total_rect.top() + arrow_h),
+        Vec2::new(box_w, box_h),
+    );
+
+    egui::Area::new(egui::Id::new("roblox_pill_tooltip"))
+        .fixed_pos(total_rect.min)
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let p = ui.painter();
+            let arrow_cx = cx.clamp(box_rect.left() + arrow_half_w + 6.0, box_rect.right() - arrow_half_w - 6.0);
+            let tri = vec![
+                Pos2::new(arrow_cx, top_y),
+                Pos2::new(arrow_cx + arrow_half_w, box_rect.top() + 0.5),
+                Pos2::new(arrow_cx - arrow_half_w, box_rect.top() + 0.5),
+            ];
+            p.add(egui::Shape::convex_polygon(tri, bg, Stroke::NONE));
+            p.rect_filled(box_rect, CornerRadius::same((8.0 * scale).round() as u8), bg);
+            let text_pos = Pos2::new(
+                box_rect.center().x - galley.size().x * 0.5,
+                box_rect.center().y - galley.size().y * 0.5,
+            );
+            p.galley(text_pos, galley, Color32::TRANSPARENT);
+        });
+}
+
+fn draw_chat_bubble_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    scale: f32,
+    color: Color32,
+    badge: ChatBubbleBadge,
+) {
+    let w = 15.0 * scale;
+    let h = 11.0 * scale;
+    let rect = Rect::from_center_size(center - Vec2::new(0.0, 1.0 * scale), Vec2::new(w, h));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same((2.5 * scale).round() as u8),
+        Stroke::new((1.6 * scale).max(1.2), color),
+        egui::StrokeKind::Inside,
+    );
+    let tail = vec![
+        Pos2::new(rect.left() + 2.8 * scale, rect.bottom() - 0.4 * scale),
+        Pos2::new(rect.left() + 1.8 * scale, rect.bottom() + 3.0 * scale),
+        Pos2::new(rect.left() + 6.0 * scale, rect.bottom() - 0.4 * scale),
+    ];
+    painter.add(egui::Shape::convex_polygon(tail, color, Stroke::NONE));
+
+    let line_stroke = Stroke::new((1.4 * scale).max(1.0), color);
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 3.5 * scale, rect.center().y - 1.5 * scale),
+            Pos2::new(rect.right() - 3.5 * scale, rect.center().y - 1.5 * scale),
+        ],
+        line_stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 3.5 * scale, rect.center().y + 1.5 * scale),
+            Pos2::new(rect.right() - 5.2 * scale, rect.center().y + 1.5 * scale),
+        ],
+        line_stroke,
+    );
+
+    let badge_center = Pos2::new(rect.right() + 0.5 * scale, rect.top() - 0.5 * scale);
+    match badge {
+        ChatBubbleBadge::None => {}
+        ChatBubbleBadge::StatusDot(dot) => {
+            painter.circle_filled(badge_center, (3.6 * scale).max(3.8), dot);
+        }
+        ChatBubbleBadge::UnreadCount(count) => {
+            let label = if count > 99 {
+                "99+".to_string()
+            } else {
+                count.to_string()
+            };
+            let blue = Color32::from_rgb(0x00, 0x66, 0xFF);
+            let font = semibold_font((8.5 * scale).max(9.5));
+            let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
+            let r = (5.8 * scale).max(6.8);
+            let min_w = (galley.size().x + 5.0 * scale).max(r * 2.0);
+            let pill = Rect::from_center_size(badge_center, Vec2::new(min_w, r * 2.0));
+            painter.rect_filled(pill, CornerRadius::same(r.round() as u8), blue);
+            let text_pos = Pos2::new(
+                pill.center().x - galley.size().x * 0.5,
+                pill.center().y - galley.size().y * 0.5,
+            );
+            painter.galley(text_pos, galley, Color32::TRANSPARENT);
+        }
+    }
+}
+
+fn draw_gear_icon(painter: &egui::Painter, center: Pos2, scale: f32, color: Color32) {
+    let outer_r = 5.4 * scale;
+    let inner_r = 2.4 * scale;
+    let tooth_r = 7.2 * scale;
+    let stroke = Stroke::new((1.7 * scale).max(1.2), color);
+    painter.circle_stroke(center, outer_r, stroke);
+    painter.circle_stroke(center, inner_r, stroke);
+    for i in 0..8 {
+        let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let a = Pos2::new(center.x + cos_a * outer_r, center.y + sin_a * outer_r);
+        let b = Pos2::new(center.x + cos_a * tooth_r, center.y + sin_a * tooth_r);
+        painter.line_segment([a, b], Stroke::new((2.1 * scale).max(1.4), color));
+    }
+}
+
+fn draw_close_icon(painter: &egui::Painter, center: Pos2, scale: f32, color: Color32) {
+    let r = 4.2 * scale;
+    let stroke = Stroke::new((1.8 * scale).max(1.3), color);
+    painter.line_segment(
+        [
+            Pos2::new(center.x - r, center.y - r),
+            Pos2::new(center.x + r, center.y + r),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + r, center.y - r),
+            Pos2::new(center.x - r, center.y + r),
+        ],
+        stroke,
+    );
+}
+
+fn draw_send_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let kx = rect.width() / 24.0;
+    let ky = rect.height() / 24.0;
+    let pt = |x: f32, y: f32| Pos2::new(rect.left() + x * kx, rect.top() + y * ky);
+
+    let top_wing = vec![pt(2.01, 3.0), pt(23.0, 12.0), pt(17.0, 12.0), pt(2.0, 10.0)];
+    let bot_wing = vec![pt(2.0, 14.0), pt(17.0, 12.0), pt(23.0, 12.0), pt(2.01, 21.0)];
+    painter.add(egui::Shape::convex_polygon(top_wing, color, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(bot_wing, color, Stroke::NONE));
+}
+
+fn resolve_nick_spec(
+    external_username: Option<&str>,
+    username: &str,
+    role_color: Option<&str>,
+) -> NickColorSpec {
+    if let Some(spec) = role_color.and_then(parse_nick_color) {
+        return spec;
+    }
+    let seed = external_username
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(username);
+    NickColorSpec::Solid(procedural_nick_rgb(seed))
+}
+
+fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let r = (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8;
+    let g = (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8;
+    let bl = (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8;
+    Color32::from_rgb(r, g, bl)
+}
+
+fn sample_gradient_rgb(stops: &[[u8; 3]], t: f32) -> Color32 {
+    if stops.is_empty() {
+        return Color32::WHITE;
+    }
+    if stops.len() == 1 {
+        return Color32::from_rgb(stops[0][0], stops[0][1], stops[0][2]);
+    }
+    let t = t.clamp(0.0, 1.0);
+    let segments = (stops.len() - 1) as f32;
+    let scaled = t * segments;
+    let idx = (scaled.floor() as usize).min(stops.len() - 2);
+    let local_t = scaled - idx as f32;
+    lerp_rgb(stops[idx], stops[idx + 1], local_t)
+}
+
+fn sample_shimmer_rgb(stops: &[[u8; 3]], t: f32, time_sec: f64) -> Color32 {
+    if stops.is_empty() {
+        return Color32::WHITE;
+    }
+    if stops.len() == 1 {
+        return Color32::from_rgb(stops[0][0], stops[0][1], stops[0][2]);
+    }
+    let m = stops.len();
+    let phase = (time_sec * 0.55) as f32;
+    let u = (t * 0.85 - phase).rem_euclid(1.0);
+    let scaled = u * (m as f32);
+    let idx = (scaled.floor() as usize) % m;
+    let next_idx = (idx + 1) % m;
+    let local_t = scaled - scaled.floor();
+    lerp_rgb(stops[idx], stops[next_idx], local_t)
+}
+
+fn nick_end_color(spec: &NickColorSpec, time_sec: f64) -> Color32 {
+    match spec {
+        NickColorSpec::Solid(rgb) => Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+        NickColorSpec::Gradient(stops) => sample_gradient_rgb(stops, 1.0),
+        NickColorSpec::Shimmer(stops) => sample_shimmer_rgb(stops, 1.0, time_sec),
+    }
+}
+
+fn draw_galley_emojis(
+    painter: &egui::Painter,
+    galley_origin: Pos2,
+    galley: &egui::Galley,
+    emoji: &EmojiRegistry,
+    emoji_positions: &[(u16, usize, usize)],
+    emoji_sz: f32,
+    emoji_spacer_w: f32,
+) {
+    for (e_idx, es, ee) in emoji_positions {
+        let c0 = galley.from_ccursor(egui::text::CCursor::new(*es));
+        let c1 = galley.from_ccursor(egui::text::CCursor::new(*ee));
+        let r0 = galley.pos_from_cursor(&c0);
+        let r1 = galley.pos_from_cursor(&c1);
+        let cx = if (r0.min.y - r1.min.y).abs() < 2.0 {
+            galley_origin.x + (r0.min.x + r1.max.x) * 0.5
+        } else {
+            galley_origin.x + r0.min.x + emoji_spacer_w * 0.5
+        };
+        let cy = galley_origin.y + r0.center().y;
+        emoji.draw_at(painter, Pos2::new(cx, cy), emoji_sz, *e_idx, 255);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_nickname_with_spec(
+    job: &mut egui::text::LayoutJob,
+    nick: &str,
+    suffix: &str,
+    font: &FontId,
+    spec: &NickColorSpec,
+    emoji: &EmojiRegistry,
+    emoji_spacer: &str,
+    time_sec: f64,
+    is_shadow: bool,
+    char_cursor: &mut usize,
+    emoji_positions: &mut Vec<(u16, usize, usize)>,
+) {
+    let shadow_color = Color32::from_rgba_unmultiplied(0, 0, 0, 215);
+    let spacer_chars = emoji_spacer.chars().count();
+    let pieces = emoji.split_text(nick);
+
+    let total_units: usize = pieces
+        .iter()
+        .map(|p| match p {
+            TextOrEmoji::Text(s) => s.chars().count(),
+            TextOrEmoji::Emoji { .. } => 1,
+        })
+        .sum();
+    let denom = total_units.saturating_sub(1).max(1) as f32;
+    let mut unit_idx = 0usize;
+
+    for piece in pieces {
+        match piece {
+            TextOrEmoji::Emoji { index, .. } => {
+                job.append(
+                    emoji_spacer,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: font.clone(),
+                        color: Color32::TRANSPARENT,
+                        ..Default::default()
+                    },
+                );
+                if !is_shadow {
+                    emoji_positions.push((index, *char_cursor, *char_cursor + spacer_chars));
+                }
+                *char_cursor += spacer_chars;
+                unit_idx += 1;
+            }
+            TextOrEmoji::Text(sub) => {
+                if is_shadow {
+                    job.append(
+                        sub,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font.clone(),
+                            color: shadow_color,
+                            ..Default::default()
+                        },
+                    );
+                    let cnt = sub.chars().count();
+                    *char_cursor += cnt;
+                    unit_idx += cnt;
+                } else {
+                    match spec {
+                        NickColorSpec::Solid(rgb) => {
+                            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            job.append(
+                                sub,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: font.clone(),
+                                    color: col,
+                                    ..Default::default()
+                                },
+                            );
+                            let cnt = sub.chars().count();
+                            *char_cursor += cnt;
+                            unit_idx += cnt;
+                        }
+                        NickColorSpec::Gradient(stops) | NickColorSpec::Shimmer(stops) => {
+                            let is_shimmer = matches!(spec, NickColorSpec::Shimmer(_));
+                            let mut buf = [0u8; 4];
+                            for ch in sub.chars() {
+                                let t = unit_idx as f32 / denom;
+                                let col = if is_shimmer {
+                                    sample_shimmer_rgb(stops, t, time_sec)
+                                } else {
+                                    sample_gradient_rgb(stops, t)
+                                };
+                                let s = ch.encode_utf8(&mut buf);
+                                job.append(
+                                    s,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: font.clone(),
+                                        color: col,
+                                        ..Default::default()
+                                    },
+                                );
+                                *char_cursor += 1;
+                                unit_idx += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !suffix.is_empty() {
+        let suf_col = if is_shadow {
+            shadow_color
+        } else {
+            nick_end_color(spec, time_sec)
+        };
+        job.append(
+            suffix,
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: suf_col,
+                ..Default::default()
+            },
+        );
+        *char_cursor += suffix.chars().count();
+    }
+}
+
+fn parse_hex_color(hex: &str) -> Option<Color32> {
+    let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_grid_matches_2k_template_and_scales_cleanly_across_resolutions() {
+        // 2560x1440 (2K reference template)
+        let m_2k = OverlayLayoutMetrics::compute(2560.0, 1440.0, 0.0);
+        assert!((m_2k.topbar_scale - 1.0).abs() < 1e-4);
+        assert!((m_2k.chat_scale - 1.0).abs() < 1e-4);
+        assert!((m_2k.anchor_pad_y + m_2k.pill_offset_y - 12.0).abs() < 1e-4);
+        assert!((m_2k.anchor_pad_x + m_2k.pill_offset_x - 172.0).abs() < 1e-4);
+        assert!((m_2k.anchor_pad_y + m_2k.header_reserve_y - 62.0).abs() < 1e-4);
+        assert!((m_2k.chat_width - 474.0).abs() < 1e-3);
+        assert!((m_2k.msg_height - 331.0).abs() < 1e-3);
+
+        // 1920x1080 (Full HD): topbar stays aligned with Roblox's 44px bar (no overlap!), chat stays readable
+        let m_fhd = OverlayLayoutMetrics::compute(1920.0, 1080.0, 0.0);
+        assert!((m_fhd.topbar_scale - 1.0).abs() < 1e-4);
+        assert!((m_fhd.pill_h - 44.0).abs() < 1e-4);
+        assert!((m_fhd.anchor_pad_x + m_fhd.pill_offset_x - 172.0).abs() < 1e-4);
+        assert!((m_fhd.chat_scale - 0.875).abs() < 1e-4);
+        assert!(m_fhd.font_px > 13.0);
+
+        // 3440x1440 (Ultrawide 2K)
+        let m_uw = OverlayLayoutMetrics::compute(3440.0, 1440.0, 0.0);
+        assert!((m_uw.chat_scale - 1.0).abs() < 1e-4);
+
+        // 3840x2160 (4K at 100% DPI)
+        let m_4k = OverlayLayoutMetrics::compute(3840.0, 2160.0, 0.0);
+        assert!((m_4k.topbar_scale - 1.0).abs() < 1e-4);
+        assert!((m_4k.chat_scale - 1.25).abs() < 1e-4);
+
+        // 1280x720 (HD)
+        let m_hd = OverlayLayoutMetrics::compute(1280.0, 720.0, 0.0);
+        assert!((m_hd.topbar_scale - 1.0).abs() < 1e-4);
+        assert!((m_hd.chat_scale - 0.80).abs() < 1e-4);
+    }
+
+    #[test]
+    fn inline_rp_spans_parse_single_and_double_asterisks() {
+        assert_eq!(
+            split_inline_rp_spans("Привет *улыбнулся* как дела?"),
+            vec![
+                ("Привет ", false),
+                ("*улыбнулся*", true),
+                (" как дела?", false),
+            ]
+        );
+        assert_eq!(
+            split_inline_rp_spans("Обычный **достал телефон** и пошёл"),
+            vec![
+                ("Обычный ", false),
+                ("**достал телефон**", true),
+                (" и пошёл", false),
+            ]
+        );
+        assert_eq!(
+            split_inline_rp_spans("2 * 3 = 6 без закрытия"),
+            vec![("2 * 3 = 6 без закрытия", false)]
+        );
+        assert_eq!(
+            split_inline_rp_spans("*один* и *два*"),
+            vec![("*один*", true), (" и ", false), ("*два*", true)]
+        );
+    }
+
+    #[test]
+    fn mentions_and_effective_nick_rules() {
+        assert!(text_mentions_any("привет @Tester1, как дела?", &["tester1"]));
+        assert!(!text_mentions_any("привет @Tester12", &["tester1"]));
+        assert!(text_mentions_any("@Alex_RP!", &["driver", "Alex_RP"]));
+
+        let u = UserSummary {
+            id: "1".into(),
+            username: "player_123".into(),
+            display_name: "CoolDisplay".into(),
+            verified: true,
+            hide_verification: false,
+            active_badge: None,
+            badges: vec![],
+            role_color: None,
+            role_name: None,
+            external_user_id: Some("42".into()),
+            external_username: Some("RealUsername".into()),
+            custom_prefix: None,
+            custom_prefix_color: None,
+            custom_nick: Some("OverrideNick".into()),
+            custom_suffix: None,
+            custom_suffix_color: None,
+        };
+        // Custom nick overrides both DisplayName and Username
+        assert_eq!(effective_user_nick(&u, false), "OverrideNick");
+        assert_eq!(effective_user_nick(&u, true), "OverrideNick");
+
+        let mut u2 = u;
+        u2.custom_nick = None;
+        assert_eq!(effective_user_nick(&u2, false), "CoolDisplay");
+        assert_eq!(effective_user_nick(&u2, true), "RealUsername");
+    }
+
+    fn test_user() -> UserSummary {
+        UserSummary {
+            id: "u1".into(),
+            username: "tester".into(),
+            display_name: "Tester".into(),
+            verified: true,
+            hide_verification: false,
+            active_badge: None,
+            badges: vec![],
+            role_color: None,
+            role_name: None,
+            external_user_id: Some("100".into()),
+            external_username: Some("tester".into()),
+            custom_prefix: None,
+            custom_prefix_color: None,
+            custom_nick: None,
+            custom_suffix: None,
+            custom_suffix_color: None,
+        }
+    }
+
+    fn make_test_app(ctx: &egui::Context) -> (ChatOverlayApp, tokio::sync::mpsc::UnboundedReceiver<NetCommand>) {
+        install_montserrat_fonts(ctx);
+        let (net, cmd_rx, _evt_tx) = NetHandle::mock();
+        let mut cfg = AppConfig::default();
+        cfg.only_when_game_active = false;
+        cfg.target_process_name.clear();
+        let app = ChatOverlayApp {
+            config: cfg,
+            win32: OverlayWin32::mock(),
+            tray: TrayHandle::mock(),
+            game_logs: GameLogAdapter::new(),
+            net,
+            device_key: "test-device".into(),
+            current_user: Some(test_user()),
+            is_admin: false,
+            ws_connected: true,
+            chat_collapsed: false,
+            input_active: false,
+            input_got_fg: false,
+            input_opened_at: None,
+            request_input_focus: false,
+            eat_opening_slash_frames: 0,
+            input_text: String::new(),
+            active_room_id: Some("inst:1:1".into()),
+            messages: VecDeque::new(),
+            unread_general: 0,
+            active_tab: ChatTab::General,
+            dm_threads: Vec::new(),
+            context_menu: None,
+            modal: ModalPanel::None,
+            report_draft: None,
+            admin_reports: Vec::new(),
+            admin_ban_ext_id: String::new(),
+            admin_ban_reason: String::new(),
+            toast: None,
+            dm_toast_room_id: None,
+            last_pointer_over_click: false,
+            last_pointer_over_hover: false,
+            last_viewport_size: Vec2::ZERO,
+            last_log_poll: Instant::now(),
+            last_sent_identity: (None, None, None),
+            last_auth_ext_id: None,
+            e2e_driver: None,
+            scale_changed_at: None,
+            scale_dragging: false,
+            pending_topmost_refresh: false,
+            pending_surrender_focus: false,
+            last_dm_toast_at: None,
+            emoji: EmojiRegistry::load(),
+            emoji_selected_idx: 0,
+            emoji_last_query: String::new(),
+            input_cursor_char_idx: None,
+            last_interactive_at: Some(Instant::now()),
+            bg_fade: 1.0,
+            room_online_count: 1,
+            pending_ui_scale: None,
+            scroll_states: HashMap::new(),
+            msg_layout_cache: HashMap::new(),
+            feed_was_hidden: false,
+            last_frame_time: 0.0,
+            pending_cursor_to_end: false,
+            game_missing_since: None,
+            available_update: None,
+            update_busy: false,
+            update_status_note: None,
+            version_unsupported: false,
+        };
+        (app, cmd_rx)
+    }
+
+    fn step_frames(
+        ctx: &egui::Context,
+        app: &mut ChatOverlayApp,
+        time_sec: &mut f64,
+        frames: usize,
+        mut events: Vec<egui::Event>,
+    ) {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 620.0));
+        for idx in 0..frames {
+            *time_sec += 0.016;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*time_sec),
+                focused: true,
+                ..Default::default()
+            };
+            if idx == 0 {
+                raw.events = std::mem::take(&mut events);
+            }
+            let _ = ctx.run(raw, |ctx| {
+                app.render_frame(ctx);
+            });
+        }
+    }
+
+    #[test]
+    fn emoji_popup_stays_anchored_to_input_when_list_shrinks_and_input_resumes_after_emoji() {
+        let ctx = egui::Context::default();
+        let (mut app, mut cmd_rx) = make_test_app(&ctx);
+        let mut t = 1.0_f64;
+        app.open_input("hotkey");
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+
+        // Type ":c" -> large emoji suggestion list (5 visible rows)
+        step_frames(&ctx, &mut app, &mut t, 3, vec![egui::Event::Text(":c".into())]);
+        assert_eq!(app.input_text, ":c");
+        let large_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("emoji_autocomplete_popup")))
+            .expect("emoji popup should appear for :c");
+
+        // Narrow query to ":wilt" -> single suggestion (1 visible row)
+        step_frames(&ctx, &mut app, &mut t, 3, vec![egui::Event::Text("wilt".into())]);
+        // Replace with exact :wilt by backspacing 'c' or setting query directly
+        app.input_text = ":wilt".into();
+        app.input_cursor_char_idx = Some(5);
+        step_frames(&ctx, &mut app, &mut t, 4, vec![]);
+
+        let small_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("emoji_autocomplete_popup")))
+            .expect("emoji popup should appear for :wilt");
+        assert!(
+            small_rect.height() < large_rect.height() - 40.0,
+            "popup should shrink for 1 item (small={:?}, large={:?})",
+            small_rect,
+            large_rect
+        );
+        // Bottom edge MUST stay pinned to the exact same Y right above the input bar (within 1.5px)
+        assert!(
+            (small_rect.bottom() - large_rect.bottom()).abs() <= 1.5,
+            "shrunk emoji popup drifted upward! small_bottom={}, large_bottom={}",
+            small_rect.bottom(),
+            large_rect.bottom()
+        );
+
+        // Pick emoji via Enter -> inserts 🥀 and keeps TextEdit focused without sending
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            2,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.input_text, "🥀");
+        assert!(cmd_rx.try_recv().is_err(), "picking emoji should not send message");
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "TextEdit must retain focus after picking emoji"
+        );
+
+        // Simulate stopping typing (losing focus / clicking outside) then returning to chat
+        app.close_input_internal(false);
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert!(!app.input_active);
+
+        app.open_input("input_click");
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert!(app.input_active);
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "TextEdit must regain focus upon returning to chat"
+        );
+
+        // Type follow-up text and press Enter -> must type text and send the message!
+        step_frames(&ctx, &mut app, &mut t, 2, vec![egui::Event::Text(" тест".into())]);
+        assert_eq!(app.input_text, "🥀 тест");
+
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            2,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        let sent = cmd_rx
+            .try_recv()
+            .expect("Enter after returning to chat must send the message");
+        match sent {
+            NetCommand::SendMessage { text, .. } => assert_eq!(text, "🥀 тест"),
+            other => panic!("Unexpected command: {other:?}"),
+        }
+
+        // Also test clicking directly on the emoji popup row and popup padding
+        app.open_input("hotkey");
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        step_frames(&ctx, &mut app, &mut t, 3, vec![egui::Event::Text(":wilt".into())]);
+        let pop_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("emoji_autocomplete_popup")))
+            .expect("emoji popup should appear for :wilt");
+        let click_pt = pop_rect.center();
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            1,
+            vec![
+                egui::Event::PointerMoved(click_pt),
+                egui::Event::PointerButton {
+                    pos: click_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            1,
+            vec![
+                egui::Event::PointerMoved(click_pt),
+                egui::Event::PointerButton {
+                    pos: click_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert_eq!(app.input_text, "🥀");
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "TextEdit must stay focused after clicking an emoji item"
+        );
+
+        step_frames(&ctx, &mut app, &mut t, 2, vec![egui::Event::Text(" ok".into())]);
+        assert_eq!(app.input_text, "🥀 ok");
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            2,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        match cmd_rx.try_recv().expect("Enter after emoji click must send") {
+            NetCommand::SendMessage { text, .. } => assert_eq!(text, "🥀 ok"),
+            other => panic!("Unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn procedural_nick_color_is_bound_to_username_not_display_name() {
+        let spec_a = resolve_nick_spec(Some("ImmutableUser"), "fallback_a", None);
+        let spec_b = resolve_nick_spec(Some("ImmutableUser"), "fallback_b", None);
+        assert_eq!(spec_a, spec_b);
+        assert_eq!(
+            spec_a,
+            NickColorSpec::Solid(procedural_nick_rgb("ImmutableUser"))
+        );
+    }
+
+    #[test]
+    fn rmb_mention_places_cursor_at_end_and_input_replaces_newlines_with_spaces() {
+        let ctx = egui::Context::default();
+        let (mut app, _cmd_rx) = make_test_app(&ctx);
+        let mut t = 1.0_f64;
+
+        let target_author = UserSummary {
+            id: "u2".into(),
+            username: "william_u".into(),
+            display_name: "William_Smyth".into(),
+            verified: false,
+            hide_verification: false,
+            active_badge: None,
+            badges: vec![],
+            role_color: None,
+            role_name: None,
+            external_user_id: Some("222".into()),
+            external_username: Some("William_Smyth".into()),
+            custom_prefix: Some(":cat:".into()),
+            custom_prefix_color: None,
+            custom_nick: None,
+            custom_suffix: None,
+            custom_suffix_color: None,
+        };
+        let expanded = app.emoji.replace_shortcodes_in_text(target_author.custom_prefix.as_deref().unwrap());
+        assert_eq!(expanded, "🐱");
+
+        let msg = ChatMessage {
+            id: "m1".into(),
+            room_id: "inst:1:1".into(),
+            author: target_author,
+            text: "Hello!".into(),
+            kind: MessageKind::Normal,
+            created_at: 1,
+        };
+        app.messages.push_back(msg.clone());
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+
+        // Open context menu over bottom area (overlapping input bar) and click Mention
+        app.context_menu = Some(MessageContextMenu {
+            pos: Pos2::new(60.0, 390.0),
+            message: msg,
+        });
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        let menu_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("msg_context_menu")))
+            .expect("context menu should be rendered");
+        // Header + padding + Mention is the first action row (~56px below menu top)
+        let mention_pt = Pos2::new(menu_rect.center().x, menu_rect.top() + 62.0);
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            1,
+            vec![
+                egui::Event::PointerMoved(mention_pt),
+                egui::Event::PointerButton {
+                    pos: mention_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        // Pressing inside menu over input_rect must NOT dismiss the context menu before release!
+        assert!(app.context_menu.is_some(), "menu must stay open on mouse down");
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            1,
+            vec![
+                egui::Event::PointerMoved(mention_pt),
+                egui::Event::PointerButton {
+                    pos: mention_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_frames(&ctx, &mut app, &mut t, 3, vec![]);
+        assert!(app.input_active, "mention must open input");
+        assert_eq!(app.input_text, "@William_Smyth ");
+        let te_id = egui::Id::new("chat_input_edit");
+        let cursor_idx = egui::TextEdit::load_state(&ctx, te_id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| r.primary.index)
+            .expect("TextEdit cursor state should exist");
+        assert_eq!(
+            cursor_idx,
+            app.input_text.chars().count(),
+            "cursor must be placed at the end of the @mention"
+        );
+
+        // Pasting multiline text converts newlines into spaces inside the input box
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            2,
+            vec![egui::Event::Paste("line1\r\nline2\nline3".into())],
+        );
+        assert_eq!(app.input_text, "@William_Smyth line1 line2 line3");
+    }
+}

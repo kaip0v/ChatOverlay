@@ -1,0 +1,784 @@
+use crate::auth::{
+    constant_time_eq, extract_geo_coords, extract_ip_prefix, extract_raw_client_ip, hash_ip_str,
+    normalize_hwid_hash, verify_access_token,
+};
+use crate::db::{
+    authorize_room_access, check_global_ban, create_report, fetch_user_summary_with_admin,
+    record_telemetry_and_check_anomalies, sanitize_unverified_display_name, set_user_active_badge,
+    set_user_hide_verification, touch_user_last_seen, update_auto_display_name, TelemetryInput,
+};
+use crate::state::{scoped_room_key, AppState};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use chatoverlay_shared::{
+    classify_and_format_message, decode_client_packet, encode_server_packet, sanitize_display_name,
+    sanitize_message_text, validate_build_code, validate_room_id, ChatMessage, ClientPacket,
+    ServerPacket, MAX_REPORT_REASON_LEN, MIN_PROTOCOL_VERSION, OPENSOURCE_FALLBACK_BUILD_CODE,
+    PROTOCOL_VERSION,
+};
+use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc};
+use uuid::Uuid;
+
+const MAX_ROOMS_PER_CONN: usize = 32;
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let raw_ip = extract_raw_client_ip(&headers, peer);
+    let ip_hash = hash_ip_str(&raw_ip, &state.config.ip_hash_salt);
+    let ip_prefix = extract_ip_prefix(&raw_ip);
+    let geo = extract_geo_coords(&headers, peer);
+
+    if state.ws_limiter.check(&format!("ws:{ip_hash}")).await.is_err() {
+        return (StatusCode::TOO_MANY_REQUESTS, "Too many WebSocket connections").into_response();
+    }
+
+    ws.max_message_size(16 * 1024)
+        .on_upgrade(move |socket| handle_socket(socket, state, ip_hash, ip_prefix, geo))
+        .into_response()
+}
+
+struct ConnIdentity {
+    conn_id: u64,
+    user_id: String,
+    username: String,
+    external_user_id: Option<String>,
+    hwid_hash: Option<String>,
+    version_tag: String,
+}
+
+pub fn validate_client_build_code(
+    client_hash: Option<&str>,
+    allowed_build_codes: &[String],
+    allow_opensource_build: bool,
+) -> Option<String> {
+    let valid = client_hash.and_then(validate_build_code)?;
+    if allowed_build_codes.is_empty() {
+        return Some(valid);
+    }
+    if allowed_build_codes
+        .iter()
+        .any(|expected| constant_time_eq(&valid, expected))
+    {
+        return Some(valid);
+    }
+    if allow_opensource_build && constant_time_eq(&valid, OPENSOURCE_FALLBACK_BUILD_CODE) {
+        return Some(valid);
+    }
+    None
+}
+
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    ip_hash: String,
+    ip_prefix: String,
+    geo: Option<(f64, f64)>,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Arc<Vec<u8>>>(128);
+    let mut kick_rx = state.kick_tx.subscribe();
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(bytes) = out_rx.recv().await {
+            if ws_tx
+                .send(Message::Binary((*bytes).clone().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let mut identity: Option<ConnIdentity> = None;
+    let mut room_tasks: HashMap<String, (String, tokio::task::JoinHandle<()>)> = HashMap::new();
+    let mut last_rx = tokio::time::Instant::now();
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
+    heartbeat.tick().await;
+
+    loop {
+        let frame_opt = tokio::select! {
+            kick = kick_rx.recv() => {
+                if let Ok(sig) = kick {
+                    if let Some(ref id) = identity {
+                        let matches_user = sig.user_id.as_deref() == Some(id.user_id.as_str());
+                        let matches_ext = sig.external_user_id.is_some() && sig.external_user_id == id.external_user_id;
+                        let matches_ip = sig.ip_hash.as_deref() == Some(ip_hash.as_str());
+                        let matches_hwid = sig.hwid_hash.is_some() && sig.hwid_hash == id.hwid_hash;
+                        if matches_user || matches_ext || matches_ip || matches_hwid {
+                            let _ = send_error(&out_tx, "banned", &format!("Вы заблокированы: {}", sig.reason)).await;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            _ = heartbeat.tick() => {
+                // Drop half-open / abruptly disconnected sockets (e.g. internet drop or crash)
+                // when no ping or frame arrived within 70s, or if writer task closed.
+                if out_tx.is_closed() || last_rx.elapsed() >= std::time::Duration::from_secs(70) {
+                    break;
+                }
+                continue;
+            }
+            next = ws_rx.next() => next,
+        };
+
+        let Some(Ok(frame)) = frame_opt else {
+            break;
+        };
+        last_rx = tokio::time::Instant::now();
+
+        let bytes = match frame {
+            Message::Binary(b) => b,
+            Message::Close(_) => break,
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Text(_) => {
+                let _ = send_error(&out_tx, "binary_required", "MessagePack binary frames required").await;
+                continue;
+            }
+        };
+
+        let packet = match decode_client_packet(&bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = send_error(&out_tx, "bad_packet", "Failed to decode MessagePack packet").await;
+                continue;
+            }
+        };
+
+        match packet {
+            ClientPacket::Hello {
+                protocol_version,
+                client_hash,
+                access_token,
+                hwid_hash,
+                game_user_id,
+                game_username,
+            } => {
+                if identity.is_some() {
+                    let _ = send_error(&out_tx, "already_authenticated", "Already authenticated").await;
+                    continue;
+                }
+                if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol_version) {
+                    let _ = send_error(
+                        &out_tx,
+                        "unsupported_version",
+                        "Версия клиента устарела. Обновите ChatOverlay",
+                    )
+                    .await;
+                    break;
+                }
+
+                let Some(version_tag) = validate_client_build_code(
+                    client_hash.as_deref(),
+                    &state.config.allowed_build_codes,
+                    state.config.allow_opensource_build,
+                ) else {
+                    let _ = send_error(
+                        &out_tx,
+                        "unsupported_version",
+                        "Неактуальная или неподтверждённая сборка клиента. Скачайте обновление",
+                    )
+                    .await;
+                    break;
+                };
+
+                let norm_hwid = normalize_hwid_hash(Some(&hwid_hash));
+                if norm_hwid.is_none() {
+                    let _ = send_error(&out_tx, "invalid_client", "Invalid client hardware fingerprint").await;
+                    break;
+                }
+
+                let uid = match verify_access_token(&access_token, &state.config.jwt_secret) {
+                    Ok(uid) => uid,
+                    Err(_) => {
+                        let _ = send_error(&out_tx, "unauthorized", "Invalid or expired token").await;
+                        break;
+                    }
+                };
+
+                let clean_ext_id = game_user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_digit()))
+                    .map(str::to_string);
+                let clean_ext_name = game_username
+                    .as_deref()
+                    .and_then(sanitize_display_name);
+
+                if let Ok(Some(reason)) = check_global_ban(
+                    &state.pool,
+                    Some(&uid),
+                    clean_ext_id.as_deref(),
+                    Some(&ip_hash),
+                    norm_hwid.as_deref(),
+                )
+                .await
+                {
+                    let _ = send_error(&out_tx, "banned", &format!("Доступ заблокирован: {reason}")).await;
+                    break;
+                }
+
+                let outcome = record_telemetry_and_check_anomalies(
+                    &state.pool,
+                    &uid,
+                    TelemetryInput {
+                        ip_hash: Some(&ip_hash),
+                        ip_prefix: Some(&ip_prefix),
+                        geo,
+                        hwid_hash: norm_hwid.as_deref(),
+                        log_external_user_id: clean_ext_id.as_deref(),
+                        log_external_username: clean_ext_name.as_deref(),
+                    },
+                )
+                .await;
+                let effective_ext = outcome
+                    .ok()
+                    .and_then(|o| o.allowed_ext_id)
+                    .or(clean_ext_id);
+
+                match fetch_user_summary_with_admin(&state.pool, &state.config, &uid, None).await {
+                    Ok(Some((user, is_admin))) => {
+                        let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+                        if let Some(ref prev) = identity {
+                            state.hub.unregister_online_user(&prev.user_id, prev.conn_id).await;
+                        }
+                        state
+                            .hub
+                            .register_online_user(&uid, conn_id, version_tag.clone(), out_tx.clone())
+                            .await;
+                        identity = Some(ConnIdentity {
+                            conn_id,
+                            user_id: uid,
+                            username: user.username.clone(),
+                            external_user_id: user.external_user_id.clone().or(effective_ext),
+                            hwid_hash: norm_hwid,
+                            version_tag,
+                        });
+                        let _ = send_packet(
+                            &out_tx,
+                            &ServerPacket::Welcome {
+                                protocol_version: PROTOCOL_VERSION,
+                                user,
+                                is_admin,
+                                server_time: chrono::Utc::now().timestamp_millis(),
+                            },
+                        )
+                        .await;
+                    }
+                    _ => {
+                        let _ = send_error(&out_tx, "unauthorized", "User not found").await;
+                        break;
+                    }
+                }
+            }
+            ClientPacket::Ping { ts } => {
+                let _ = send_packet(&out_tx, &ServerPacket::Pong { ts }).await;
+            }
+            ClientPacket::UpdateProfile {
+                game_user_id,
+                game_username,
+                display_name,
+            } => {
+                let Some(ref mut id) = identity else {
+                    continue;
+                };
+                if state
+                    .auth_limiter
+                    .check(&format!("ws_prof:{}", id.user_id))
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let clean_ext_id = game_user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_digit()))
+                    .map(str::to_string);
+                let clean_ext_name = game_username
+                    .as_deref()
+                    .and_then(sanitize_display_name);
+                let clean_display_name = display_name
+                    .as_deref()
+                    .and_then(sanitize_display_name)
+                    .or_else(|| clean_ext_name.clone());
+
+                if let Some(ref ext_id) = clean_ext_id {
+                    if let Ok(Some(reason)) = check_global_ban(
+                        &state.pool,
+                        Some(&id.user_id),
+                        Some(ext_id),
+                        Some(&ip_hash),
+                        id.hwid_hash.as_deref(),
+                    )
+                    .await
+                    {
+                        let _ = send_error(&out_tx, "banned", &format!("Доступ заблокирован: {reason}")).await;
+                        break;
+                    }
+                }
+
+                let outcome = record_telemetry_and_check_anomalies(
+                    &state.pool,
+                    &id.user_id,
+                    TelemetryInput {
+                        ip_hash: Some(&ip_hash),
+                        ip_prefix: Some(&ip_prefix),
+                        geo,
+                        hwid_hash: id.hwid_hash.as_deref(),
+                        log_external_user_id: clean_ext_id.as_deref(),
+                        log_external_username: clean_ext_name.as_deref(),
+                    },
+                )
+                .await;
+
+                let (spoof_blocked, id_matches_bound) = match outcome {
+                    Ok(o) => {
+                        let matches = clean_ext_id.is_none()
+                            || o.allowed_ext_id.as_deref() == clean_ext_id.as_deref();
+                        if let Some(ext) = o.allowed_ext_id {
+                            id.external_user_id = Some(ext);
+                        }
+                        (o.spoof_blocked, matches)
+                    }
+                    Err(_) => (false, true),
+                };
+
+                if !spoof_blocked && id_matches_bound {
+                    if let Ok(safe_dn) = sanitize_unverified_display_name(
+                        &state.pool,
+                        &state.config,
+                        &id.user_id,
+                        clean_display_name.as_deref(),
+                    )
+                    .await
+                    {
+                        let _ = update_auto_display_name(
+                            &state.pool,
+                            &id.user_id,
+                            safe_dn.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+
+                if let Ok(Some((user, is_admin))) =
+                    fetch_user_summary_with_admin(&state.pool, &state.config, &id.user_id, None)
+                        .await
+                {
+                    let _ = send_packet(
+                        &out_tx,
+                        &ServerPacket::Welcome {
+                            protocol_version: PROTOCOL_VERSION,
+                            user,
+                            is_admin,
+                            server_time: chrono::Utc::now().timestamp_millis(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            ClientPacket::SetActiveBadge { badge_id } => {
+                let Some(ref id) = identity else {
+                    let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
+                    continue;
+                };
+                if state
+                    .auth_limiter
+                    .check(&format!("ws_prof:{}", id.user_id))
+                    .await
+                    .is_err()
+                {
+                    let _ = send_error(&out_tx, "rate_limited", "Слишком много запросов").await;
+                    continue;
+                }
+                match set_user_active_badge(
+                    &state.pool,
+                    &state.config,
+                    &id.user_id,
+                    badge_id.as_deref(),
+                )
+                .await
+                {
+                    Ok((user, _is_admin)) => {
+                        let _ = broadcast_user_profile_refresh(&state, &user.id).await;
+                    }
+                    Err(e) => {
+                        let _ = send_error(&out_tx, "bad_request", &e.to_string()).await;
+                    }
+                }
+            }
+            ClientPacket::SetHideVerification { hide } => {
+                let Some(ref id) = identity else {
+                    let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
+                    continue;
+                };
+                if state
+                    .auth_limiter
+                    .check(&format!("ws_prof:{}", id.user_id))
+                    .await
+                    .is_err()
+                {
+                    let _ = send_error(&out_tx, "rate_limited", "Слишком много запросов").await;
+                    continue;
+                }
+                match set_user_hide_verification(&state.pool, &state.config, &id.user_id, hide)
+                    .await
+                {
+                    Ok((user, _is_admin)) => {
+                        let _ = broadcast_user_profile_refresh(&state, &user.id).await;
+                    }
+                    Err(e) => {
+                        let _ = send_error(&out_tx, "bad_request", &e.to_string()).await;
+                    }
+                }
+            }
+            ClientPacket::SubscribeRoom { room_id } => {
+                let Some(ref id) = identity else {
+                    let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
+                    continue;
+                };
+                if !validate_room_id(&room_id) {
+                    let _ = send_error(&out_tx, "invalid_room", "Invalid room identifier").await;
+                    continue;
+                }
+                if !room_tasks.contains_key(&room_id) && room_tasks.len() >= MAX_ROOMS_PER_CONN {
+                    let _ = send_error(&out_tx, "too_many_rooms", "Слишком много открытых комнат").await;
+                    continue;
+                }
+
+                if let Err(e) = authorize_room_access(&state.pool, &id.user_id, &room_id).await {
+                    let _ = send_error(&out_tx, "forbidden", &e.to_string()).await;
+                    continue;
+                }
+
+                let hub_key = scoped_room_key(&id.version_tag, &room_id);
+                let (history, online_count) = if !room_tasks.contains_key(&room_id) {
+                    let (mut rx, recent, count) =
+                        state.hub.subscribe(&hub_key, id.conn_id, &id.user_id).await;
+                    let fwd_tx = out_tx.clone();
+                    let rid = room_id.clone();
+                    let handle = tokio::spawn(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(payload) => {
+                                    if fwd_tx.send(payload).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                    tracing::debug!(room_id = %rid, skipped, "WS subscriber lagged");
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    });
+                    room_tasks.insert(room_id.clone(), (hub_key.clone(), handle));
+                    (recent, Some(count))
+                } else {
+                    (Vec::new(), None)
+                };
+
+                let _ = send_packet(
+                    &out_tx,
+                    &ServerPacket::Subscribed {
+                        room_id: room_id.clone(),
+                    },
+                )
+                .await;
+
+                let _ = send_packet(
+                    &out_tx,
+                    &ServerPacket::RoomHistory {
+                        room_id: room_id.clone(),
+                        messages: history,
+                    },
+                )
+                .await;
+
+                if let Some(count) = online_count {
+                    if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
+                        room_id: room_id.clone(),
+                        count,
+                    }) {
+                        let arc = Arc::new(bytes);
+                        let _ = out_tx.send(Arc::clone(&arc)).await;
+                        state.hub.broadcast_bytes(&hub_key, arc).await;
+                    }
+                }
+            }
+            ClientPacket::UnsubscribeRoom { room_id } => {
+                if let Some((hub_key, handle)) = room_tasks.remove(&room_id) {
+                    handle.abort();
+                    if let Some(conn_id) = identity.as_ref().map(|i| i.conn_id) {
+                        if let Some(count) = state.hub.unsubscribe(&hub_key, conn_id).await {
+                            if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
+                                room_id: room_id.clone(),
+                                count,
+                            }) {
+                                state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                            }
+                        }
+                    } else {
+                        state.hub.cleanup_empty(&hub_key).await;
+                    }
+                }
+                let _ = send_packet(&out_tx, &ServerPacket::Unsubscribed { room_id }).await;
+            }
+            ClientPacket::SendMessage {
+                room_id,
+                text,
+                client_nonce,
+            } => {
+                let Some(ref id) = identity else {
+                    let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
+                    continue;
+                };
+                if !validate_room_id(&room_id) {
+                    let _ = send_error(&out_tx, "invalid_room", "Invalid room identifier").await;
+                    continue;
+                }
+                if state.msg_limiter.check(&id.user_id).await.is_err() {
+                    let _ = send_error(
+                        &out_tx,
+                        "rate_limited",
+                        "Вы отправляете сообщения слишком быстро",
+                    )
+                    .await;
+                    continue;
+                }
+
+                let server_id = match authorize_room_access(&state.pool, &id.user_id, &room_id).await {
+                    Ok(sid) => sid,
+                    Err(e) => {
+                        let _ = send_error(&out_tx, "forbidden", &e.to_string()).await;
+                        continue;
+                    }
+                };
+
+                let Some(sanitized) = sanitize_message_text(&text) else {
+                    let _ = send_error(&out_tx, "empty_message", "Сообщение не может быть пустым").await;
+                    continue;
+                };
+
+                let (kind, formatted_text) = classify_and_format_message(&sanitized);
+
+                // Zero Trust: load author identity, role & verification from SQLite!
+                let Ok(Some((mut author, _))) = fetch_user_summary_with_admin(
+                    &state.pool,
+                    &state.config,
+                    &id.user_id,
+                    server_id.as_deref(),
+                )
+                .await
+                else {
+                    let _ = send_error(&out_tx, "unauthorized", "Account unavailable").await;
+                    break;
+                };
+                // Save RAM in the room ring buffer by omitting the full owned-badges list on messages
+                author.badges.clear();
+
+                let msg_id = Uuid::new_v4().to_string();
+                let now_ms = chrono::Utc::now().timestamp_millis();
+
+                let chat_msg = ChatMessage {
+                    id: msg_id,
+                    room_id: room_id.clone(),
+                    author: author.clone(),
+                    text: formatted_text,
+                    kind,
+                    created_at: now_ms,
+                };
+
+                let hub_key = scoped_room_key(&id.version_tag, &room_id);
+                if let Ok(encoded) = encode_server_packet(&ServerPacket::MessageCreate {
+                    message: chat_msg.clone(),
+                    client_nonce,
+                }) {
+                    state
+                        .hub
+                        .push_and_broadcast(&hub_key, chat_msg.clone(), Arc::new(encoded))
+                        .await;
+                }
+
+                // If this is a DM room (`dm:user_a:user_b`), also push `DmIncoming` directly
+                // to the recipient's active WS sessions on the same client version!
+                if let Some(rest) = room_id.strip_prefix("dm:") {
+                    let mut parts = rest.split(':');
+                    if let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) {
+                        let recipient = if a == id.user_id { b } else { a };
+                        if recipient != id.user_id {
+                            if let Ok(dm_pkt) = encode_server_packet(&ServerPacket::DmIncoming {
+                                room_id: room_id.clone(),
+                                peer: author,
+                                message: chat_msg,
+                            }) {
+                                state
+                                    .hub
+                                    .notify_user_in_version(
+                                        recipient,
+                                        &id.version_tag,
+                                        Arc::new(dm_pkt),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+            ClientPacket::ReportMessage {
+                room_id,
+                message_id,
+                reason,
+            } => {
+                let Some(ref id) = identity else {
+                    let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
+                    continue;
+                };
+                if !validate_room_id(&room_id) {
+                    let _ = send_error(&out_tx, "invalid_room", "Invalid room identifier").await;
+                    continue;
+                }
+                if let Err(e) = authorize_room_access(&state.pool, &id.user_id, &room_id).await {
+                    let _ = send_error(&out_tx, "forbidden", &e.to_string()).await;
+                    continue;
+                }
+                if state.report_limiter.check(&id.user_id).await.is_err() {
+                    let _ = send_error(&out_tx, "rate_limited", "Слишком много жалоб, подождите минуту").await;
+                    continue;
+                }
+                let clean_reason: String = sanitize_message_text(&reason)
+                    .unwrap_or_else(|| "Нарушение правил".to_string())
+                    .chars()
+                    .take(MAX_REPORT_REASON_LEN)
+                    .collect();
+
+                let hub_key = scoped_room_key(&id.version_tag, &room_id);
+                let Some((target_msg, context)) =
+                    state.hub.snapshot_report_context(&hub_key, &message_id).await
+                else {
+                    let _ = send_error(
+                        &out_tx,
+                        "not_found",
+                        "Сообщение уже удалено из буфера памяти",
+                    )
+                    .await;
+                    continue;
+                };
+
+                if target_msg.author.id == id.user_id {
+                    let _ = send_error(&out_tx, "bad_request", "Нельзя пожаловаться на себя").await;
+                    continue;
+                }
+
+                match create_report(
+                    &state.pool,
+                    &room_id,
+                    &target_msg,
+                    &context,
+                    &id.user_id,
+                    &id.username,
+                    &clean_reason,
+                )
+                .await
+                {
+                    Ok(report_id) => {
+                        let _ = send_packet(&out_tx, &ServerPacket::ReportSubmitted { report_id }).await;
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "Failed to persist report");
+                        let _ = send_error(&out_tx, "internal_error", "Не удалось отправить жалобу").await;
+                    }
+                }
+            }
+        }
+    }
+
+    let conn_id_opt = identity.as_ref().map(|i| i.conn_id);
+    if let Some(ref id) = identity {
+        state.hub.unregister_online_user(&id.user_id, id.conn_id).await;
+        touch_user_last_seen(&state.pool, &id.user_id).await;
+    }
+    for (room_id, (hub_key, handle)) in room_tasks {
+        handle.abort();
+        if let Some(conn_id) = conn_id_opt {
+            if let Some(count) = state.hub.unsubscribe(&hub_key, conn_id).await {
+                if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
+                    room_id,
+                    count,
+                }) {
+                    state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                }
+            }
+        } else {
+            state.hub.cleanup_empty(&hub_key).await;
+        }
+    }
+    drop(out_tx);
+    let _ = writer_task.await;
+}
+
+async fn send_packet(tx: &mpsc::Sender<Arc<Vec<u8>>>, packet: &ServerPacket) -> Result<(), ()> {
+    let encoded = encode_server_packet(packet).map_err(|_| ())?;
+    tx.send(Arc::new(encoded)).await.map_err(|_| ())
+}
+
+async fn send_error(tx: &mpsc::Sender<Arc<Vec<u8>>>, code: &str, message: &str) -> Result<(), ()> {
+    send_packet(
+        tx,
+        &ServerPacket::Error {
+            code: code.to_string(),
+            message: message.to_string(),
+        },
+    )
+    .await
+}
+
+/// Pushes an updated `Welcome` (with full owned badges list) to the user's own
+/// online WS sessions and broadcasts `ServerPacket::UserUpdated` to all active rooms
+/// containing that user's messages (updating cached room history too).
+pub async fn broadcast_user_profile_refresh(state: &AppState, user_id: &str) {
+    let Ok(Some((user, is_admin))) =
+        fetch_user_summary_with_admin(&state.pool, &state.config, user_id, None).await
+    else {
+        return;
+    };
+
+    if let Ok(welcome_bytes) = encode_server_packet(&ServerPacket::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        user: user.clone(),
+        is_admin,
+        server_time: chrono::Utc::now().timestamp_millis(),
+    }) {
+        state
+            .hub
+            .notify_user(user_id, Arc::new(welcome_bytes))
+            .await;
+    }
+
+    let mut public_user = user;
+    public_user.badges.clear();
+    if let Ok(update_bytes) = encode_server_packet(&ServerPacket::UserUpdated {
+        user: public_user.clone(),
+    }) {
+        state
+            .hub
+            .update_user_and_broadcast(&public_user, Arc::new(update_bytes))
+            .await;
+    }
+}

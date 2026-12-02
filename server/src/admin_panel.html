@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ChatOverlay — Панель управления</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/admin/styles.css" />
+</head>
+<body>
+<main>
+  <header class="head">
+    <div class="row">
+      <img src="/logo.svg" class="brand-logo" alt="ChatOverlay" width="28" height="28" />
+      <h1>ChatOverlay — Админ-панель</h1>
+    </div>
+    <span id="status" class="status muted">Не авторизовано</span>
+  </header>
+
+  <section id="loginBox" class="card login-card">
+    <h2>Вход в панель модерации</h2>
+    <div class="row">
+      <input id="adminKey" type="password" autocomplete="off" placeholder="Ключ доступа (ADMIN_API_KEY)" />
+      <button id="btnLogin" class="primary" type="button">Войти</button>
+    </div>
+    <div id="keyDropZone" class="drop-zone" tabindex="0">
+      <input id="keyFileInput" type="file" accept=".key,.txt,text/plain" class="hidden" />
+      <span>Перетащите файл <strong>.admin.key</strong> или <strong>.txt</strong> сюда, либо <u>выберите файл</u> для мгновенного входа</span>
+    </div>
+  </section>
+
+  <div id="appBody" class="hidden">
+    <section class="card toolbar">
+      <div class="row search-group">
+        <input id="userSearchInput" placeholder="Roblox User ID или никнейм для проверки/редактирования" />
+        <button id="btnOpenUser" class="primary" type="button">Открыть</button>
+      </div>
+      <div class="row">
+        <button id="btnTabModeration" class="primary" type="button">Модерация</button>
+        <button id="btnTabUsers" type="button">Пользователи (<span id="userTotalCount">0</span>)</button>
+        <button id="btnToggleBans" type="button">Баны (<span id="banCount">0</span>)</button>
+        <button id="btnRefresh" type="button">Обновить</button>
+        <button id="btnLogout" type="button">Выйти</button>
+      </div>
+    </section>
+
+    <section id="bansDrawer" class="card hidden">
+      <div class="row between">
+        <h2>Активные блокировки</h2>
+        <button id="btnCloseBans" type="button">Скрыть</button>
+      </div>
+      <div id="bans" class="stack"></div>
+    </section>
+
+    <div id="moderationPane" class="grid-2col">
+      <section class="col-pane">
+        <div class="pane-head">
+          <h2>Открытые репорты</h2>
+          <span id="repCount" class="pill-count">0</span>
+        </div>
+        <div id="reports" class="stack"></div>
+      </section>
+
+      <section class="col-pane">
+        <div class="pane-head">
+          <h2>Проверка устройств (HWID)</h2>
+          <span id="alertCount" class="pill-count warn">0</span>
+        </div>
+        <div id="alerts" class="stack"></div>
+      </section>
+    </div>
+
+    <section id="usersPane" class="card hidden">
+      <div class="pane-head users-head">
+        <div class="row">
+          <h2>Все пользователи</h2>
+          <span id="usersPageStats" class="pill-count">0</span>
+        </div>
+        <div class="row">
+          <input id="usersFilterInput" placeholder="Фильтр по нику / ID..." />
+          <select id="usersSortSelect">
+            <option value="last_seen" selected>По последнему входу</option>
+            <option value="verified">Сначала верифицированные</option>
+            <option value="badges">По количеству бейджей</option>
+            <option value="newest">Сначала новые</option>
+            <option value="oldest">Сначала старые</option>
+            <option value="name">По алфавиту</option>
+            <option value="roblox_id">По Roblox ID</option>
+          </select>
+          <button id="btnUsersFilter" type="button">Найти</button>
+        </div>
+      </div>
+
+      <div id="usersList" class="users-grid"></div>
+
+      <div class="row between top-gap pagination-bar">
+        <span id="usersPageInfo" class="muted">Страница 1 из 1</span>
+        <div class="row">
+          <button id="btnUsersPrev" class="sm" type="button">← Назад</button>
+          <button id="btnUsersNext" class="sm" type="button">Вперёд →</button>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div id="userModalBackdrop" class="modal-backdrop hidden">
+  <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalUserTitle">
+    <div class="row between modal-header">
+      <div>
+        <h2 id="modalUserTitle" class="modal-title">Профиль пользователя</h2>
+        <div id="modalUserMeta" class="muted"></div>
+      </div>
+      <button id="btnCloseModal" type="button">Закрыть</button>
+    </div>
+
+    <div id="modalBanBanner" class="ban-banner hidden">
+      <div>
+        <strong>Активная блокировка:</strong>
+        <span id="modalBanReason"></span>
+      </div>
+      <button id="btnModalUnban" type="button">Разбанить</button>
+    </div>
+
+    <div class="modal-grid">
+      <section class="subcard verify-card">
+        <div class="section-head">
+          <h3>Верификация и бейджи (по Roblox ID)</h3>
+          <span class="section-hint">Привязаны к игровому профилю</span>
+        </div>
+
+        <div id="modalVerifyBanner" class="verify-banner">
+          <div class="row verify-banner-info">
+            <span id="modalVerifyIcon" class="verify-icon-wrap"></span>
+            <div>
+              <div class="verify-title">Официальная верификация</div>
+              <div id="modalVerifiedStatus" class="muted">Не верифицирован</div>
+            </div>
+          </div>
+          <button id="btnModalToggleVerify" class="sm" type="button">Выдать галочку</button>
+        </div>
+
+        <div class="badges-block">
+          <div class="sub-label">Активные значки пользователя</div>
+          <div id="modalBadgesOwned" class="chip-wrap"></div>
+        </div>
+
+        <div class="badges-block">
+          <div class="sub-label">Быстрая выдача</div>
+          <div class="chip-wrap" id="modalBadgePresets"></div>
+        </div>
+
+        <div class="row top-gap">
+          <input id="modalBadgeCustom" placeholder="Свой ключ бейджа (напр. alpha_tester)" />
+          <button id="btnModalGrantBadge" class="primary" type="button">Выдать</button>
+        </div>
+      </section>
+
+      <section class="subcard appearance-card">
+        <div class="section-head compact-head">
+          <h3>Оформление и цвет в чате</h3>
+          <span id="modalColorModeHint" class="section-hint">Стандартный</span>
+        </div>
+
+        <div class="nick-preview-wrap compact-preview">
+          <span class="muted">Чат:</span>
+          <span id="modalChatPreview" class="chat-preview-line">
+            <span id="modalPreviewPrefix"></span>
+            <span id="modalNickPreview" class="nick-preview">Player</span>
+            <span id="modalPreviewSuffix"></span>
+            <span class="preview-colon">:</span>
+          </span>
+        </div>
+
+        <div class="compact-block">
+          <div class="sub-label">Цвет ника</div>
+          <div class="row compact-row">
+            <select id="modalColorMode">
+              <option value="solid">Сплошной</option>
+              <option value="grad">Градиент</option>
+              <option value="shimmer">Перелив</option>
+            </select>
+            <div id="modalColorStops" class="row compact-stops">
+              <input id="modalStop1" type="color" value="#64B5F6" title="Цвет 1" />
+              <input id="modalStop2" type="color" value="#C084FC" title="Цвет 2" class="hidden" />
+              <input id="modalStop3" type="color" value="#F472B6" title="Цвет 3" class="hidden" />
+              <input id="modalStop4" type="color" value="#FBBF24" title="Цвет 4" class="hidden" />
+              <button id="btnAddStop" class="sm hidden" type="button" title="Добавить цвет">+</button>
+              <button id="btnRemStop" class="sm hidden" type="button" title="Убрать цвет">−</button>
+            </div>
+            <input id="modalColorHex" placeholder="#64B5F6 или grad:..." />
+          </div>
+        </div>
+
+        <div class="compact-block">
+          <div class="sub-label">Префикс, ник и суффикс</div>
+          <div class="compact-tags-stack">
+            <input id="modalCustomNickInput" maxlength="32" placeholder="Кастомный ник (пусто = обычный)" />
+            <div class="tags-pair-grid">
+              <div class="tag-inline">
+                <input id="modalPrefixInput" maxlength="24" placeholder="Префикс [ADMIN]" />
+                <input id="modalPrefixColor" type="color" value="#FFFFFF" title="Цвет префикса" />
+              </div>
+              <div class="tag-inline">
+                <input id="modalSuffixInput" maxlength="24" placeholder="Суффикс [VIP]" />
+                <input id="modalSuffixColor" type="color" value="#FFFFFF" title="Цвет суффикса" />
+              </div>
+            </div>
+            <label class="sync-tags-check">
+              <input id="modalTagsFollowColor" type="checkbox" />
+              <span>Применять цвет ника (с градиентом) к префиксу и суффиксу</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="row compact-actions">
+          <button id="btnModalSaveAppearance" class="primary sm" type="button">Сохранить</button>
+          <button id="btnModalResetColor" class="sm" type="button">Сбросить цвет</button>
+          <button id="btnModalClearTags" class="sm" type="button">Очистить теги</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="subcard top-gap">
+      <h3>Выдача блокировки</h3>
+      <div class="row">
+        <input id="modalBanReasonInput" placeholder="Причина блокировки" value="Нарушение правил чата" />
+        <select id="modalBanDur">
+          <option value="24">24 часа</option>
+          <option value="168">7 дней</option>
+          <option value="">Навсегда</option>
+        </select>
+        <label class="muted"><input id="modalFlagAcc" type="checkbox" checked /> Аккаунт</label>
+        <label class="muted"><input id="modalFlagExt" type="checkbox" checked /> Roblox ID</label>
+        <label class="muted"><input id="modalFlagIp" type="checkbox" checked /> IP</label>
+        <label class="muted"><input id="modalFlagHwid" type="checkbox" checked /> HWID</label>
+        <label class="muted"><input id="modalFlagDeleteMsgs" type="checkbox" /> Удалить все сообщения</label>
+        <button id="btnModalBan" class="danger" type="button">Заблокировать</button>
+      </div>
+    </section>
+
+    <div class="modal-grid top-gap">
+      <section class="subcard">
+        <h3>Одобренные HWID и история IP</h3>
+        <div id="modalDevicesList" class="stack"></div>
+      </section>
+      <section class="subcard">
+        <h3>Связанные аккаунты (общий диск / HWID)</h3>
+        <div id="modalRelatedList" class="stack"></div>
+      </section>
+    </div>
+
+    <section class="subcard top-gap">
+      <h3>Подозрительные события и смены HWID</h3>
+      <div id="modalAlertsList" class="stack"></div>
+    </section>
+  </div>
+</div>
+
+<script src="/admin/app.js"></script>
+</body>
+</html>

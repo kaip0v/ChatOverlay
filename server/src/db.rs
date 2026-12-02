@@ -1,0 +1,2910 @@
+use crate::config::AppConfig;
+use crate::error::AppError;
+use chatoverlay_shared::{
+    sanitize_custom_tag, sanitize_display_name, validate_badge_id, validate_nick_color,
+    validate_username, AdminCustomTagsRequest, AdminDeviceRecord, AdminReportView,
+    AdminSecurityAlertView, AdminUserDetailView, AdminUserLookupItem, AdminUsersPage, ChatMessage,
+    ReportContextLine, UserSummary,
+};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Row, SqlitePool};
+use std::collections::HashSet;
+use std::path::Path;
+use std::str::FromStr;
+use uuid::Uuid;
+
+pub async fn init_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    if let Some(file_path) = database_url.strip_prefix("sqlite://") {
+        if let Some(parent) = Path::new(file_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+    }
+
+    let options = SqliteConnectOptions::from_str(database_url)?
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .pragma("cache_size", "-4000");
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(8)
+        .connect_with(options)
+        .await?;
+
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    Ok(pool)
+}
+
+pub async fn fetch_user_badges_by_ext_id(
+    pool: &SqlitePool,
+    external_user_id: Option<&str>,
+) -> Result<Vec<String>, AppError> {
+    let mut badges = Vec::new();
+    if let Some(ext_id) = external_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let rows = sqlx::query(
+            "SELECT badge_id FROM user_badges WHERE external_user_id = ?1 ORDER BY created_at ASC",
+        )
+        .bind(ext_id)
+        .fetch_all(pool)
+        .await?;
+        for r in rows {
+            let b: String = r.try_get("badge_id")?;
+            if b != "verified" && !badges.iter().any(|existing| existing == &b) {
+                badges.push(b);
+            }
+        }
+    }
+    Ok(badges)
+}
+
+pub async fn fetch_user_summary_with_admin(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    user_id: &str,
+    channel_server_id: Option<&str>,
+) -> Result<Option<(UserSummary, bool)>, AppError> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            u.id,
+            u.username,
+            u.display_name,
+            u.password_hash,
+            u.is_admin,
+            u.hide_verification,
+            u.active_badge,
+            u.role_name AS global_role_name,
+            u.role_color AS global_role_color,
+            u.log_external_user_id,
+            u.log_external_username,
+            u.custom_prefix,
+            u.custom_prefix_color,
+            u.custom_nick,
+            u.custom_suffix,
+            u.custom_suffix_color,
+            el.external_user_id AS verified_external_user_id,
+            el.external_username AS verified_external_username,
+            m.role_name AS server_role_name,
+            m.role_color AS server_role_color
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        LEFT JOIN memberships m ON m.user_id = u.id AND m.server_id = ?2
+        WHERE u.id = ?1
+        "#,
+    )
+    .bind(user_id)
+    .bind(channel_server_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let username: String = row.try_get("username")?;
+    let password_hash: String = row.try_get("password_hash")?;
+    let is_admin_flag: i64 = row.try_get("is_admin")?;
+    let is_admin = is_admin_flag != 0 || (password_hash != "!auto" && config.is_admin_username(&username));
+    let hide_verification_flag: i64 = row.try_get("hide_verification")?;
+    let hide_verification = hide_verification_flag != 0;
+
+    let verified_ext_id: Option<String> = row.try_get("verified_external_user_id")?;
+    let verified_ext_name: Option<String> = row.try_get("verified_external_username")?;
+    let log_ext_id: Option<String> = row.try_get("log_external_user_id")?;
+    let log_ext_name: Option<String> = row.try_get("log_external_username")?;
+    let raw_active_badge: Option<String> = row.try_get("active_badge")?;
+
+    let server_role_name: Option<String> = row.try_get("server_role_name")?;
+    let global_role_name: Option<String> = row.try_get("global_role_name")?;
+    let server_role_color: Option<String> = row.try_get("server_role_color")?;
+    let global_role_color: Option<String> = row.try_get("global_role_color")?;
+
+    let effective_ext_id = verified_ext_id.or(log_ext_id);
+    let admin_verified = if let Some(ref ext) = effective_ext_id {
+        sqlx::query("SELECT 1 FROM verified_external_ids WHERE external_user_id = ?1 LIMIT 1")
+            .bind(ext)
+            .fetch_optional(pool)
+            .await?
+            .is_some()
+    } else {
+        false
+    };
+    let verified = verified_ext_name.is_some() || admin_verified;
+    let badges = fetch_user_badges_by_ext_id(pool, effective_ext_id.as_deref()).await?;
+
+    let active_badge = match raw_active_badge.as_deref() {
+        Some("") => None,
+        Some(chosen) if badges.iter().any(|b| b == chosen) => Some(chosen.to_string()),
+        _ => badges.first().cloned(),
+    };
+
+    Ok(Some((
+        UserSummary {
+            id: row.try_get("id")?,
+            username,
+            display_name: row.try_get("display_name")?,
+            verified,
+            hide_verification,
+            active_badge,
+            badges,
+            role_color: server_role_color.or(global_role_color),
+            role_name: server_role_name.or(global_role_name),
+            external_user_id: effective_ext_id,
+            external_username: verified_ext_name.or(log_ext_name),
+            custom_prefix: row.try_get("custom_prefix")?,
+            custom_prefix_color: row.try_get("custom_prefix_color")?,
+            custom_nick: row.try_get("custom_nick")?,
+            custom_suffix: row.try_get("custom_suffix")?,
+            custom_suffix_color: row.try_get("custom_suffix_color")?,
+        },
+        is_admin,
+    )))
+}
+
+pub async fn fetch_user_summary(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    user_id: &str,
+    channel_server_id: Option<&str>,
+) -> Result<Option<UserSummary>, AppError> {
+    Ok(
+        fetch_user_summary_with_admin(pool, config, user_id, channel_server_id)
+            .await?
+            .map(|(u, _)| u),
+    )
+}
+
+pub struct TelemetryInput<'a> {
+    pub ip_hash: Option<&'a str>,
+    pub ip_prefix: Option<&'a str>,
+    pub geo: Option<(f64, f64)>,
+    pub hwid_hash: Option<&'a str>,
+    pub log_external_user_id: Option<&'a str>,
+    pub log_external_username: Option<&'a str>,
+}
+
+pub struct TelemetryOutcome {
+    pub allowed_ext_id: Option<String>,
+    pub spoof_blocked: bool,
+}
+
+fn short_hash(s: &str) -> String {
+    let clean = s.strip_prefix("ip:").unwrap_or(s);
+    clean.chars().take(12).collect()
+}
+
+#[cfg(test)]
+pub async fn record_user_telemetry(
+    pool: &SqlitePool,
+    user_id: &str,
+    ip_hash: Option<&str>,
+    hwid_hash: Option<&str>,
+    log_external_user_id: Option<&str>,
+    log_external_username: Option<&str>,
+) -> Result<(), AppError> {
+    let _ = record_telemetry_and_check_anomalies(
+        pool,
+        user_id,
+        TelemetryInput {
+            ip_hash,
+            ip_prefix: None,
+            geo: None,
+            hwid_hash,
+            log_external_user_id,
+            log_external_username,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Checks whether an external Roblox ID is already verified to a *different* account,
+/// records IP/HWID telemetry, and creates deduplicated security alerts (without auto-banning)
+/// when HWID, distant IP (>50 km / new subnet), or multi-account collisions are detected.
+pub async fn record_telemetry_and_check_anomalies(
+    pool: &SqlitePool,
+    user_id: &str,
+    input: TelemetryInput<'_>,
+) -> Result<TelemetryOutcome, AppError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let user_row = sqlx::query(
+        r#"
+        SELECT u.username, u.display_name, u.last_ip_hash, u.last_hwid_hash,
+               u.log_external_user_id, el.external_user_id AS verified_ext_id
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE u.id = ?1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(u_row) = user_row else {
+        return Ok(TelemetryOutcome {
+            allowed_ext_id: None,
+            spoof_blocked: false,
+        });
+    };
+
+    let username: String = u_row.try_get("username")?;
+    let display_name: String = u_row.try_get("display_name")?;
+    let _prev_ip: Option<String> = u_row.try_get("last_ip_hash")?;
+    let prev_hwid: Option<String> = u_row.try_get("last_hwid_hash")?;
+    let existing_log_ext: Option<String> = u_row.try_get("log_external_user_id")?;
+    let verified_ext_id: Option<String> = u_row.try_get("verified_ext_id")?;
+
+    // Anti-spoof guard: never allow claiming an external_user_id verified to another user,
+    // and never overwrite a verified user's or bound auto-account's external_user_id with a different account!
+    let mut spoof_blocked = false;
+    let mut allowed_ext_id = input.log_external_user_id.map(str::to_string);
+    let mut allowed_ext_name = input.log_external_username.map(str::to_string);
+
+    if let Some(ext_id) = allowed_ext_id.clone() {
+        if let Some(owner_row) = sqlx::query(
+            "SELECT user_id FROM external_links WHERE external_user_id = ?1 AND user_id != ?2",
+        )
+        .bind(&ext_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?
+        {
+            let owner_uid: String = owner_row.try_get("user_id")?;
+            let owner_clone = owner_uid.clone();
+            spoof_blocked = true;
+            allowed_ext_id = None;
+            allowed_ext_name = None;
+            insert_security_alert_dedup(
+                pool,
+                user_id,
+                &username,
+                &display_name,
+                Some(&ext_id),
+                "verified_claim_attempt",
+                Some(&owner_clone),
+                Some(&ext_id),
+                input.hwid_hash,
+                input.ip_hash,
+                input.ip_prefix,
+                input.geo,
+                None,
+                &format!("Попытка подмены верифицированного Roblox ID {ext_id}"),
+                &[owner_uid],
+                now_ms,
+            )
+            .await?;
+        } else {
+            let bound_id = verified_ext_id.as_deref().or(existing_log_ext.as_deref());
+            if let Some(existing_id) = bound_id {
+                if existing_id != ext_id.as_str() {
+                    // Account already bound to a different Roblox ID; do not pollute its log_external_* fields.
+                    allowed_ext_id = None;
+                    allowed_ext_name = None;
+                }
+            }
+        }
+    }
+
+    let effective_ext_id = verified_ext_id.or(allowed_ext_id.clone()).or(existing_log_ext);
+
+    sqlx::query(
+        r#"
+        UPDATE users SET
+            last_ip_hash = COALESCE(?2, last_ip_hash),
+            last_hwid_hash = COALESCE(?3, last_hwid_hash),
+            log_external_user_id = COALESCE(?4, log_external_user_id),
+            log_external_username = COALESCE(?5, log_external_username),
+            last_ip_prefix = COALESCE(?6, last_ip_prefix),
+            last_lat = COALESCE(?7, last_lat),
+            last_lon = COALESCE(?8, last_lon),
+            last_seen_at = ?9
+        WHERE id = ?1
+        "#,
+    )
+    .bind(user_id)
+    .bind(input.ip_hash)
+    .bind(input.hwid_hash)
+    .bind(allowed_ext_id.as_deref())
+    .bind(allowed_ext_name.as_deref())
+    .bind(input.ip_prefix)
+    .bind(input.geo.map(|g| g.0))
+    .bind(input.geo.map(|g| g.1))
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    // Upgrade placeholder `player_*` usernames once the real Roblox Username is known
+    if username.starts_with("player_") {
+        if let Some(ref ext_name) = allowed_ext_name {
+            if validate_username(ext_name) {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE users SET username = ?2
+                    WHERE id = ?1
+                      AND username LIKE 'player\_%' ESCAPE '\'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM users u2 WHERE u2.id != ?1 AND LOWER(u2.username) = LOWER(?2)
+                      )
+                    "#,
+                )
+                .bind(user_id)
+                .bind(ext_name)
+                .execute(pool)
+                .await;
+            }
+        }
+    }
+
+    // Check HWID against approved_devices
+    if let Some(hwid) = input.hwid_hash {
+        let approved_hwids = sqlx::query(
+            "SELECT id, value_hash FROM approved_devices WHERE user_id = ?1 AND kind = 'hwid'",
+        )
+        .bind(user_id)
+        .fetch_all(pool)
+        .await?;
+
+        if approved_hwids.is_empty() {
+            upsert_approved_device(pool, user_id, "hwid", hwid, None, None, "initial", now_ms)
+                .await?;
+        } else if approved_hwids
+            .iter()
+            .any(|r| r.try_get::<String, _>("value_hash").ok().as_deref() == Some(hwid))
+        {
+            let _ = sqlx::query(
+                "UPDATE approved_devices SET last_seen_at = ?3 WHERE user_id = ?1 AND kind = 'hwid' AND value_hash = ?2",
+            )
+            .bind(user_id)
+            .bind(hwid)
+            .bind(now_ms)
+            .execute(pool)
+            .await;
+        } else {
+            let related = find_related_accounts(pool, user_id, Some(hwid), None).await?;
+            let old_short = prev_hwid.as_deref().map(short_hash);
+            let new_short = short_hash(hwid);
+            insert_security_alert_dedup(
+                pool,
+                user_id,
+                &username,
+                &display_name,
+                effective_ext_id.as_deref(),
+                "hwid_change",
+                old_short.as_deref(),
+                Some(&new_short),
+                Some(hwid),
+                input.ip_hash,
+                input.ip_prefix,
+                input.geo,
+                None,
+                &format!(
+                    "Смена диска/HWID: {} -> {}",
+                    old_short.as_deref().unwrap_or("—"),
+                    new_short
+                ),
+                &related,
+                now_ms,
+            )
+            .await?;
+        }
+    }
+
+    // Record IP quietly without raising IP-change approval alerts (dynamic ISP IPs caused false positives).
+    if let Some(ip_h) = input.ip_hash {
+        let _ = upsert_approved_device(
+            pool,
+            user_id,
+            "ip",
+            ip_h,
+            input.ip_prefix,
+            input.geo,
+            "auto",
+            now_ms,
+        )
+        .await;
+    }
+
+    // Multi-account detection: other accounts sharing the same hardware/disk HWID
+    let related = find_related_accounts(pool, user_id, input.hwid_hash, None).await?;
+    if !related.is_empty() {
+        insert_security_alert_dedup(
+            pool,
+            user_id,
+            &username,
+            &display_name,
+            effective_ext_id.as_deref(),
+            "multi_account",
+            None,
+            None,
+            input.hwid_hash,
+            input.ip_hash,
+            input.ip_prefix,
+            input.geo,
+            None,
+            &format!("Общее железо/IP с другими профилями ({})", related.len()),
+            &related,
+            now_ms,
+        )
+        .await?;
+    }
+
+    Ok(TelemetryOutcome {
+        allowed_ext_id,
+        spoof_blocked,
+    })
+}
+
+pub async fn touch_user_last_seen(pool: &SqlitePool, user_id: &str) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let _ = sqlx::query("UPDATE users SET last_seen_at = ?2 WHERE id = ?1")
+        .bind(user_id)
+        .bind(now_ms)
+        .execute(pool)
+        .await;
+}
+
+async fn upsert_approved_device(
+    pool: &SqlitePool,
+    user_id: &str,
+    kind: &str,
+    value_hash: &str,
+    hint: Option<&str>,
+    geo: Option<(f64, f64)>,
+    approved_by: &str,
+    now_ms: i64,
+) -> Result<(), AppError> {
+    let id = Uuid::new_v4().to_string();
+    sqlx::query(
+        r#"
+        INSERT INTO approved_devices (id, user_id, kind, value_hash, hint, lat, lon, approved_by, first_seen_at, last_seen_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+        ON CONFLICT(user_id, kind, value_hash) DO UPDATE SET
+            last_seen_at = excluded.last_seen_at,
+            hint = COALESCE(excluded.hint, approved_devices.hint),
+            lat = COALESCE(excluded.lat, approved_devices.lat),
+            lon = COALESCE(excluded.lon, approved_devices.lon)
+        "#,
+    )
+    .bind(&id)
+    .bind(user_id)
+    .bind(kind)
+    .bind(value_hash)
+    .bind(hint)
+    .bind(geo.map(|g| g.0))
+    .bind(geo.map(|g| g.1))
+    .bind(approved_by)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn find_related_accounts(
+    pool: &SqlitePool,
+    self_user_id: &str,
+    hwid_hash: Option<&str>,
+    ip_hash: Option<&str>,
+) -> Result<Vec<String>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT DISTINCT u.username, u.display_name, COALESCE(el.external_user_id, u.log_external_user_id) AS ext_id
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE u.id != ?1
+          AND (
+              (?2 IS NOT NULL AND (u.last_hwid_hash = ?2 OR EXISTS (
+                  SELECT 1 FROM approved_devices ad WHERE ad.user_id = u.id AND ad.kind = 'hwid' AND ad.value_hash = ?2
+              )))
+              OR (?3 IS NOT NULL AND (u.last_ip_hash = ?3 OR EXISTS (
+                  SELECT 1 FROM approved_devices ad WHERE ad.user_id = u.id AND ad.kind = 'ip' AND ad.value_hash = ?3
+              )))
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM approved_account_links al
+              WHERE al.user_a = CASE WHEN ?1 < u.id THEN ?1 ELSE u.id END
+                AND al.user_b = CASE WHEN ?1 < u.id THEN u.id ELSE ?1 END
+                AND (?2 IS NULL OR al.hwid_hash = ?2 OR al.hwid_hash = '*')
+          )
+        LIMIT 10
+        "#,
+    )
+    .bind(self_user_id)
+    .bind(hwid_hash)
+    .bind(ip_hash)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let uname: String = r.try_get("username")?;
+        let dname: String = r.try_get("display_name")?;
+        let ext: Option<String> = r.try_get("ext_id")?;
+        out.push(format!(
+            "{} (@{}, ID:{})",
+            dname,
+            uname,
+            ext.as_deref().unwrap_or("—")
+        ));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_security_alert_dedup(
+    pool: &SqlitePool,
+    user_id: &str,
+    username: &str,
+    display_name: &str,
+    external_user_id: Option<&str>,
+    alert_type: &str,
+    old_value: Option<&str>,
+    new_value: Option<&str>,
+    new_hwid_hash: Option<&str>,
+    new_ip_hash: Option<&str>,
+    new_hint: Option<&str>,
+    geo: Option<(f64, f64)>,
+    distance_km: Option<f64>,
+    details: &str,
+    related_accounts: &[String],
+    now_ms: i64,
+) -> Result<(), AppError> {
+    let related_json =
+        serde_json::to_string(related_accounts).unwrap_or_else(|_| "[]".to_string());
+
+    if alert_type == "multi_account" {
+        if let Some(row) = sqlx::query(
+            r#"
+            SELECT id FROM security_alerts
+            WHERE user_id = ?1
+              AND alert_type = 'multi_account'
+              AND status = 'open'
+            LIMIT 1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?
+        {
+            let existing_id: String = row.try_get("id")?;
+            sqlx::query(
+                r#"
+                UPDATE security_alerts
+                SET details = ?2, related_accounts_json = ?3, created_at = ?4
+                WHERE id = ?1
+                "#,
+            )
+            .bind(&existing_id)
+            .bind(details)
+            .bind(&related_json)
+            .bind(now_ms)
+            .execute(pool)
+            .await?;
+            return Ok(());
+        }
+    }
+
+    let existing = sqlx::query(
+        r#"
+        SELECT id FROM security_alerts
+        WHERE user_id = ?1
+          AND alert_type = ?2
+          AND status = 'open'
+          AND COALESCE(new_value, '') = COALESCE(?3, '')
+        LIMIT 1
+        "#,
+    )
+    .bind(user_id)
+    .bind(alert_type)
+    .bind(new_value)
+    .fetch_optional(pool)
+    .await?;
+
+    if existing.is_some() {
+        return Ok(());
+    }
+
+    let id = Uuid::new_v4().to_string();
+
+    sqlx::query(
+        r#"
+        INSERT INTO security_alerts (
+            id, user_id, username, display_name, external_user_id,
+            alert_type, old_value, new_value, new_hwid_hash, new_ip_hash,
+            new_hint, new_lat, new_lon, distance_km, details, related_accounts_json,
+            status, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'open', ?17)
+        "#,
+    )
+    .bind(&id)
+    .bind(user_id)
+    .bind(username)
+    .bind(display_name)
+    .bind(external_user_id)
+    .bind(alert_type)
+    .bind(old_value)
+    .bind(new_value)
+    .bind(new_hwid_hash)
+    .bind(new_ip_hash)
+    .bind(new_hint)
+    .bind(geo.map(|g| g.0))
+    .bind(geo.map(|g| g.1))
+    .bind(distance_km)
+    .bind(details)
+    .bind(&related_json)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// Prevents unverified auto-accounts from impersonating admins or verified Roblox accounts.
+pub async fn sanitize_unverified_display_name(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    user_id: &str,
+    raw_desired: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let Some(clean) = raw_desired.and_then(sanitize_display_name) else {
+        return Ok(None);
+    };
+
+    if config.is_admin_username(&clean) {
+        let short = &user_id[..user_id.len().min(6)];
+        return Ok(Some(format!("Player_{short}")));
+    }
+
+    let collision = sqlx::query(
+        r#"
+        SELECT u.id
+        FROM external_links el
+        JOIN users u ON u.id = el.user_id
+        WHERE u.id != ?1
+          AND (LOWER(el.external_username) = LOWER(?2) OR LOWER(u.display_name) = LOWER(?2))
+        LIMIT 1
+        "#,
+    )
+    .bind(user_id)
+    .bind(&clean)
+    .fetch_optional(pool)
+    .await?;
+
+    if collision.is_some() {
+        let short = &user_id[..user_id.len().min(6)];
+        return Ok(Some(format!("Guest_{short}")));
+    }
+
+    Ok(Some(clean))
+}
+
+/// Updates detected Roblox game identity and refreshes `display_name` for unverified auto-accounts.
+pub async fn update_auto_display_name(
+    pool: &SqlitePool,
+    user_id: &str,
+    display_name: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(clean_dn) = display_name.and_then(sanitize_display_name) else {
+        return Ok(());
+    };
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET display_name = ?2
+        WHERE id = ?1
+          AND password_hash = '!auto'
+          AND NOT EXISTS (SELECT 1 FROM external_links el WHERE el.user_id = users.id)
+        "#,
+    )
+    .bind(user_id)
+    .bind(&clean_dn)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn check_global_ban(
+    pool: &SqlitePool,
+    user_id: Option<&str>,
+    external_user_id: Option<&str>,
+    ip_hash: Option<&str>,
+    hwid_hash: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let row = sqlx::query(
+        r#"
+        SELECT reason
+        FROM global_bans
+        WHERE (expires_at IS NULL OR expires_at > ?1)
+          AND (
+              (?2 IS NOT NULL AND user_id = ?2)
+              OR (?3 IS NOT NULL AND external_user_id = ?3)
+              OR (?4 IS NOT NULL AND ip_hash = ?4)
+              OR (?5 IS NOT NULL AND hwid_hash = ?5)
+          )
+        ORDER BY created_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(now_ms)
+    .bind(user_id)
+    .bind(external_user_id)
+    .bind(ip_hash)
+    .bind(hwid_hash)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.and_then(|r| r.try_get::<String, _>("reason").ok()))
+}
+
+pub async fn resolve_channel_server_id(
+    pool: &SqlitePool,
+    room_id: &str,
+) -> Result<Option<String>, AppError> {
+    let Some(channel_id) = room_id.strip_prefix("chan:") else {
+        return Ok(None);
+    };
+    let row = sqlx::query("SELECT server_id FROM channels WHERE id = ?1")
+        .bind(channel_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.and_then(|r| r.try_get::<String, _>("server_id").ok()))
+}
+
+pub async fn authorize_room_access(
+    pool: &SqlitePool,
+    user_id: &str,
+    room_id: &str,
+) -> Result<Option<String>, AppError> {
+    if room_id.starts_with("inst:") || room_id.starts_with("world:") {
+        return Ok(None);
+    }
+
+    if let Some(rest) = room_id.strip_prefix("dm:") {
+        let mut parts = rest.split(':');
+        let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(AppError::BadRequest("Invalid DM room id".to_string()));
+        };
+        if a == b {
+            return Err(AppError::BadRequest("Cannot DM yourself".to_string()));
+        }
+        if user_id != a && user_id != b {
+            return Err(AppError::Forbidden(
+                "Not a participant of this DM".to_string(),
+            ));
+        }
+        return Ok(None);
+    }
+
+    if let Some(server_id) = resolve_channel_server_id(pool, room_id).await? {
+        let member = sqlx::query("SELECT 1 FROM memberships WHERE server_id = ?1 AND user_id = ?2")
+            .bind(&server_id)
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+        if member.is_none() {
+            return Err(AppError::Forbidden(
+                "You are not a member of this server".to_string(),
+            ));
+        }
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let banned = sqlx::query(
+            "SELECT 1 FROM bans WHERE server_id = ?1 AND user_id = ?2 AND (expires_at IS NULL OR expires_at > ?3)",
+        )
+        .bind(&server_id)
+        .bind(user_id)
+        .bind(now_ms)
+        .fetch_optional(pool)
+        .await?;
+        if banned.is_some() {
+            return Err(AppError::Forbidden(
+                "You are banned on this server".to_string(),
+            ));
+        }
+
+        return Ok(Some(server_id));
+    }
+
+    Err(AppError::NotFound("Unknown room or channel".to_string()))
+}
+
+pub async fn create_report(
+    pool: &SqlitePool,
+    room_id: &str,
+    target_msg: &ChatMessage,
+    context: &[ChatMessage],
+    reporter_user_id: &str,
+    reporter_username: &str,
+    reason: &str,
+) -> Result<String, AppError> {
+    let target_row = sqlx::query(
+        r#"
+        SELECT u.last_ip_hash, u.last_hwid_hash, u.log_external_user_id, u.log_external_username,
+               el.external_user_id, el.external_username
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE u.id = ?1
+        "#,
+    )
+    .bind(&target_msg.author.id)
+    .fetch_optional(pool)
+    .await?;
+
+    let (ip_hash, hwid_hash, ext_id, ext_name): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = if let Some(r) = target_row {
+        let v_id: Option<String> = r.try_get("external_user_id")?;
+        let l_id: Option<String> = r.try_get("log_external_user_id")?;
+        let v_name: Option<String> = r.try_get("external_username")?;
+        let l_name: Option<String> = r.try_get("log_external_username")?;
+        (
+            r.try_get("last_ip_hash")?,
+            r.try_get("last_hwid_hash")?,
+            v_id.or(l_id),
+            v_name.or(l_name),
+        )
+    } else {
+        (
+            None,
+            None,
+            target_msg.author.external_user_id.clone(),
+            target_msg.author.external_username.clone(),
+        )
+    };
+
+    let ctx_lines: Vec<ReportContextLine> = context
+        .iter()
+        .map(|m| ReportContextLine {
+            id: m.id.clone(),
+            author_username: m.author.username.clone(),
+            author_display_name: m.author.display_name.clone(),
+            external_user_id: m.author.external_user_id.clone(),
+            text: m.text.clone(),
+            created_at: m.created_at,
+        })
+        .collect();
+    let context_json =
+        serde_json::to_string(&ctx_lines).map_err(|e| AppError::Internal(e.to_string()))?;
+
+    let report_id = Uuid::new_v4().to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    sqlx::query(
+        r#"
+        INSERT INTO reports (
+            id, room_id, message_id,
+            target_user_id, target_username, target_external_user_id, target_external_username,
+            target_ip_hash, target_hwid_hash,
+            reporter_user_id, reporter_username,
+            reason, message_text, context_json, status, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'open', ?15)
+        "#,
+    )
+    .bind(&report_id)
+    .bind(room_id)
+    .bind(&target_msg.id)
+    .bind(&target_msg.author.id)
+    .bind(&target_msg.author.username)
+    .bind(&ext_id)
+    .bind(&ext_name)
+    .bind(&ip_hash)
+    .bind(&hwid_hash)
+    .bind(reporter_user_id)
+    .bind(reporter_username)
+    .bind(reason)
+    .bind(&target_msg.text)
+    .bind(&context_json)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    Ok(report_id)
+}
+
+pub async fn list_open_reports(pool: &SqlitePool) -> Result<Vec<AdminReportView>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, room_id, target_user_id, target_username,
+               target_external_user_id, target_external_username,
+               reporter_username, reason, message_text, context_json, status, created_at
+        FROM reports
+        WHERE status = 'open'
+        ORDER BY created_at DESC
+        LIMIT 50
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let context_json: String = r.try_get("context_json")?;
+        let context: Vec<ReportContextLine> =
+            serde_json::from_str(&context_json).unwrap_or_default();
+        out.push(AdminReportView {
+            id: r.try_get("id")?,
+            room_id: r.try_get("room_id")?,
+            target_user_id: r.try_get("target_user_id")?,
+            target_username: r.try_get("target_username")?,
+            target_external_user_id: r.try_get("target_external_user_id")?,
+            target_external_username: r.try_get("target_external_username")?,
+            reporter_username: r.try_get("reporter_username")?,
+            reason: r.try_get("reason")?,
+            message_text: r.try_get("message_text")?,
+            context,
+            status: r.try_get("status")?,
+            created_at: r.try_get("created_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub struct AppliedBanInfo {
+    pub ban_id: String,
+    pub user_id: Option<String>,
+    pub external_user_id: Option<String>,
+    pub ip_hash: Option<String>,
+    pub hwid_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ActiveBanRow {
+    pub id: String,
+    pub user_id: Option<String>,
+    pub external_user_id: Option<String>,
+    pub has_ip: bool,
+    pub has_hwid: bool,
+    pub reason: String,
+    pub banned_by: String,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_global_ban(
+    pool: &SqlitePool,
+    target_user_id: Option<&str>,
+    external_user_id: Option<&str>,
+    report_id: Option<&str>,
+    reason: &str,
+    banned_by: &str,
+    duration_hours: Option<i64>,
+    ban_ip: bool,
+    ban_hwid: bool,
+    ban_external_id: bool,
+) -> Result<AppliedBanInfo, AppError> {
+    let clean_uid = target_user_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_ext = external_user_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if clean_uid.is_none() && clean_ext.is_none() {
+        return Err(AppError::BadRequest(
+            "Provide target_user_id or external_user_id".to_string(),
+        ));
+    }
+
+    let row = if let Some(uid) = clean_uid {
+        sqlx::query(
+            r#"
+            SELECT u.id, u.last_ip_hash, u.last_hwid_hash, u.log_external_user_id, el.external_user_id
+            FROM users u
+            LEFT JOIN external_links el ON el.user_id = u.id
+            WHERE u.id = ?1
+            "#,
+        )
+        .bind(uid)
+        .fetch_optional(pool)
+        .await?
+    } else if let Some(ext) = clean_ext {
+        sqlx::query(
+            r#"
+            SELECT u.id, u.last_ip_hash, u.last_hwid_hash, u.log_external_user_id, el.external_user_id
+            FROM users u
+            LEFT JOIN external_links el ON el.user_id = u.id
+            WHERE el.external_user_id = ?1 OR u.log_external_user_id = ?1
+            ORDER BY u.created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(ext)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        None
+    };
+
+    let (resolved_uid, ip_hash, hwid_hash, resolved_ext_id) = if let Some(r) = row {
+        let uid: String = r.try_get("id")?;
+        let ip = if ban_ip {
+            r.try_get::<Option<String>, _>("last_ip_hash")?
+        } else {
+            None
+        };
+        let hwid = if ban_hwid {
+            r.try_get::<Option<String>, _>("last_hwid_hash")?
+        } else {
+            None
+        };
+        let ext = if ban_external_id {
+            let verified: Option<String> = r.try_get("external_user_id")?;
+            let logged: Option<String> = r.try_get("log_external_user_id")?;
+            verified.or(logged).or_else(|| clean_ext.map(str::to_string))
+        } else {
+            None
+        };
+        (Some(uid), ip, hwid, ext)
+    } else {
+        // Pre-ban purely by external game ID (e.g. Roblox UserId before they even log in)
+        let ext = clean_ext.map(str::to_string);
+        if ext.is_none() {
+            return Err(AppError::NotFound("Target user not found".to_string()));
+        }
+        (None, None, None, ext)
+    };
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let expires_at = duration_hours.map(|h| now_ms + h.max(1) * 3_600_000);
+    let ban_id = Uuid::new_v4().to_string();
+
+    sqlx::query(
+        r#"
+        INSERT INTO global_bans (id, user_id, external_user_id, ip_hash, hwid_hash, reason, banned_by, expires_at, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "#,
+    )
+    .bind(&ban_id)
+    .bind(&resolved_uid)
+    .bind(&resolved_ext_id)
+    .bind(&ip_hash)
+    .bind(&hwid_hash)
+    .bind(reason)
+    .bind(banned_by)
+    .bind(expires_at)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    if let Some(ref uid) = resolved_uid {
+        sqlx::query("UPDATE sessions SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL")
+            .bind(uid)
+            .bind(now_ms)
+            .execute(pool)
+            .await?;
+    }
+
+    if let Some(rid) = report_id {
+        sqlx::query("UPDATE reports SET status = 'actioned' WHERE id = ?1")
+            .bind(rid)
+            .execute(pool)
+            .await?;
+    }
+
+    Ok(AppliedBanInfo {
+        ban_id,
+        user_id: resolved_uid,
+        external_user_id: resolved_ext_id,
+        ip_hash,
+        hwid_hash,
+    })
+}
+
+pub async fn list_active_bans(pool: &SqlitePool) -> Result<Vec<ActiveBanRow>, AppError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let rows = sqlx::query(
+        r#"
+        SELECT id, user_id, external_user_id, ip_hash, hwid_hash, reason, banned_by, expires_at, created_at
+        FROM global_bans
+        WHERE expires_at IS NULL OR expires_at > ?1
+        ORDER BY created_at DESC
+        LIMIT 100
+        "#,
+    )
+    .bind(now_ms)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let ip: Option<String> = r.try_get("ip_hash")?;
+        let hwid: Option<String> = r.try_get("hwid_hash")?;
+        out.push(ActiveBanRow {
+            id: r.try_get("id")?,
+            user_id: r.try_get("user_id")?,
+            external_user_id: r.try_get("external_user_id")?,
+            has_ip: ip.is_some(),
+            has_hwid: hwid.is_some(),
+            reason: r.try_get("reason")?,
+            banned_by: r.try_get("banned_by")?,
+            expires_at: r.try_get("expires_at")?,
+            created_at: r.try_get("created_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn revoke_global_ban(pool: &SqlitePool, ban_id: &str) -> Result<(), AppError> {
+    let res = sqlx::query("DELETE FROM global_bans WHERE id = ?1")
+        .bind(ban_id)
+        .execute(pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Ban not found".to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub async fn lookup_users(
+    pool: &SqlitePool,
+    query: &str,
+) -> Result<Vec<AdminUserLookupItem>, AppError> {
+    let empty_online = HashSet::new();
+    let page = list_users_paginated(pool, query, "last_seen", 1, 25, &empty_online).await?;
+    Ok(page.items)
+}
+
+pub async fn list_users_paginated(
+    pool: &SqlitePool,
+    query: &str,
+    sort: &str,
+    page: i64,
+    page_size: i64,
+    online_ids: &HashSet<String>,
+) -> Result<AdminUsersPage, AppError> {
+    let q = query.trim();
+    let pattern = format!("%{q}%");
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 100);
+    let offset = (page - 1) * page_size;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let total: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE (?1 = ''
+               OR u.id = ?1
+               OR u.username LIKE ?2
+               OR u.display_name LIKE ?2
+               OR COALESCE(u.custom_nick, '') LIKE ?2
+               OR COALESCE(u.log_external_username, '') LIKE ?2
+               OR COALESCE(el.external_username, '') LIKE ?2
+               OR u.log_external_user_id = ?1
+               OR el.external_user_id = ?1)
+        "#,
+    )
+    .bind(q)
+    .bind(&pattern)
+    .fetch_one(pool)
+    .await?;
+
+    let order_clause = match sort.trim() {
+        "verified" => "is_verif DESC, badge_count DESC, CASE WHEN u.username NOT LIKE 'player\\_%' ESCAPE '\\' THEN 0 ELSE 1 END ASC, COALESCE(u.last_seen_at, u.created_at) DESC",
+        "newest" => "u.created_at DESC",
+        "oldest" => "u.created_at ASC",
+        "badges" => "badge_count DESC, is_verif DESC, COALESCE(u.last_seen_at, u.created_at) DESC",
+        "name" => "LOWER(COALESCE(NULLIF(u.custom_nick, ''), NULLIF(u.display_name, ''), u.username)) ASC, COALESCE(u.last_seen_at, u.created_at) DESC",
+        "roblox_id" => "CAST(COALESCE(NULLIF(el.external_user_id, ''), NULLIF(u.log_external_user_id, ''), '0') AS INTEGER) DESC, COALESCE(u.last_seen_at, u.created_at) DESC",
+        _ => "COALESCE(u.last_seen_at, u.created_at) DESC, u.created_at DESC",
+    };
+
+    let sql = format!(
+        r#"
+        SELECT
+            u.id,
+            u.username,
+            u.display_name,
+            u.active_badge,
+            u.role_color,
+            u.log_external_user_id,
+            u.log_external_username,
+            u.custom_prefix,
+            u.custom_prefix_color,
+            u.custom_nick,
+            u.custom_suffix,
+            u.custom_suffix_color,
+            u.last_ip_hash,
+            u.last_hwid_hash,
+            u.created_at,
+            COALESCE(u.last_seen_at, u.created_at) AS last_seen_at,
+            el.external_user_id AS verified_ext_id,
+            el.external_username AS verified_ext_name,
+            CASE
+                WHEN el.external_user_id IS NOT NULL THEN 1
+                WHEN EXISTS (
+                    SELECT 1 FROM verified_external_ids v
+                    WHERE v.external_user_id = COALESCE(el.external_user_id, u.log_external_user_id)
+                ) THEN 1
+                ELSE 0
+            END AS is_verif,
+            (
+                SELECT COUNT(*) FROM user_badges ub
+                WHERE ub.external_user_id = COALESCE(el.external_user_id, u.log_external_user_id)
+                  AND ub.badge_id != 'verified'
+            ) AS badge_count
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE (?1 = ''
+               OR u.id = ?1
+               OR u.username LIKE ?2
+               OR u.display_name LIKE ?2
+               OR COALESCE(u.custom_nick, '') LIKE ?2
+               OR COALESCE(u.log_external_username, '') LIKE ?2
+               OR COALESCE(el.external_username, '') LIKE ?2
+               OR u.log_external_user_id = ?1
+               OR el.external_user_id = ?1)
+        ORDER BY {order_clause}
+        LIMIT ?3 OFFSET ?4
+        "#
+    );
+
+    let rows = sqlx::query(&sql)
+        .bind(q)
+        .bind(&pattern)
+        .bind(page_size)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let uid: String = r.try_get("id")?;
+        let v_id: Option<String> = r.try_get("verified_ext_id")?;
+        let v_name: Option<String> = r.try_get("verified_ext_name")?;
+        let l_id: Option<String> = r.try_get("log_external_user_id")?;
+        let l_name: Option<String> = r.try_get("log_external_username")?;
+        let raw_active: Option<String> = r.try_get("active_badge")?;
+        let last_ip: Option<String> = r.try_get("last_ip_hash")?;
+        let last_hwid: Option<String> = r.try_get("last_hwid_hash")?;
+        let ext_id = v_id.clone().or(l_id);
+        let is_verif: i64 = r.try_get("is_verif")?;
+        let verified = is_verif != 0;
+        let badges = fetch_user_badges_by_ext_id(pool, ext_id.as_deref()).await?;
+        let active_badge = match raw_active.as_deref() {
+            Some("") => None,
+            Some(b) if badges.iter().any(|x| x == b) => Some(b.to_string()),
+            _ => badges.first().cloned(),
+        };
+        let is_banned = sqlx::query(
+            r#"
+            SELECT 1 FROM global_bans
+            WHERE (expires_at IS NULL OR expires_at > ?1)
+              AND (
+                  user_id = ?2
+                  OR (?3 IS NOT NULL AND external_user_id = ?3)
+                  OR (?4 IS NOT NULL AND ip_hash = ?4)
+                  OR (?5 IS NOT NULL AND hwid_hash = ?5)
+              )
+            LIMIT 1
+            "#,
+        )
+        .bind(now_ms)
+        .bind(&uid)
+        .bind(ext_id.as_deref())
+        .bind(last_ip.as_deref())
+        .bind(last_hwid.as_deref())
+        .fetch_optional(pool)
+        .await?
+        .is_some();
+
+        let is_online = online_ids.contains(&uid);
+        items.push(AdminUserLookupItem {
+            id: uid,
+            username: r.try_get("username")?,
+            display_name: r.try_get("display_name")?,
+            verified,
+            active_badge,
+            badges,
+            role_color: r.try_get("role_color")?,
+            external_user_id: ext_id,
+            external_username: v_name.or(l_name),
+            custom_prefix: r.try_get("custom_prefix")?,
+            custom_prefix_color: r.try_get("custom_prefix_color")?,
+            custom_nick: r.try_get("custom_nick")?,
+            custom_suffix: r.try_get("custom_suffix")?,
+            custom_suffix_color: r.try_get("custom_suffix_color")?,
+            is_banned,
+            created_at: r.try_get("created_at")?,
+            last_seen_at: r.try_get("last_seen_at")?,
+            is_online,
+        });
+    }
+
+    Ok(AdminUsersPage {
+        items,
+        total,
+        page,
+        page_size,
+    })
+}
+
+pub async fn grant_verification(
+    pool: &SqlitePool,
+    user_id: Option<&str>,
+    external_user_id: Option<&str>,
+    note: Option<&str>,
+    granted_by: &str,
+) -> Result<(), AppError> {
+    let clean_uid = user_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_ext = external_user_id.map(str::trim).filter(|s| !s.is_empty());
+    if clean_uid.is_none() && clean_ext.is_none() {
+        return Err(AppError::BadRequest(
+            "Provide user_id or external_user_id".to_string(),
+        ));
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    if let Some(ext) = clean_ext {
+        sqlx::query(
+            r#"
+            INSERT INTO verified_external_ids (external_user_id, note, granted_by, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(external_user_id) DO UPDATE SET
+                note = COALESCE(excluded.note, verified_external_ids.note),
+                granted_by = excluded.granted_by
+            "#,
+        )
+        .bind(ext)
+        .bind(note)
+        .bind(granted_by)
+        .bind(now_ms)
+        .execute(pool)
+        .await?;
+    }
+
+    // Resolve target user row (prefer explicitly passed user_id, else primary/non-player account for ext_id)
+    let resolved_user = if let Some(uid) = clean_uid {
+        sqlx::query(
+            "SELECT id, username, display_name, log_external_user_id, log_external_username FROM users WHERE id = ?1",
+        )
+        .bind(uid)
+        .fetch_optional(pool)
+        .await?
+    } else if let Some(ext) = clean_ext {
+        sqlx::query(
+            r#"
+            SELECT u.id, u.username, u.display_name, u.log_external_user_id, u.log_external_username
+            FROM users u
+            LEFT JOIN external_links el ON el.user_id = u.id
+            WHERE el.external_user_id = ?1 OR u.log_external_user_id = ?1
+            ORDER BY
+                CASE
+                    WHEN el.external_user_id = ?1 THEN 0
+                    WHEN u.username NOT LIKE 'player\_%' ESCAPE '\' THEN 1
+                    ELSE 2
+                END,
+                u.created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(ext)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        None
+    };
+
+    if let Some(row) = resolved_user {
+        let uid: String = row.try_get("id")?;
+        let username: String = row.try_get("username")?;
+        let display_name: String = row.try_get("display_name")?;
+        let log_ext_id: Option<String> = row.try_get("log_external_user_id")?;
+        let log_ext_name: Option<String> = row.try_get("log_external_username")?;
+
+        let ext_id = clean_ext
+            .map(str::to_string)
+            .or(log_ext_id)
+            .unwrap_or_else(|| format!("admin:{uid}"));
+        let ext_name = log_ext_name.unwrap_or(display_name.clone());
+        let link_id = Uuid::new_v4().to_string();
+
+        // Check if external_user_id is already linked to a different user
+        if let Some(conflict) = sqlx::query(
+            "SELECT user_id, verified_via FROM external_links WHERE external_user_id = ?1 AND user_id != ?2",
+        )
+        .bind(&ext_id)
+        .bind(&uid)
+        .fetch_optional(pool)
+        .await?
+        {
+            let other: String = conflict.try_get("user_id")?;
+            let via: String = conflict.try_get("verified_via")?;
+            if via == "admin" {
+                sqlx::query("DELETE FROM external_links WHERE external_user_id = ?1 AND user_id = ?2")
+                    .bind(&ext_id)
+                    .bind(&other)
+                    .execute(pool)
+                    .await?;
+            } else {
+                return Err(AppError::Conflict(format!(
+                    "External ID already linked to user {other}"
+                )));
+            }
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO external_links (id, user_id, external_user_id, external_username, external_display_name, account_created_at, verified_via, verified_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'admin', ?6)
+            ON CONFLICT(user_id) DO UPDATE SET
+                external_user_id = excluded.external_user_id,
+                external_username = excluded.external_username,
+                external_display_name = excluded.external_display_name,
+                verified_via = 'admin',
+                verified_at = excluded.verified_at
+            "#,
+        )
+        .bind(&link_id)
+        .bind(&uid)
+        .bind(&ext_id)
+        .bind(&ext_name)
+        .bind(&username)
+        .bind(now_ms)
+        .execute(pool)
+        .await?;
+    }
+
+    Ok(())
+}
+
+pub async fn revoke_verification(
+    pool: &SqlitePool,
+    user_id: Option<&str>,
+    external_user_id: Option<&str>,
+) -> Result<(), AppError> {
+    let clean_uid = user_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_ext = external_user_id.map(str::trim).filter(|s| !s.is_empty());
+    if clean_uid.is_none() && clean_ext.is_none() {
+        return Err(AppError::BadRequest(
+            "Provide user_id or external_user_id".to_string(),
+        ));
+    }
+
+    if let Some(uid) = clean_uid {
+        sqlx::query("DELETE FROM external_links WHERE user_id = ?1")
+            .bind(uid)
+            .execute(pool)
+            .await?;
+    }
+    if let Some(ext) = clean_ext {
+        sqlx::query("DELETE FROM external_links WHERE external_user_id = ?1")
+            .bind(ext)
+            .execute(pool)
+            .await?;
+        sqlx::query("DELETE FROM verified_external_ids WHERE external_user_id = ?1")
+            .bind(ext)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn dismiss_report(pool: &SqlitePool, report_id: &str) -> Result<(), AppError> {
+    let res = sqlx::query("UPDATE reports SET status = 'dismissed' WHERE id = ?1")
+        .bind(report_id)
+        .execute(pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Report not found".to_string()));
+    }
+    Ok(())
+}
+
+pub async fn set_user_active_badge(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    user_id: &str,
+    badge_id: Option<&str>,
+) -> Result<(UserSummary, bool), AppError> {
+    let (summary, _) = fetch_user_summary_with_admin(pool, config, user_id, None)
+        .await?
+        .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+    let db_val = match badge_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "".to_string(),
+        Some(raw) => {
+            let clean = validate_badge_id(raw)
+                .ok_or_else(|| AppError::BadRequest("Invalid badge id".to_string()))?;
+            if !summary.badges.iter().any(|b| b == &clean) {
+                return Err(AppError::Forbidden(
+                    "Badge is not assigned to this Roblox ID".to_string(),
+                ));
+            }
+            clean
+        }
+    };
+
+    sqlx::query("UPDATE users SET active_badge = ?2 WHERE id = ?1")
+        .bind(user_id)
+        .bind(&db_val)
+        .execute(pool)
+        .await?;
+
+    fetch_user_summary_with_admin(pool, config, user_id, None)
+        .await?
+        .ok_or_else(|| AppError::NotFound("User not found".to_string()))
+}
+
+pub async fn set_user_hide_verification(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    user_id: &str,
+    hide: bool,
+) -> Result<(UserSummary, bool), AppError> {
+    let res = sqlx::query("UPDATE users SET hide_verification = ?2 WHERE id = ?1")
+        .bind(user_id)
+        .bind(if hide { 1i64 } else { 0i64 })
+        .execute(pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("User not found".to_string()));
+    }
+
+    fetch_user_summary_with_admin(pool, config, user_id, None)
+        .await?
+        .ok_or_else(|| AppError::NotFound("User not found".to_string()))
+}
+
+async fn resolve_target_ext_id(
+    pool: &SqlitePool,
+    user_id: Option<&str>,
+    external_user_id: Option<&str>,
+) -> Result<String, AppError> {
+    if let Some(ext) = external_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ext.to_string());
+    }
+    let Some(uid) = user_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(AppError::BadRequest(
+            "Provide user_id or external_user_id".to_string(),
+        ));
+    };
+    let row = sqlx::query(
+        r#"
+        SELECT COALESCE(el.external_user_id, u.log_external_user_id) AS ext_id
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE u.id = ?1
+        "#,
+    )
+    .bind(uid)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+    let ext: Option<String> = row.try_get("ext_id")?;
+    ext.ok_or_else(|| {
+        AppError::BadRequest("User does not have an associated Roblox User ID yet".to_string())
+    })
+}
+
+pub async fn grant_badge(
+    pool: &SqlitePool,
+    user_id: Option<&str>,
+    external_user_id: Option<&str>,
+    badge_id: &str,
+    note: Option<&str>,
+    granted_by: &str,
+) -> Result<(), AppError> {
+    let clean_badge = validate_badge_id(badge_id)
+        .ok_or_else(|| AppError::BadRequest("Invalid badge id (use a-z, 0-9, _, -)".to_string()))?;
+
+    if clean_badge == "verified" {
+        return grant_verification(pool, user_id, external_user_id, note, granted_by).await;
+    }
+
+    let ext_id = resolve_target_ext_id(pool, user_id, external_user_id).await?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    sqlx::query(
+        r#"
+        INSERT INTO user_badges (external_user_id, badge_id, note, granted_by, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(external_user_id, badge_id) DO UPDATE SET
+            note = COALESCE(excluded.note, user_badges.note),
+            granted_by = excluded.granted_by
+        "#,
+    )
+    .bind(&ext_id)
+    .bind(&clean_badge)
+    .bind(note)
+    .bind(granted_by)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn revoke_badge(
+    pool: &SqlitePool,
+    user_id: Option<&str>,
+    external_user_id: Option<&str>,
+    badge_id: &str,
+) -> Result<(), AppError> {
+    let clean_badge = validate_badge_id(badge_id)
+        .ok_or_else(|| AppError::BadRequest("Invalid badge id".to_string()))?;
+
+    if clean_badge == "verified" {
+        return revoke_verification(pool, user_id, external_user_id).await;
+    }
+
+    let ext_id = resolve_target_ext_id(pool, user_id, external_user_id).await?;
+    sqlx::query("DELETE FROM user_badges WHERE external_user_id = ?1 AND badge_id = ?2")
+        .bind(&ext_id)
+        .bind(&clean_badge)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_user_role_color(
+    pool: &SqlitePool,
+    user_id: Option<&str>,
+    external_user_id: Option<&str>,
+    color: Option<&str>,
+) -> Result<(), AppError> {
+    let clean_color = match color.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => Some(validate_nick_color(raw).ok_or_else(|| {
+            AppError::BadRequest(
+                "Color must be #RRGGBB, grad:#RRGGBB,#RRGGBB[,...], or shimmer:#RRGGBB,#RRGGBB[,...]"
+                    .to_string(),
+            )
+        })?),
+    };
+
+    let clean_uid = user_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut clean_ext = external_user_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(uid) = clean_uid {
+        let res = sqlx::query("UPDATE users SET role_color = ?2 WHERE id = ?1")
+            .bind(uid)
+            .bind(&clean_color)
+            .execute(pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(AppError::NotFound("User not found".to_string()));
+        }
+        if clean_ext.is_none() {
+            if let Ok(Some(row)) = sqlx::query(
+                "SELECT COALESCE(el.external_user_id, u.log_external_user_id) AS ext_id FROM users u LEFT JOIN external_links el ON el.user_id = u.id WHERE u.id = ?1",
+            )
+            .bind(uid)
+            .fetch_optional(pool)
+            .await
+            {
+                clean_ext = row.try_get::<Option<String>, _>("ext_id").ok().flatten();
+            }
+        }
+        if let Some(ref ext) = clean_ext {
+            let _ = sqlx::query(
+                r#"
+                UPDATE users SET role_color = ?2
+                WHERE log_external_user_id = ?1
+                   OR EXISTS (SELECT 1 FROM external_links el WHERE el.user_id = users.id AND el.external_user_id = ?1)
+                "#,
+            )
+            .bind(ext)
+            .bind(&clean_color)
+            .execute(pool)
+            .await;
+        }
+        return Ok(());
+    }
+
+    if let Some(ref ext) = clean_ext {
+        let res = sqlx::query(
+            r#"
+            UPDATE users SET role_color = ?2
+            WHERE log_external_user_id = ?1
+               OR EXISTS (SELECT 1 FROM external_links el WHERE el.user_id = users.id AND el.external_user_id = ?1)
+            "#,
+        )
+        .bind(ext)
+        .bind(&clean_color)
+        .execute(pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(AppError::NotFound("User not found".to_string()));
+        }
+        return Ok(());
+    }
+
+    Err(AppError::BadRequest(
+        "Provide user_id or external_user_id".to_string(),
+    ))
+}
+
+pub async fn set_user_custom_tags(
+    pool: &SqlitePool,
+    req: &AdminCustomTagsRequest,
+) -> Result<(), AppError> {
+    let prefix = req
+        .custom_prefix
+        .as_deref()
+        .and_then(|s| sanitize_custom_tag(s, 36));
+    let prefix_color = if prefix.is_some() {
+        match req
+            .custom_prefix_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(raw) => Some(validate_nick_color(raw).ok_or_else(|| {
+                AppError::BadRequest("Invalid prefix color (#RRGGBB, grad:..., shimmer:...)".to_string())
+            })?),
+        }
+    } else {
+        None
+    };
+
+    let custom_nick = req
+        .custom_nick
+        .as_deref()
+        .and_then(|s| sanitize_custom_tag(s, 40));
+
+    let suffix = req
+        .custom_suffix
+        .as_deref()
+        .and_then(|s| sanitize_custom_tag(s, 36));
+    let suffix_color = if suffix.is_some() {
+        match req
+            .custom_suffix_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(raw) => Some(validate_nick_color(raw).ok_or_else(|| {
+                AppError::BadRequest("Invalid suffix color (#RRGGBB, grad:..., shimmer:...)".to_string())
+            })?),
+        }
+    } else {
+        None
+    };
+
+    let clean_uid = req.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut clean_ext = req
+        .external_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(uid) = clean_uid {
+        let res = sqlx::query(
+            r#"
+            UPDATE users SET
+                custom_prefix = ?2,
+                custom_prefix_color = ?3,
+                custom_nick = ?4,
+                custom_suffix = ?5,
+                custom_suffix_color = ?6
+            WHERE id = ?1
+            "#,
+        )
+        .bind(uid)
+        .bind(&prefix)
+        .bind(&prefix_color)
+        .bind(&custom_nick)
+        .bind(&suffix)
+        .bind(&suffix_color)
+        .execute(pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(AppError::NotFound("User not found".to_string()));
+        }
+        if clean_ext.is_none() {
+            if let Ok(Some(row)) = sqlx::query(
+                "SELECT COALESCE(el.external_user_id, u.log_external_user_id) AS ext_id FROM users u LEFT JOIN external_links el ON el.user_id = u.id WHERE u.id = ?1",
+            )
+            .bind(uid)
+            .fetch_optional(pool)
+            .await
+            {
+                clean_ext = row.try_get::<Option<String>, _>("ext_id").ok().flatten();
+            }
+        }
+        if let Some(ref ext) = clean_ext {
+            let _ = sqlx::query(
+                r#"
+                UPDATE users SET
+                    custom_prefix = ?2,
+                    custom_prefix_color = ?3,
+                    custom_nick = ?4,
+                    custom_suffix = ?5,
+                    custom_suffix_color = ?6
+                WHERE log_external_user_id = ?1
+                   OR EXISTS (SELECT 1 FROM external_links el WHERE el.user_id = users.id AND el.external_user_id = ?1)
+                "#,
+            )
+            .bind(ext)
+            .bind(&prefix)
+            .bind(&prefix_color)
+            .bind(&custom_nick)
+            .bind(&suffix)
+            .bind(&suffix_color)
+            .execute(pool)
+            .await;
+        }
+        return Ok(());
+    }
+
+    if let Some(ref ext) = clean_ext {
+        let res = sqlx::query(
+            r#"
+            UPDATE users SET
+                custom_prefix = ?2,
+                custom_prefix_color = ?3,
+                custom_nick = ?4,
+                custom_suffix = ?5,
+                custom_suffix_color = ?6
+            WHERE log_external_user_id = ?1
+               OR EXISTS (SELECT 1 FROM external_links el WHERE el.user_id = users.id AND el.external_user_id = ?1)
+            "#,
+        )
+        .bind(ext)
+        .bind(&prefix)
+        .bind(&prefix_color)
+        .bind(&custom_nick)
+        .bind(&suffix)
+        .bind(&suffix_color)
+        .execute(pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(AppError::NotFound("User not found".to_string()));
+        }
+        return Ok(());
+    }
+
+    Err(AppError::BadRequest(
+        "Provide user_id or external_user_id".to_string(),
+    ))
+}
+
+pub async fn list_user_ids_for_target(
+    pool: &SqlitePool,
+    user_id: Option<&str>,
+    external_user_id: Option<&str>,
+) -> Result<Vec<String>, AppError> {
+    let clean_uid = user_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut clean_ext = external_user_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(uid) = clean_uid {
+        ids.push(uid.to_string());
+        if clean_ext.is_none() {
+            if let Ok(Some(row)) = sqlx::query(
+                "SELECT COALESCE(el.external_user_id, u.log_external_user_id) AS ext_id FROM users u LEFT JOIN external_links el ON el.user_id = u.id WHERE u.id = ?1",
+            )
+            .bind(uid)
+            .fetch_optional(pool)
+            .await
+            {
+                clean_ext = row.try_get::<Option<String>, _>("ext_id").ok().flatten();
+            }
+        }
+    }
+
+    if let Some(ref ext) = clean_ext {
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT u.id
+            FROM users u
+            LEFT JOIN external_links el ON el.user_id = u.id
+            WHERE u.log_external_user_id = ?1 OR el.external_user_id = ?1
+            LIMIT 50
+            "#,
+        )
+        .bind(ext)
+        .fetch_all(pool)
+        .await?;
+        for r in rows {
+            let id: String = r.try_get("id")?;
+            if !ids.iter().any(|x| x == &id) {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn row_to_security_alert(r: &sqlx::sqlite::SqliteRow) -> Result<AdminSecurityAlertView, AppError> {
+    let related_json: String = r.try_get("related_accounts_json")?;
+    let related_accounts: Vec<String> = serde_json::from_str(&related_json).unwrap_or_default();
+    Ok(AdminSecurityAlertView {
+        id: r.try_get("id")?,
+        user_id: r.try_get("user_id")?,
+        username: r.try_get("username")?,
+        display_name: r.try_get("display_name")?,
+        external_user_id: r.try_get("external_user_id")?,
+        alert_type: r.try_get("alert_type")?,
+        old_value: r.try_get("old_value")?,
+        new_value: r.try_get("new_value")?,
+        new_hwid_hash: r.try_get("new_hwid_hash")?,
+        new_ip_hash: r.try_get("new_ip_hash")?,
+        new_hint: r.try_get("new_hint")?,
+        distance_km: r.try_get("distance_km")?,
+        details: r.try_get("details")?,
+        related_accounts,
+        status: r.try_get("status")?,
+        created_at: r.try_get("created_at")?,
+    })
+}
+
+pub async fn list_open_security_alerts(
+    pool: &SqlitePool,
+) -> Result<Vec<AdminSecurityAlertView>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, user_id, username, display_name, external_user_id,
+               alert_type, old_value, new_value, new_hwid_hash, new_ip_hash,
+               new_hint, distance_km, details, related_accounts_json, status, created_at
+        FROM security_alerts
+        WHERE status = 'open'
+        ORDER BY created_at DESC
+        LIMIT 60
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(row_to_security_alert(&r)?);
+    }
+    Ok(out)
+}
+
+pub async fn approve_security_alert(
+    pool: &SqlitePool,
+    alert_id: &str,
+    approved_by: &str,
+) -> Result<(), AppError> {
+    let row = sqlx::query(
+        r#"
+        SELECT sa.user_id, sa.alert_type, sa.new_hwid_hash, sa.new_ip_hash, sa.new_hint, sa.new_lat, sa.new_lon,
+               u.last_hwid_hash AS user_last_hwid
+        FROM security_alerts sa
+        LEFT JOIN users u ON u.id = sa.user_id
+        WHERE sa.id = ?1
+        "#,
+    )
+    .bind(alert_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Security alert not found".to_string()))?;
+
+    let user_id: String = row.try_get("user_id")?;
+    let _alert_type: String = row.try_get("alert_type")?;
+    let new_hwid: Option<String> = row.try_get("new_hwid_hash")?;
+    let user_last_hwid: Option<String> = row.try_get("user_last_hwid")?;
+    let new_ip: Option<String> = row.try_get("new_ip_hash")?;
+    let new_hint: Option<String> = row.try_get("new_hint")?;
+    let new_lat: Option<f64> = row.try_get("new_lat")?;
+    let new_lon: Option<f64> = row.try_get("new_lon")?;
+    let geo = match (new_lat, new_lon) {
+        (Some(a), Some(b)) => Some((a, b)),
+        _ => None,
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    if let Some(ref hwid) = new_hwid {
+        upsert_approved_device(pool, &user_id, "hwid", hwid, None, None, approved_by, now_ms)
+            .await?;
+    }
+    if let Some(ref ip_h) = new_ip {
+        upsert_approved_device(
+            pool,
+            &user_id,
+            "ip",
+            ip_h,
+            new_hint.as_deref(),
+            geo,
+            approved_by,
+            now_ms,
+        )
+        .await?;
+    }
+
+    // Persist symmetric approval for every account currently sharing this HWID so neither
+    // side re-triggers `multi_account` alerts after one admin confirmation.
+    if let Some(eff_hwid) = new_hwid.as_deref().or(user_last_hwid.as_deref()) {
+        let peer_rows = sqlx::query(
+            r#"
+            SELECT DISTINCT u.id
+            FROM users u
+            WHERE u.id != ?1
+              AND (
+                  u.last_hwid_hash = ?2
+                  OR EXISTS (
+                      SELECT 1 FROM approved_devices ad
+                      WHERE ad.user_id = u.id AND ad.kind = 'hwid' AND ad.value_hash = ?2
+                  )
+              )
+            "#,
+        )
+        .bind(&user_id)
+        .bind(eff_hwid)
+        .fetch_all(pool)
+        .await?;
+
+        let mut involved_uids = vec![user_id.clone()];
+        for pr in peer_rows {
+            let peer_id: String = pr.try_get("id")?;
+            let (ua, ub) = if user_id < peer_id {
+                (user_id.as_str(), peer_id.as_str())
+            } else {
+                (peer_id.as_str(), user_id.as_str())
+            };
+            sqlx::query(
+                r#"
+                INSERT OR IGNORE INTO approved_account_links (user_a, user_b, hwid_hash, approved_by, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                "#,
+            )
+            .bind(ua)
+            .bind(ub)
+            .bind(eff_hwid)
+            .bind(approved_by)
+            .bind(now_ms)
+            .execute(pool)
+            .await?;
+            involved_uids.push(peer_id);
+        }
+
+        for uid in &involved_uids {
+            if find_related_accounts(pool, uid, Some(eff_hwid), None)
+                .await
+                .map(|r| r.is_empty())
+                .unwrap_or(false)
+            {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE security_alerts
+                    SET status = 'approved'
+                    WHERE user_id = ?1
+                      AND alert_type = 'multi_account'
+                      AND status = 'open'
+                    "#,
+                )
+                .bind(uid)
+                .execute(pool)
+                .await;
+            }
+        }
+    }
+
+    sqlx::query("UPDATE security_alerts SET status = 'approved' WHERE id = ?1")
+        .bind(alert_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn ignore_security_alert(pool: &SqlitePool, alert_id: &str) -> Result<(), AppError> {
+    let res = sqlx::query("UPDATE security_alerts SET status = 'ignored' WHERE id = ?1")
+        .bind(alert_id)
+        .execute(pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Security alert not found".to_string()));
+    }
+    Ok(())
+}
+
+/// Blocks ONLY the suspicious device/hardware (and/or IP) from a security alert,
+/// leaving the legitimate user's original account and devices unbanned.
+pub async fn block_device_from_alert(
+    pool: &SqlitePool,
+    alert_id: &str,
+    banned_by: &str,
+) -> Result<AppliedBanInfo, AppError> {
+    let row = sqlx::query(
+        r#"
+        SELECT user_id, new_hwid_hash, new_ip_hash, details
+        FROM security_alerts
+        WHERE id = ?1
+        "#,
+    )
+    .bind(alert_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Security alert not found".to_string()))?;
+
+    let new_hwid: Option<String> = row.try_get("new_hwid_hash")?;
+    let new_ip: Option<String> = row.try_get("new_ip_hash")?;
+    let details: String = row.try_get("details")?;
+
+    if new_hwid.is_none() && new_ip.is_none() {
+        return Err(AppError::BadRequest(
+            "Alert has no device HWID or IP hash to block".to_string(),
+        ));
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let ban_id = Uuid::new_v4().to_string();
+    let reason = format!("Блокировка подозрительного устройства ({details})")
+        .chars()
+        .take(180)
+        .collect::<String>();
+
+    // Prefer blocking the specific HWID; if HWID is absent, fall back to the new IP hash.
+    let ban_hwid = new_hwid.clone();
+    let ban_ip = if ban_hwid.is_none() {
+        new_ip.clone()
+    } else {
+        None
+    };
+
+    sqlx::query(
+        r#"
+        INSERT INTO global_bans (id, user_id, external_user_id, ip_hash, hwid_hash, reason, banned_by, expires_at, created_at)
+        VALUES (?1, NULL, NULL, ?2, ?3, ?4, ?5, NULL, ?6)
+        "#,
+    )
+    .bind(&ban_id)
+    .bind(&ban_ip)
+    .bind(&ban_hwid)
+    .bind(&reason)
+    .bind(banned_by)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    sqlx::query("UPDATE security_alerts SET status = 'blocked' WHERE id = ?1")
+        .bind(alert_id)
+        .execute(pool)
+        .await?;
+
+    Ok(AppliedBanInfo {
+        ban_id,
+        user_id: None,
+        external_user_id: None,
+        ip_hash: ban_ip,
+        hwid_hash: ban_hwid,
+    })
+}
+
+pub async fn fetch_user_detail(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    query: &str,
+    online_ids: &HashSet<String>,
+) -> Result<Option<AdminUserDetailView>, AppError> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let pattern = format!("%{q}%");
+
+    let row = sqlx::query(
+        r#"
+        SELECT u.id, u.last_ip_hash, u.last_hwid_hash, u.created_at,
+               COALESCE(u.last_seen_at, u.created_at) AS last_seen_at
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE u.id = ?1
+           OR LOWER(u.username) = LOWER(?1)
+           OR u.log_external_user_id = ?1
+           OR el.external_user_id = ?1
+           OR u.username LIKE ?2
+           OR u.display_name LIKE ?2
+        ORDER BY
+            CASE
+                WHEN u.id = ?1 THEN 0
+                WHEN el.external_user_id = ?1 THEN 1
+                WHEN LOWER(u.username) = LOWER(?1) THEN 2
+                WHEN u.log_external_user_id = ?1 AND u.username NOT LIKE 'player\_%' ESCAPE '\' THEN 3
+                WHEN u.log_external_user_id = ?1 THEN 4
+                WHEN u.username NOT LIKE 'player\_%' ESCAPE '\' THEN 5
+                ELSE 6
+            END,
+            u.created_at ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(q)
+    .bind(&pattern)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let uid: String = row.try_get("id")?;
+    let last_ip: Option<String> = row.try_get("last_ip_hash")?;
+    let last_hwid: Option<String> = row.try_get("last_hwid_hash")?;
+    let created_at: i64 = row.try_get("created_at")?;
+    let last_seen_at: i64 = row.try_get("last_seen_at")?;
+    let is_online = online_ids.contains(&uid);
+
+    let Some((summary, _)) = fetch_user_summary_with_admin(pool, config, &uid, None).await? else {
+        return Ok(None);
+    };
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let ban_row = sqlx::query(
+        r#"
+        SELECT id, reason
+        FROM global_bans
+        WHERE (expires_at IS NULL OR expires_at > ?1)
+          AND (
+              user_id = ?2
+              OR (?3 IS NOT NULL AND external_user_id = ?3)
+              OR (?4 IS NOT NULL AND ip_hash = ?4)
+              OR (?5 IS NOT NULL AND hwid_hash = ?5)
+          )
+        ORDER BY created_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(now_ms)
+    .bind(&uid)
+    .bind(summary.external_user_id.as_deref())
+    .bind(last_ip.as_deref())
+    .bind(last_hwid.as_deref())
+    .fetch_optional(pool)
+    .await?;
+
+    let (is_banned, active_ban_id, active_ban_reason) = if let Some(br) = ban_row {
+        (
+            true,
+            Some(br.try_get::<String, _>("id")?),
+            Some(br.try_get::<String, _>("reason")?),
+        )
+    } else {
+        (false, None, None)
+    };
+
+    let dev_rows = sqlx::query(
+        r#"
+        SELECT kind, value_hash, hint, approved_by, first_seen_at, last_seen_at
+        FROM approved_devices
+        WHERE user_id = ?1
+        ORDER BY last_seen_at DESC
+        LIMIT 40
+        "#,
+    )
+    .bind(&uid)
+    .fetch_all(pool)
+    .await?;
+
+    let mut devices = Vec::with_capacity(dev_rows.len());
+    for d in dev_rows {
+        devices.push(AdminDeviceRecord {
+            kind: d.try_get("kind")?,
+            value_hash: d.try_get("value_hash")?,
+            hint: d.try_get("hint")?,
+            status: format!("approved ({})", d.try_get::<String, _>("approved_by")?),
+            first_seen_at: d.try_get("first_seen_at")?,
+            last_seen_at: d.try_get("last_seen_at")?,
+        });
+    }
+
+    let alert_rows = sqlx::query(
+        r#"
+        SELECT id, user_id, username, display_name, external_user_id,
+               alert_type, old_value, new_value, new_hwid_hash, new_ip_hash,
+               new_hint, distance_km, details, related_accounts_json, status, created_at
+        FROM security_alerts
+        WHERE user_id = ?1
+        ORDER BY created_at DESC
+        LIMIT 25
+        "#,
+    )
+    .bind(&uid)
+    .fetch_all(pool)
+    .await?;
+
+    let mut open_alerts = Vec::with_capacity(alert_rows.len());
+    for a in alert_rows {
+        open_alerts.push(row_to_security_alert(&a)?);
+    }
+
+    // Related accounts sharing any approved or last HWID (disk fingerprint)
+    let rel_rows = sqlx::query(
+        r#"
+        SELECT DISTINCT u.id, u.username, u.display_name, u.active_badge, u.role_color,
+               u.log_external_user_id, u.log_external_username,
+               u.custom_prefix, u.custom_prefix_color, u.custom_nick, u.custom_suffix, u.custom_suffix_color,
+               u.created_at, COALESCE(u.last_seen_at, u.created_at) AS last_seen_at,
+               el.external_user_id AS verified_ext_id, el.external_username AS verified_ext_name
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE u.id != ?1
+          AND (
+              (?2 IS NOT NULL AND u.last_hwid_hash = ?2)
+              OR EXISTS (
+                  SELECT 1 FROM approved_devices ad1
+                  JOIN approved_devices ad2 ON ad1.kind = ad2.kind AND ad1.value_hash = ad2.value_hash
+                  WHERE ad1.kind = 'hwid' AND ad1.user_id = ?1 AND ad2.user_id = u.id
+              )
+          )
+        LIMIT 15
+        "#,
+    )
+    .bind(&uid)
+    .bind(last_hwid.as_deref())
+    .fetch_all(pool)
+    .await?;
+
+    let mut related_accounts = Vec::with_capacity(rel_rows.len());
+    for r in rel_rows {
+        let v_id: Option<String> = r.try_get("verified_ext_id")?;
+        let v_name: Option<String> = r.try_get("verified_ext_name")?;
+        let l_id: Option<String> = r.try_get("log_external_user_id")?;
+        let l_name: Option<String> = r.try_get("log_external_username")?;
+        let verified = v_id.is_some();
+        let ext_id = v_id.or(l_id);
+        let badges = fetch_user_badges_by_ext_id(pool, ext_id.as_deref()).await?;
+        let rel_uid: String = r.try_get("id")?;
+        let rel_online = online_ids.contains(&rel_uid);
+        related_accounts.push(AdminUserLookupItem {
+            id: rel_uid,
+            username: r.try_get("username")?,
+            display_name: r.try_get("display_name")?,
+            verified,
+            active_badge: r.try_get("active_badge")?,
+            badges,
+            role_color: r.try_get("role_color")?,
+            external_user_id: ext_id,
+            external_username: v_name.or(l_name),
+            custom_prefix: r.try_get("custom_prefix")?,
+            custom_prefix_color: r.try_get("custom_prefix_color")?,
+            custom_nick: r.try_get("custom_nick")?,
+            custom_suffix: r.try_get("custom_suffix")?,
+            custom_suffix_color: r.try_get("custom_suffix_color")?,
+            is_banned: false,
+            created_at: r.try_get("created_at")?,
+            last_seen_at: r.try_get("last_seen_at")?,
+            is_online: rel_online,
+        });
+    }
+
+    Ok(Some(AdminUserDetailView {
+        id: summary.id,
+        username: summary.username,
+        display_name: summary.display_name,
+        verified: summary.verified,
+        hide_verification: summary.hide_verification,
+        badges: summary.badges,
+        active_badge: summary.active_badge,
+        role_color: summary.role_color,
+        external_user_id: summary.external_user_id,
+        external_username: summary.external_username,
+        custom_prefix: summary.custom_prefix,
+        custom_prefix_color: summary.custom_prefix_color,
+        custom_nick: summary.custom_nick,
+        custom_suffix: summary.custom_suffix,
+        custom_suffix_color: summary.custom_suffix_color,
+        is_banned,
+        active_ban_id,
+        active_ban_reason,
+        devices,
+        related_accounts,
+        open_alerts,
+        created_at,
+        last_seen_at,
+        is_online,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chatoverlay_shared::MessageKind;
+
+    fn test_config() -> AppConfig {
+        AppConfig {
+            bind_addr: "127.0.0.1:8080".to_string(),
+            database_url: "sqlite::memory:".to_string(),
+            jwt_secret: "test-secret-must-be-32-bytes-long!".to_string(),
+            ip_hash_salt: "test-salt".to_string(),
+            admin_api_key: "admin-key-must-be-at-least-32-chars!".to_string(),
+            admin_allowed_ips: Vec::new(),
+            admin_usernames: vec!["admin".to_string()],
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_days: 30,
+            allowed_build_codes: Vec::new(),
+            allow_opensource_build: true,
+            releases_dir: std::path::PathBuf::from("releases"),
+        }
+    }
+
+    #[tokio::test]
+    async fn migrations_reports_and_triple_ban() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES ('u1', 'troll', 'Troll', 'hash', ?1)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        record_user_telemetry(
+            &pool,
+            "u1",
+            Some("ip:badip"),
+            Some("hwid:badmachine"),
+            Some("777001"),
+            Some("TrollRbx"),
+        )
+        .await
+        .unwrap();
+
+        let (summary, is_admin) = fetch_user_summary_with_admin(&pool, &cfg, "u1", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!is_admin);
+        assert!(!summary.verified);
+        assert_eq!(summary.external_user_id.as_deref(), Some("777001"));
+
+        let bad_msg = ChatMessage {
+            id: "m1".to_string(),
+            room_id: "inst:1:2".to_string(),
+            author: summary,
+            text: "bad words".to_string(),
+            kind: MessageKind::Normal,
+            created_at: now,
+        };
+        let rid = create_report(
+            &pool,
+            "inst:1:2",
+            &bad_msg,
+            std::slice::from_ref(&bad_msg),
+            "u2",
+            "reporter",
+            "Toxicity",
+        )
+        .await
+        .unwrap();
+
+        let open = list_open_reports(&pool).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, rid);
+
+        // Ban across account + IP + HWID + external_user_id
+        apply_global_ban(
+            &pool,
+            Some("u1"),
+            None,
+            Some(&rid),
+            "Toxicity",
+            "admin",
+            None,
+            true,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(list_open_reports(&pool).await.unwrap().is_empty());
+        // New alt account with same IP or HWID or external ID is blocked!
+        assert!(check_global_ban(&pool, Some("new_alt"), None, Some("ip:badip"), None)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(check_global_ban(&pool, Some("new_alt"), None, None, Some("hwid:badmachine"))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(check_global_ban(&pool, Some("new_alt"), Some("777001"), None, None)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Pre-ban purely by external Roblox User ID (even if never seen before)
+        let pre = apply_global_ban(
+            &pool,
+            None,
+            Some("999888777"),
+            None,
+            "Manual ID ban",
+            "admin",
+            Some(24),
+            true,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(check_global_ban(&pool, None, Some("999888777"), None, None)
+            .await
+            .unwrap()
+            .is_some());
+        revoke_global_ban(&pool, &pre.ban_id).await.unwrap();
+        assert!(check_global_ban(&pool, None, Some("999888777"), None, None)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Grant and revoke verification badge directly for u1
+        grant_verification(&pool, Some("u1"), Some("777001"), Some("VIP"), "admin")
+            .await
+            .unwrap();
+        let (verified_u1, _) = fetch_user_summary_with_admin(&pool, &cfg, "u1", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(verified_u1.verified);
+        assert_eq!(lookup_users(&pool, "777001").await.unwrap().len(), 1);
+
+        revoke_verification(&pool, Some("u1"), Some("777001"))
+            .await
+            .unwrap();
+        let (unverified_u1, _) = fetch_user_summary_with_admin(&pool, &cfg, "u1", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!unverified_u1.verified);
+    }
+
+    #[tokio::test]
+    async fn badges_colors_spoof_guard_and_security_alerts() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES ('u1', 'alice', 'Alice', '!auto', ?1)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES ('u2', 'attacker', 'Attacker', '!auto', ?1)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Baseline telemetry for u1 (Moscow coordinates ~55.7558, 37.6173)
+        record_telemetry_and_check_anomalies(
+            &pool,
+            "u1",
+            TelemetryInput {
+                ip_hash: Some("ip:moscow1"),
+                ip_prefix: Some("95.10.20.0/24"),
+                geo: Some((55.7558, 37.6173)),
+                hwid_hash: Some("hwid_alice_1"),
+                log_external_user_id: Some("100500"),
+                log_external_username: Some("AliceRbx"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(list_open_security_alerts(&pool).await.unwrap().is_empty());
+
+        // Move to a completely different IP/subnet -> must NOT generate an ip_change alert
+        record_telemetry_and_check_anomalies(
+            &pool,
+            "u1",
+            TelemetryInput {
+                ip_hash: Some("ip:khimki"),
+                ip_prefix: Some("95.99.88.0/24"),
+                geo: Some((55.8970, 37.4297)),
+                hwid_hash: Some("hwid_alice_1"),
+                log_external_user_id: Some("100500"),
+                log_external_username: Some("AliceRbx"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(list_open_security_alerts(&pool).await.unwrap().is_empty());
+
+        // New HWID + new IP -> MUST create ONLY a hwid_change alert (no ip_change) without banning u1
+        record_telemetry_and_check_anomalies(
+            &pool,
+            "u1",
+            TelemetryInput {
+                ip_hash: Some("ip:spb"),
+                ip_prefix: Some("188.50.10.0/24"),
+                geo: Some((59.9343, 30.3351)),
+                hwid_hash: Some("hwid_intruder_99"),
+                log_external_user_id: Some("100500"),
+                log_external_username: Some("AliceRbx"),
+            },
+        )
+        .await
+        .unwrap();
+        let alerts = list_open_security_alerts(&pool).await.unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].alert_type, "hwid_change");
+        assert!(check_global_ban(&pool, Some("u1"), None, None, Some("hwid_alice_1"))
+            .await
+            .unwrap()
+            .is_none());
+
+        // Block ONLY the suspicious HWID from alert -> u1's original HWID stays unbanned, intruder HWID is banned!
+        let hwid_alert = alerts.iter().find(|a| a.alert_type == "hwid_change").unwrap();
+        block_device_from_alert(&pool, &hwid_alert.id, "admin")
+            .await
+            .unwrap();
+        assert!(check_global_ban(&pool, Some("u1"), None, None, Some("hwid_alice_1"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(check_global_ban(&pool, None, None, None, Some("hwid_intruder_99"))
+            .await
+            .unwrap()
+            .is_some());
+
+        // Grant verification + multiple badges to u1 and test active badge switching + solid/grad/shimmer color
+        grant_verification(&pool, Some("u1"), Some("100500"), None, "admin")
+            .await
+            .unwrap();
+        grant_badge(&pool, Some("u1"), Some("100500"), "alpha_tester", None, "admin")
+            .await
+            .unwrap();
+        grant_badge(&pool, Some("u1"), Some("100500"), "developer", None, "admin")
+            .await
+            .unwrap();
+        set_user_role_color(&pool, Some("u1"), None, Some("#ff8a65"))
+            .await
+            .unwrap();
+
+        let (switched, _) = set_user_active_badge(&pool, &cfg, "u1", Some("developer"))
+            .await
+            .unwrap();
+        assert_eq!(switched.active_badge.as_deref(), Some("developer"));
+        assert_eq!(switched.role_color.as_deref(), Some("#FF8A65"));
+        assert!(switched.badges.contains(&"alpha_tester".to_string()));
+
+        set_user_role_color(&pool, Some("u1"), None, Some("grad:#ff00aa,#00ccff"))
+            .await
+            .unwrap();
+        let (grad_u, _) = fetch_user_summary_with_admin(&pool, &cfg, "u1", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grad_u.role_color.as_deref(), Some("grad:#FF00AA,#00CCFF"));
+
+        set_user_role_color(&pool, Some("u1"), None, Some("shimmer:#ffaa00,#ff0088,#7700ff"))
+            .await
+            .unwrap();
+        let (shimmer_u, _) = fetch_user_summary_with_admin(&pool, &cfg, "u1", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shimmer_u.role_color.as_deref(),
+            Some("shimmer:#FFAA00,#FF0088,#7700FF")
+        );
+
+        // Hiding badge sets active_badge to None while keeping verification independent
+        let (hidden, _) = set_user_active_badge(&pool, &cfg, "u1", None).await.unwrap();
+        assert!(hidden.active_badge.is_none());
+        assert!(hidden.verified);
+        assert!(!hidden.badges.contains(&"verified".to_string()));
+
+        // Hiding verification flag is persisted independently from badges
+        let (hidden_verif, _) = set_user_hide_verification(&pool, &cfg, "u1", true)
+            .await
+            .unwrap();
+        assert!(hidden_verif.verified);
+        assert!(hidden_verif.hide_verification);
+        let (shown_verif, _) = set_user_hide_verification(&pool, &cfg, "u1", false)
+            .await
+            .unwrap();
+        assert!(!shown_verif.hide_verification);
+
+        // Attacker trying to claim u1's verified Roblox ID is blocked and alerted
+        let outcome = record_telemetry_and_check_anomalies(
+            &pool,
+            "u2",
+            TelemetryInput {
+                ip_hash: Some("ip:att"),
+                ip_prefix: Some("10.0.0.0/24"),
+                geo: None,
+                hwid_hash: Some("hwid_att"),
+                log_external_user_id: Some("100500"),
+                log_external_username: Some("AliceRbx"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(outcome.spoof_blocked);
+        assert!(outcome.allowed_ext_id.is_none());
+
+        // Unverified display name collision with verified user or admin is sanitized
+        let safe = sanitize_unverified_display_name(&pool, &cfg, "u2", Some("AliceRbx"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(safe.to_lowercase(), "alicerbx");
+
+        let detail = fetch_user_detail(&pool, &cfg, "100500", &HashSet::new()).await.unwrap().unwrap();
+        assert_eq!(detail.id, "u1");
+        assert!(detail.verified);
+        assert_eq!(detail.badges, vec!["alpha_tester".to_string(), "developer".to_string()]);
+
+        // Custom prefix, custom nick, custom suffix + default #FFFFFF color
+        set_user_custom_tags(
+            &pool,
+            &AdminCustomTagsRequest {
+                user_id: Some("u1".to_string()),
+                external_user_id: None,
+                custom_prefix: Some("[DEV]".to_string()),
+                custom_prefix_color: Some("#00ffaa".to_string()),
+                custom_nick: Some("KaipovCustom".to_string()),
+                custom_suffix: Some("[VIP]".to_string()),
+                custom_suffix_color: None,
+            },
+        )
+        .await
+        .unwrap();
+        let tagged = fetch_user_summary_with_admin(&pool, &cfg, "u1", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(tagged.custom_prefix.as_deref(), Some("[DEV]"));
+        assert_eq!(tagged.custom_prefix_color.as_deref(), Some("#00FFAA"));
+        assert_eq!(tagged.custom_nick.as_deref(), Some("KaipovCustom"));
+        assert_eq!(tagged.custom_suffix.as_deref(), Some("[VIP]"));
+        assert!(tagged.custom_suffix_color.is_none());
+
+        // Custom gradient and shimmer colors for prefix/suffix
+        set_user_custom_tags(
+            &pool,
+            &AdminCustomTagsRequest {
+                user_id: Some("u1".to_string()),
+                external_user_id: None,
+                custom_prefix: Some("[DEV]".to_string()),
+                custom_prefix_color: Some("grad:#64b5f6,#c084fc".to_string()),
+                custom_nick: Some("KaipovCustom".to_string()),
+                custom_suffix: Some("[VIP]".to_string()),
+                custom_suffix_color: Some("shimmer:#64b5f6,#f472b6".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        let grad_tagged = fetch_user_summary_with_admin(&pool, &cfg, "u1", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(
+            grad_tagged.custom_prefix_color.as_deref(),
+            Some("grad:#64B5F6,#C084FC")
+        );
+        assert_eq!(
+            grad_tagged.custom_suffix_color.as_deref(),
+            Some("shimmer:#64B5F6,#F472B6")
+        );
+
+        // Paginated & sorted user listing (by last_seen default + verified + custom prefix/suffix colors)
+        let mut online_set = HashSet::new();
+        online_set.insert("u1".to_string());
+        let page = list_users_paginated(&pool, "", "verified", 1, 100, &online_set)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items[0].id, "u1");
+        assert!(page.items[0].is_online);
+        assert!(!page.items[1].is_online);
+        assert_eq!(page.items[0].custom_nick.as_deref(), Some("KaipovCustom"));
+        assert_eq!(
+            page.items[0].custom_prefix_color.as_deref(),
+            Some("grad:#64B5F6,#C084FC")
+        );
+        assert_eq!(
+            page.items[0].custom_suffix_color.as_deref(),
+            Some("shimmer:#64B5F6,#F472B6")
+        );
+
+        // One-sided multi_account approval suppresses future alerts on BOTH accounts
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES ('m1', 'alt_a', 'AltA', '!auto', ?1)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES ('m2', 'alt_b', 'AltB', '!auto', ?1)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_telemetry_and_check_anomalies(
+            &pool,
+            "m1",
+            TelemetryInput {
+                ip_hash: Some("ip:shared"),
+                ip_prefix: None,
+                geo: None,
+                hwid_hash: Some("hwid_shared_test"),
+                log_external_user_id: Some("9001"),
+                log_external_username: Some("AltA"),
+            },
+        )
+        .await
+        .unwrap();
+        record_telemetry_and_check_anomalies(
+            &pool,
+            "m2",
+            TelemetryInput {
+                ip_hash: Some("ip:shared"),
+                ip_prefix: None,
+                geo: None,
+                hwid_hash: Some("hwid_shared_test"),
+                log_external_user_id: Some("9002"),
+                log_external_username: Some("AltB"),
+            },
+        )
+        .await
+        .unwrap();
+        let ma_alert = list_open_security_alerts(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.alert_type == "multi_account" && a.user_id == "m2")
+            .expect("multi_account alert should exist before approval");
+        approve_security_alert(&pool, &ma_alert.id, "admin")
+            .await
+            .unwrap();
+        // Subsequent logins by either m1 or m2 with the same HWID must NOT recreate multi_account alerts
+        for (uid, ext_id, ext_name) in [("m1", "9001", "AltA"), ("m2", "9002", "AltB")] {
+            record_telemetry_and_check_anomalies(
+                &pool,
+                uid,
+                TelemetryInput {
+                    ip_hash: Some("ip:shared"),
+                    ip_prefix: None,
+                    geo: None,
+                    hwid_hash: Some("hwid_shared_test"),
+                    log_external_user_id: Some(ext_id),
+                    log_external_username: Some(ext_name),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(
+            !list_open_security_alerts(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .any(|a| a.alert_type == "multi_account" && (a.user_id == "m1" || a.user_id == "m2")),
+            "approved multi_account pair must not re-alert on either side"
+        );
+    }
+}
