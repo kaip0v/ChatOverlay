@@ -9,7 +9,7 @@ use crate::db::{
     update_auto_display_name, TelemetryInput,
 };
 use crate::error::AppError;
-use crate::state::AppState;
+use crate::state::{AdminLiveEvent, AppState};
 use crate::ws::validate_client_build_code;
 use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
@@ -128,7 +128,7 @@ pub async fn register(
     .execute(&state.pool)
     .await?;
 
-    let _ = record_telemetry_and_check_anomalies(
+    if let Ok(outcome) = record_telemetry_and_check_anomalies(
         &state.pool,
         &user_id,
         TelemetryInput {
@@ -140,7 +140,15 @@ pub async fn register(
             log_external_username: None,
         },
     )
-    .await;
+    .await
+    {
+        if outcome.alerts_changed {
+            state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+        }
+    }
+    state.emit_admin_event(AdminLiveEvent::UserChanged {
+        user_id: Some(user_id.clone()),
+    });
 
     let auth = create_session_and_tokens(&state, &user_id, None).await?;
     Ok(Json(auth))
@@ -269,6 +277,9 @@ pub async fn auto_auth(
             },
         )
         .await?;
+        if outcome.alerts_changed {
+            state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+        }
         if !outcome.spoof_blocked {
             let safe_dn = sanitize_unverified_display_name(
                 &state.pool,
@@ -279,6 +290,9 @@ pub async fn auto_auth(
             .await?;
             update_auto_display_name(&state.pool, &uid, safe_dn.as_deref()).await?;
         }
+        state.emit_admin_event(AdminLiveEvent::UserChanged {
+            user_id: Some(uid.clone()),
+        });
         uid
     } else {
         if clean_ext_id.is_none() {
@@ -359,7 +373,7 @@ pub async fn auto_auth(
         .execute(&state.pool)
         .await?;
 
-        let _ = record_telemetry_and_check_anomalies(
+        let outcome = record_telemetry_and_check_anomalies(
             &state.pool,
             &uid,
             TelemetryInput {
@@ -372,6 +386,12 @@ pub async fn auto_auth(
             },
         )
         .await?;
+        if outcome.alerts_changed {
+            state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+        }
+        state.emit_admin_event(AdminLiveEvent::UserChanged {
+            user_id: Some(uid.clone()),
+        });
         uid
     };
 
@@ -437,7 +457,7 @@ pub async fn login(
         return Err(AppError::Forbidden(format!("Account banned: {reason}")));
     }
 
-    record_telemetry_and_check_anomalies(
+    let outcome = record_telemetry_and_check_anomalies(
         &state.pool,
         &user_id,
         TelemetryInput {
@@ -450,6 +470,9 @@ pub async fn login(
         },
     )
     .await?;
+    if outcome.alerts_changed {
+        state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+    }
 
     let auth = create_session_and_tokens(&state, &user_id, None).await?;
     Ok(Json(auth))
@@ -521,7 +544,7 @@ pub async fn refresh(
         .execute(&state.pool)
         .await?;
 
-    record_telemetry_and_check_anomalies(
+    let outcome = record_telemetry_and_check_anomalies(
         &state.pool,
         &user_id,
         TelemetryInput {
@@ -534,6 +557,9 @@ pub async fn refresh(
         },
     )
     .await?;
+    if outcome.alerts_changed {
+        state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+    }
 
     let auth = create_session_and_tokens(&state, &user_id, Some(family_id)).await?;
     Ok(Json(auth))

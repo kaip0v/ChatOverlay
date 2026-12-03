@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const GITHUB_LATEST_MANIFEST_URL: &str =
+    "https://github.com/kaip0v/ChatOverlay/releases/latest/download/latest.json";
+pub const GITHUB_RELEASES_URL: &str = "https://github.com/kaip0v/ChatOverlay/releases";
 const MAX_UPDATE_BINARY_BYTES: usize = 128 * 1024 * 1024;
 
 pub fn cleanup_old_update_artifacts() {
@@ -118,13 +121,12 @@ pub fn verify_manifest_and_binary(
     Ok(())
 }
 
-pub async fn check_latest_manifest(
+pub async fn check_manifest_at_url(
     http: &reqwest::Client,
-    api_base: &str,
+    url: &str,
 ) -> Result<Option<UpdateManifest>, String> {
-    let url = format!("{}/api/update/latest", api_base.trim_end_matches('/'));
     let resp = http
-        .get(&url)
+        .get(url)
         .timeout(Duration::from_secs(8))
         .send()
         .await
@@ -152,6 +154,56 @@ pub async fn check_latest_manifest(
     } else {
         Ok(None)
     }
+}
+
+/// Checks the primary server first; if the primary server does not respond (domain expired,
+/// DNS/TLS/network outage, or 5xx), falls back to GitHub Releases `latest.json`.
+/// If `latest.json` is not present on GitHub (404), returns `Ok(None)` without updating.
+async fn check_latest_manifest_with_fetcher<F, Fut>(
+    primary_url: &str,
+    github_manifest_url: &str,
+    mut fetch: F,
+) -> Result<Option<UpdateManifest>, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<UpdateManifest>, String>>,
+{
+    match fetch(primary_url.to_string()).await {
+        Ok(res) => Ok(res),
+        Err(primary_err) => {
+            tracing::warn!(
+                error = %primary_err,
+                fallback = %github_manifest_url,
+                "Primary update endpoint unreachable; checking GitHub latest.json fallback"
+            );
+            match fetch(github_manifest_url.to_string()).await {
+                Ok(res) => Ok(res),
+                Err(gh_err) => {
+                    tracing::warn!(error = %gh_err, "GitHub fallback update check failed");
+                    Err(primary_err)
+                }
+            }
+        }
+    }
+}
+
+pub async fn check_latest_manifest_with_fallback(
+    http: &reqwest::Client,
+    api_base: &str,
+    github_manifest_url: &str,
+) -> Result<Option<UpdateManifest>, String> {
+    let primary_url = format!("{}/api/update/latest", api_base.trim_end_matches('/'));
+    check_latest_manifest_with_fetcher(&primary_url, github_manifest_url, |url| async move {
+        check_manifest_at_url(http, &url).await
+    })
+    .await
+}
+
+pub async fn check_latest_manifest_with_github_fallback(
+    http: &reqwest::Client,
+    api_base: &str,
+) -> Result<Option<UpdateManifest>, String> {
+    check_latest_manifest_with_fallback(http, api_base, GITHUB_LATEST_MANIFEST_URL).await
 }
 
 async fn download_bytes(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
@@ -315,5 +367,49 @@ mod tests {
         assert_eq!(fs::read(dir.join("ChatOverlay.exe.old")).unwrap(), b"old-exe-bytes");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn github_fallback_handles_404_and_valid_manifest_when_primary_is_down() {
+        let (manifest, _, _) = signed_fixture();
+        let primary = "https://old-domain.invalid/api/update/latest";
+        let gh_url = "https://github.com/kaip0v/ChatOverlay/releases/latest/download/latest.json";
+
+        // 1) Primary dead + GitHub 404 => Ok(None) (no error, no update)
+        let res_404 = check_latest_manifest_with_fetcher(primary, gh_url, |url| async move {
+            if url == primary {
+                Err("dns error".to_string())
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .expect("404 on GitHub fallback must return Ok(None)");
+        assert!(res_404.is_none());
+
+        // 2) Primary dead + GitHub 200 => Ok(Some(manifest))
+        let m_clone = manifest.clone();
+        let res_ok = check_latest_manifest_with_fetcher(primary, gh_url, move |url| {
+            let m = m_clone.clone();
+            async move {
+                if url == primary {
+                    Err("dns error".to_string())
+                } else {
+                    Ok(Some(m))
+                }
+            }
+        })
+        .await
+        .expect("200 on GitHub fallback must return manifest");
+        assert_eq!(res_ok.unwrap().version, manifest.version);
+
+        // 3) Primary alive (up to date) => GitHub must NOT be queried
+        let res_primary_ok = check_latest_manifest_with_fetcher(primary, gh_url, |url| async move {
+            assert_eq!(url, primary);
+            Ok(None)
+        })
+        .await
+        .expect("primary ok");
+        assert!(res_primary_ok.is_none());
     }
 }

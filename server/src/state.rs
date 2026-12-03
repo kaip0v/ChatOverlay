@@ -18,6 +18,16 @@ pub struct KickSignal {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AdminLiveEvent {
+    PresenceChanged { user_id: String, is_online: bool },
+    UserChanged { user_id: Option<String> },
+    ReportsChanged,
+    AlertsChanged,
+    BansChanged,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
@@ -29,11 +39,13 @@ pub struct AppState {
     pub admin_lockout: Arc<IpLockout>,
     pub report_limiter: Arc<SlidingRateLimiter>,
     pub kick_tx: broadcast::Sender<KickSignal>,
+    pub admin_tx: broadcast::Sender<AdminLiveEvent>,
 }
 
 impl AppState {
     pub fn new(pool: SqlitePool, config: AppConfig) -> Self {
         let (kick_tx, _) = broadcast::channel(64);
+        let (admin_tx, _) = broadcast::channel(256);
         Self {
             pool,
             config: Arc::new(config),
@@ -45,7 +57,12 @@ impl AppState {
             admin_lockout: Arc::new(IpLockout::new(Duration::from_secs(3600))),
             report_limiter: Arc::new(SlidingRateLimiter::new(Duration::from_secs(60), 5)),
             kick_tx,
+            admin_tx,
         }
+    }
+
+    pub fn emit_admin_event(&self, event: AdminLiveEvent) {
+        let _ = self.admin_tx.send(event);
     }
 }
 
@@ -61,6 +78,11 @@ impl RoomChannel {
     fn unique_user_count(&self) -> u32 {
         let unique: HashSet<&str> = self.members.values().map(String::as_str).collect();
         unique.len() as u32
+    }
+
+    fn unique_user_ids(&self) -> Vec<String> {
+        let unique: HashSet<&str> = self.members.values().map(String::as_str).collect();
+        unique.into_iter().map(str::to_string).collect()
     }
 }
 
@@ -87,22 +109,24 @@ impl RoomHub {
         conn_id: u64,
         version_tag: String,
         tx: mpsc::Sender<Arc<Vec<u8>>>,
-    ) {
+    ) -> bool {
         let mut guard = self.online_users.write().await;
-        guard
-            .entry(user_id.to_string())
-            .or_default()
-            .push((conn_id, version_tag, tx));
+        let list = guard.entry(user_id.to_string()).or_default();
+        let became_online = list.is_empty();
+        list.push((conn_id, version_tag, tx));
+        became_online
     }
 
-    pub async fn unregister_online_user(&self, user_id: &str, conn_id: u64) {
+    pub async fn unregister_online_user(&self, user_id: &str, conn_id: u64) -> bool {
         let mut guard = self.online_users.write().await;
         if let Some(list) = guard.get_mut(user_id) {
             list.retain(|(id, _, _)| *id != conn_id);
             if list.is_empty() {
                 guard.remove(user_id);
+                return true;
             }
         }
+        false
     }
 
     pub async fn online_user_ids(&self) -> HashSet<String> {
@@ -151,27 +175,42 @@ impl RoomHub {
         room_id: &str,
         conn_id: u64,
         user_id: &str,
-    ) -> (broadcast::Receiver<Arc<Vec<u8>>>, Vec<ChatMessage>, u32) {
+    ) -> (
+        broadcast::Receiver<Arc<Vec<u8>>>,
+        Vec<ChatMessage>,
+        u32,
+        Vec<String>,
+        bool,
+    ) {
         let mut guard = self.rooms.write().await;
         let ch = guard.entry(room_id.to_string()).or_insert_with(|| RoomChannel {
             tx: broadcast::channel(256).0,
             recent: VecDeque::with_capacity(ROOM_RING_BUFFER_CAPACITY),
             members: HashMap::new(),
         });
+        let already_present = ch.members.values().any(|uid| uid == user_id);
         ch.members.insert(conn_id, user_id.to_string());
         let count = ch.unique_user_count();
-        (ch.tx.subscribe(), ch.recent.iter().cloned().collect(), count)
+        let user_ids = ch.unique_user_ids();
+        (
+            ch.tx.subscribe(),
+            ch.recent.iter().cloned().collect(),
+            count,
+            user_ids,
+            !already_present,
+        )
     }
 
-    pub async fn unsubscribe(&self, room_id: &str, conn_id: u64) -> Option<u32> {
+    pub async fn unsubscribe(&self, room_id: &str, conn_id: u64) -> Option<(u32, Option<String>)> {
         let mut guard = self.rooms.write().await;
         if let Some(ch) = guard.get_mut(room_id) {
-            ch.members.remove(&conn_id);
+            let removed_uid = ch.members.remove(&conn_id);
             if ch.members.is_empty() && ch.tx.receiver_count() == 0 {
                 guard.remove(room_id);
                 return None;
             }
-            return Some(ch.unique_user_count());
+            let left_uid = removed_uid.filter(|uid| !ch.members.values().any(|other| other == uid));
+            return Some((ch.unique_user_count(), left_uid));
         }
         None
     }

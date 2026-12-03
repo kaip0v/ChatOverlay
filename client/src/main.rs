@@ -13,8 +13,35 @@ mod win32;
 
 use ui::ChatOverlayApp;
 
+#[cfg(windows)]
+fn show_fatal_startup_dialog(message: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let title: Vec<u16> = "ChatOverlay — ошибка запуска"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let body: Vec<u16> = message
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_fatal_startup_dialog(_message: &str) {}
+
 fn main() -> eframe::Result<()> {
     let _log_path = logger::init_logging();
+    logger::install_panic_hook();
     updater::cleanup_old_update_artifacts();
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -35,9 +62,19 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    tracing::info!("Initializing eframe native window");
+    let res = eframe::run_native(
         "ChatOverlay",
         options,
         Box::new(|cc| Ok(Box::new(ChatOverlayApp::new(cc)))),
-    )
+    );
+    if let Err(ref err) = res {
+        let log_path = logger::flush_fatal_to_log(&format!("eframe::run_native failed: {err}"));
+        let msg = format!(
+            "Не удалось запустить окно ChatOverlay.\n\nПричина: {err}\n\nЛог сохранён в:\n{}",
+            log_path.display()
+        );
+        show_fatal_startup_dialog(&msg);
+    }
+    res
 }

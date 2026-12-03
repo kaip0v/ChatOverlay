@@ -72,7 +72,6 @@ h3 { margin: 0 0 8px; font-size: 13px; color: #dbe2f0; font-weight: 600; }
 }
 .search-group { flex: 1; min-width: 280px; }
 #userSearchInput { flex: 1; min-width: 220px; }
-#adminKey { flex: 1; min-width: 240px; }
 #modalBanReasonInput { flex: 1; min-width: 180px; }
 #modalBadgeCustom { flex: 1; min-width: 170px; }
 

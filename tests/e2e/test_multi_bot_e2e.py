@@ -110,11 +110,21 @@ def test_multi_bot_sync_dm_badges_security_and_admin(tmp_path):
                 bob_id = bob["user"]["id"]
                 room = "inst:891852901:e2e-room-1"
 
-                # 2) Admin logs in & grants badges + nick color to Alice
+                # 2) Admin logs in & checks file-only login HTML + SSE live events stream
+                async with session.get(f"{base_url}/admin") as resp:
+                    assert resp.status == 200
+                    admin_html = await resp.text()
+                    assert 'id="keyFileInput"' in admin_html
+                    assert 'id="adminKey"' not in admin_html
+
                 async with session.post(f"{base_url}/api/admin/session", json={"admin_key": admin_key}) as resp:
                     assert resp.status == 200
                     csrf = (await resp.json())["csrf_token"]
                 adm_hdrs = {"X-CSRF-Token": csrf}
+
+                sse_resp = await session.get(f"{base_url}/api/admin/events")
+                assert sse_resp.status == 200
+                assert "text/event-stream" in sse_resp.headers.get("Content-Type", "")
 
                 for badge in ("verified", "alpha_tester"):
                     async with session.post(
@@ -222,12 +232,42 @@ def test_multi_bot_sync_dm_badges_security_and_admin(tmp_path):
                 assert w3["d"]["user"]["verified"] is True
                 assert w3["d"]["user"]["hide_verification"] is True
 
-                # Both subscribe to game room -> verify live RoomOnlineCount reaches 2
-                for ws in (ws_a, ws_b):
-                    await ws.send_bytes(msgspec.msgpack.encode({"op": "SUBSCRIBE_ROOM", "d": {"room_id": room}}))
-                    await ws_recv_until(ws, lambda p: p.get("op") == "ROOM_HISTORY")
+                # Both subscribe to game room -> verify live RoomMembers, RoomMemberJoined, and RoomOnlineCount == 2
+                await ws_a.send_bytes(msgspec.msgpack.encode({"op": "SUBSCRIBE_ROOM", "d": {"room_id": room}}))
+                members_a = await ws_recv_until(ws_a, lambda p: p.get("op") == "ROOM_MEMBERS")
+                assert alice_id in members_a["d"]["user_ids"]
+
+                await ws_b.send_bytes(msgspec.msgpack.encode({"op": "SUBSCRIBE_ROOM", "d": {"room_id": room}}))
+                await ws_recv_until(ws_b, lambda p: p.get("op") == "ROOM_HISTORY")
                 cnt_pkt = await ws_recv_until(ws_a, lambda p: p.get("op") == "ROOM_ONLINE_COUNT" and p["d"]["count"] == 2)
                 assert cnt_pkt["d"]["room_id"] == room
+                joined_b_on_a = await ws_recv_until(
+                    ws_a,
+                    lambda p: p.get("op") == "ROOM_MEMBER_JOINED" and p["d"]["user_id"] == bob_id,
+                )
+                assert joined_b_on_a["d"]["room_id"] == room
+
+                # Verify live RoomMemberLeft when Bob unsubscribes, and RoomMemberJoined when Bob rejoins
+                await ws_b.send_bytes(msgspec.msgpack.encode({"op": "UNSUBSCRIBE_ROOM", "d": {"room_id": room}}))
+                await ws_recv_until(ws_b, lambda p: p.get("op") == "UNSUBSCRIBED")
+                left_b_on_a = await ws_recv_until(
+                    ws_a,
+                    lambda p: p.get("op") == "ROOM_MEMBER_LEFT" and p["d"]["user_id"] == bob_id,
+                )
+                assert left_b_on_a["d"]["room_id"] == room
+
+                await ws_b.send_bytes(msgspec.msgpack.encode({"op": "SUBSCRIBE_ROOM", "d": {"room_id": room}}))
+                await ws_recv_until(ws_b, lambda p: p.get("op") == "ROOM_HISTORY")
+                rejoined_b_on_a = await ws_recv_until(
+                    ws_a,
+                    lambda p: p.get("op") == "ROOM_MEMBER_JOINED" and p["d"]["user_id"] == bob_id,
+                )
+                assert rejoined_b_on_a["d"]["room_id"] == room
+
+                # Verify SSE live stream delivered admin_update events (e.g. presence_changed / user_changed)
+                sse_chunk = await asyncio.wait_for(sse_resp.content.read(1024), timeout=3.0)
+                assert b"event: admin_update" in sse_chunk
+                sse_resp.close()
 
                 # Admin sets custom prefix/nick/suffix and checks paginated user list
                 async with session.post(

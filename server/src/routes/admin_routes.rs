@@ -10,11 +10,12 @@ use crate::db::{
     set_user_role_color, ActiveBanRow,
 };
 use crate::error::AppError;
-use crate::state::{AppState, KickSignal};
+use crate::state::{AdminLiveEvent, AppState, KickSignal};
 use crate::ws::broadcast_user_profile_refresh;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chatoverlay_shared::{
@@ -23,8 +24,11 @@ use chatoverlay_shared::{
     AdminUsersPage, AdminVerifyRequest, ServerPacket,
 };
 use serde::Deserialize;
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 
 fn admin_csp_headers() -> [(&'static str, &'static str); 6] {
     [
@@ -161,6 +165,47 @@ pub async fn logout_admin_session() -> Response {
     resp
 }
 
+pub async fn admin_events_sse(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> Response {
+    let rx = state.admin_tx.subscribe();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(evt) => {
+                    if let Ok(json) = serde_json::to_string(&evt) {
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().event("admin_update").data(json)),
+                            rx,
+                        ));
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    if let Ok(json) =
+                        serde_json::to_string(&AdminLiveEvent::UserChanged { user_id: None })
+                    {
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().event("admin_update").data(json)),
+                            rx,
+                        ));
+                    }
+                }
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
+        .into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
+}
+
 pub async fn get_reports(
     State(state): State<AppState>,
     _admin: AdminUser,
@@ -225,7 +270,12 @@ pub async fn verify_user_handler(
     {
         for uid in uids {
             broadcast_user_profile_refresh(&state, &uid).await;
+            state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: Some(uid) });
         }
+    } else {
+        state.emit_admin_event(AdminLiveEvent::UserChanged {
+            user_id: req.user_id.clone(),
+        });
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -250,6 +300,7 @@ pub async fn unverify_user_handler(
     .await?;
     for uid in uids {
         broadcast_user_profile_refresh(&state, &uid).await;
+        state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: Some(uid) });
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -306,6 +357,7 @@ pub async fn ban_user(
         }
     }
 
+    let kicked_uid = info.user_id.clone();
     let _ = state.kick_tx.send(KickSignal {
         user_id: info.user_id,
         external_user_id: info.external_user_id,
@@ -313,6 +365,13 @@ pub async fn ban_user(
         hwid_hash: info.hwid_hash,
         reason: reason.to_string(),
     });
+    state.emit_admin_event(AdminLiveEvent::BansChanged);
+    state.emit_admin_event(AdminLiveEvent::UserChanged {
+        user_id: kicked_uid.or(req.target_user_id),
+    });
+    if req.report_id.is_some() {
+        state.emit_admin_event(AdminLiveEvent::ReportsChanged);
+    }
 
     Ok(Json(serde_json::json!({ "ok": true, "ban_id": info.ban_id })))
 }
@@ -323,6 +382,7 @@ pub async fn dismiss_report_handler(
     Path(report_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     dismiss_report(&state.pool, &report_id).await?;
+    state.emit_admin_event(AdminLiveEvent::ReportsChanged);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -332,6 +392,8 @@ pub async fn revoke_ban_handler(
     Path(ban_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     revoke_global_ban(&state.pool, &ban_id).await?;
+    state.emit_admin_event(AdminLiveEvent::BansChanged);
+    state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: None });
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -371,7 +433,12 @@ pub async fn grant_badge_handler(
     {
         for uid in uids {
             broadcast_user_profile_refresh(&state, &uid).await;
+            state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: Some(uid) });
         }
+    } else {
+        state.emit_admin_event(AdminLiveEvent::UserChanged {
+            user_id: req.user_id.clone(),
+        });
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -397,6 +464,7 @@ pub async fn revoke_badge_handler(
     .await?;
     for uid in uids {
         broadcast_user_profile_refresh(&state, &uid).await;
+        state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: Some(uid) });
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -422,7 +490,12 @@ pub async fn set_user_color_handler(
     {
         for uid in uids {
             broadcast_user_profile_refresh(&state, &uid).await;
+            state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: Some(uid) });
         }
+    } else {
+        state.emit_admin_event(AdminLiveEvent::UserChanged {
+            user_id: req.user_id.clone(),
+        });
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -442,7 +515,12 @@ pub async fn set_user_tags_handler(
     {
         for uid in uids {
             broadcast_user_profile_refresh(&state, &uid).await;
+            state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: Some(uid) });
         }
+    } else {
+        state.emit_admin_event(AdminLiveEvent::UserChanged {
+            user_id: req.user_id.clone(),
+        });
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -461,6 +539,8 @@ pub async fn approve_alert_handler(
     Path(alert_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     approve_security_alert(&state.pool, &alert_id, &admin.username).await?;
+    state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+    state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: None });
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -470,6 +550,8 @@ pub async fn ignore_alert_handler(
     Path(alert_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     ignore_security_alert(&state.pool, &alert_id).await?;
+    state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+    state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: None });
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -479,12 +561,18 @@ pub async fn block_alert_device_handler(
     Path(alert_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let info = block_device_from_alert(&state.pool, &alert_id, &admin.username).await?;
+    let kicked_uid = info.user_id.clone();
     let _ = state.kick_tx.send(KickSignal {
         user_id: info.user_id,
         external_user_id: info.external_user_id,
         ip_hash: info.ip_hash,
         hwid_hash: info.hwid_hash,
         reason: "Подозрительное устройство заблокировано".to_string(),
+    });
+    state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+    state.emit_admin_event(AdminLiveEvent::BansChanged);
+    state.emit_admin_event(AdminLiveEvent::UserChanged {
+        user_id: kicked_uid,
     });
     Ok(Json(serde_json::json!({ "ok": true, "ban_id": info.ban_id })))
 }

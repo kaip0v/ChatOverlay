@@ -33,6 +33,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/me", get(auth_routes::me))
         .route("/api/admin/session", post(admin_routes::create_admin_session))
         .route("/api/admin/logout", post(admin_routes::logout_admin_session))
+        .route("/api/admin/events", get(admin_routes::admin_events_sse))
         .route("/api/admin/reports", get(admin_routes::get_reports))
         .route("/api/admin/bans", get(admin_routes::get_bans))
         .route("/api/admin/users", get(admin_routes::search_users))

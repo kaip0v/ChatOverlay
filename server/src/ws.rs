@@ -7,7 +7,7 @@ use crate::db::{
     record_telemetry_and_check_anomalies, sanitize_unverified_display_name, set_user_active_badge,
     set_user_hide_verification, touch_user_last_seen, update_auto_display_name, TelemetryInput,
 };
-use crate::state::{scoped_room_key, AppState};
+use crate::state::{scoped_room_key, AdminLiveEvent, AppState};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -246,21 +246,35 @@ async fn handle_socket(
                     },
                 )
                 .await;
-                let effective_ext = outcome
-                    .ok()
-                    .and_then(|o| o.allowed_ext_id)
-                    .or(clean_ext_id);
+                let (effective_ext, alerts_changed) = match outcome {
+                    Ok(o) => (o.allowed_ext_id.or(clean_ext_id), o.alerts_changed),
+                    Err(_) => (clean_ext_id, false),
+                };
+                if alerts_changed {
+                    state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+                }
 
                 match fetch_user_summary_with_admin(&state.pool, &state.config, &uid, None).await {
                     Ok(Some((user, is_admin))) => {
                         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
                         if let Some(ref prev) = identity {
-                            state.hub.unregister_online_user(&prev.user_id, prev.conn_id).await;
+                            if state.hub.unregister_online_user(&prev.user_id, prev.conn_id).await {
+                                state.emit_admin_event(AdminLiveEvent::PresenceChanged {
+                                    user_id: prev.user_id.clone(),
+                                    is_online: false,
+                                });
+                            }
                         }
-                        state
+                        if state
                             .hub
                             .register_online_user(&uid, conn_id, version_tag.clone(), out_tx.clone())
-                            .await;
+                            .await
+                        {
+                            state.emit_admin_event(AdminLiveEvent::PresenceChanged {
+                                user_id: uid.clone(),
+                                is_online: true,
+                            });
+                        }
                         identity = Some(ConnIdentity {
                             conn_id,
                             user_id: uid,
@@ -347,18 +361,22 @@ async fn handle_socket(
                 )
                 .await;
 
-                let (spoof_blocked, id_matches_bound) = match outcome {
+                let (spoof_blocked, id_matches_bound, alerts_changed) = match outcome {
                     Ok(o) => {
                         let matches = clean_ext_id.is_none()
                             || o.allowed_ext_id.as_deref() == clean_ext_id.as_deref();
                         if let Some(ext) = o.allowed_ext_id {
                             id.external_user_id = Some(ext);
                         }
-                        (o.spoof_blocked, matches)
+                        (o.spoof_blocked, matches, o.alerts_changed)
                     }
-                    Err(_) => (false, true),
+                    Err(_) => (false, true, false),
                 };
+                if alerts_changed {
+                    state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+                }
 
+                let mut profile_updated = false;
                 if !spoof_blocked && id_matches_bound {
                     if let Ok(safe_dn) = sanitize_unverified_display_name(
                         &state.pool,
@@ -368,13 +386,22 @@ async fn handle_socket(
                     )
                     .await
                     {
-                        let _ = update_auto_display_name(
+                        if update_auto_display_name(
                             &state.pool,
                             &id.user_id,
                             safe_dn.as_deref(),
                         )
-                        .await;
+                        .await
+                        .is_ok()
+                        {
+                            profile_updated = true;
+                        }
                     }
+                }
+                if profile_updated {
+                    state.emit_admin_event(AdminLiveEvent::UserChanged {
+                        user_id: Some(id.user_id.clone()),
+                    });
                 }
 
                 if let Ok(Some((user, is_admin))) =
@@ -417,6 +444,9 @@ async fn handle_socket(
                 {
                     Ok((user, _is_admin)) => {
                         let _ = broadcast_user_profile_refresh(&state, &user.id).await;
+                        state.emit_admin_event(AdminLiveEvent::UserChanged {
+                            user_id: Some(user.id),
+                        });
                     }
                     Err(e) => {
                         let _ = send_error(&out_tx, "bad_request", &e.to_string()).await;
@@ -442,6 +472,9 @@ async fn handle_socket(
                 {
                     Ok((user, _is_admin)) => {
                         let _ = broadcast_user_profile_refresh(&state, &user.id).await;
+                        state.emit_admin_event(AdminLiveEvent::UserChanged {
+                            user_id: Some(user.id),
+                        });
                     }
                     Err(e) => {
                         let _ = send_error(&out_tx, "bad_request", &e.to_string()).await;
@@ -468,8 +501,8 @@ async fn handle_socket(
                 }
 
                 let hub_key = scoped_room_key(&id.version_tag, &room_id);
-                let (history, online_count) = if !room_tasks.contains_key(&room_id) {
-                    let (mut rx, recent, count) =
+                let (history, online_info) = if !room_tasks.contains_key(&room_id) {
+                    let (mut rx, recent, count, member_ids, just_joined) =
                         state.hub.subscribe(&hub_key, id.conn_id, &id.user_id).await;
                     let fwd_tx = out_tx.clone();
                     let rid = room_id.clone();
@@ -489,7 +522,7 @@ async fn handle_socket(
                         }
                     });
                     room_tasks.insert(room_id.clone(), (hub_key.clone(), handle));
-                    (recent, Some(count))
+                    (recent, Some((count, member_ids, just_joined)))
                 } else {
                     (Vec::new(), None)
                 };
@@ -511,7 +544,15 @@ async fn handle_socket(
                 )
                 .await;
 
-                if let Some(count) = online_count {
+                if let Some((count, member_ids, just_joined)) = online_info {
+                    let _ = send_packet(
+                        &out_tx,
+                        &ServerPacket::RoomMembers {
+                            room_id: room_id.clone(),
+                            user_ids: member_ids,
+                        },
+                    )
+                    .await;
                     if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
                         room_id: room_id.clone(),
                         count,
@@ -520,18 +561,34 @@ async fn handle_socket(
                         let _ = out_tx.send(Arc::clone(&arc)).await;
                         state.hub.broadcast_bytes(&hub_key, arc).await;
                     }
+                    if just_joined {
+                        if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberJoined {
+                            room_id: room_id.clone(),
+                            user_id: id.user_id.clone(),
+                        }) {
+                            state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                        }
+                    }
                 }
             }
             ClientPacket::UnsubscribeRoom { room_id } => {
                 if let Some((hub_key, handle)) = room_tasks.remove(&room_id) {
                     handle.abort();
                     if let Some(conn_id) = identity.as_ref().map(|i| i.conn_id) {
-                        if let Some(count) = state.hub.unsubscribe(&hub_key, conn_id).await {
+                        if let Some((count, left_uid)) = state.hub.unsubscribe(&hub_key, conn_id).await {
                             if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
                                 room_id: room_id.clone(),
                                 count,
                             }) {
                                 state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                            }
+                            if let Some(uid) = left_uid {
+                                if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberLeft {
+                                    room_id: room_id.clone(),
+                                    user_id: uid,
+                                }) {
+                                    state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                                }
                             }
                         }
                     } else {
@@ -698,6 +755,7 @@ async fn handle_socket(
                 .await
                 {
                     Ok(report_id) => {
+                        state.emit_admin_event(AdminLiveEvent::ReportsChanged);
                         let _ = send_packet(&out_tx, &ServerPacket::ReportSubmitted { report_id }).await;
                     }
                     Err(err) => {
@@ -711,18 +769,31 @@ async fn handle_socket(
 
     let conn_id_opt = identity.as_ref().map(|i| i.conn_id);
     if let Some(ref id) = identity {
-        state.hub.unregister_online_user(&id.user_id, id.conn_id).await;
+        if state.hub.unregister_online_user(&id.user_id, id.conn_id).await {
+            state.emit_admin_event(AdminLiveEvent::PresenceChanged {
+                user_id: id.user_id.clone(),
+                is_online: false,
+            });
+        }
         touch_user_last_seen(&state.pool, &id.user_id).await;
     }
     for (room_id, (hub_key, handle)) in room_tasks {
         handle.abort();
         if let Some(conn_id) = conn_id_opt {
-            if let Some(count) = state.hub.unsubscribe(&hub_key, conn_id).await {
+            if let Some((count, left_uid)) = state.hub.unsubscribe(&hub_key, conn_id).await {
                 if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
-                    room_id,
+                    room_id: room_id.clone(),
                     count,
                 }) {
                     state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                }
+                if let Some(uid) = left_uid {
+                    if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberLeft {
+                        room_id,
+                        user_id: uid,
+                    }) {
+                        state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                    }
                 }
             }
         } else {

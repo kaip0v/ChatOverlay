@@ -190,6 +190,7 @@ pub struct TelemetryInput<'a> {
 pub struct TelemetryOutcome {
     pub allowed_ext_id: Option<String>,
     pub spoof_blocked: bool,
+    pub alerts_changed: bool,
 }
 
 fn short_hash(s: &str) -> String {
@@ -249,6 +250,7 @@ pub async fn record_telemetry_and_check_anomalies(
         return Ok(TelemetryOutcome {
             allowed_ext_id: None,
             spoof_blocked: false,
+            alerts_changed: false,
         });
     };
 
@@ -262,6 +264,7 @@ pub async fn record_telemetry_and_check_anomalies(
     // Anti-spoof guard: never allow claiming an external_user_id verified to another user,
     // and never overwrite a verified user's or bound auto-account's external_user_id with a different account!
     let mut spoof_blocked = false;
+    let mut alerts_changed = false;
     let mut allowed_ext_id = input.log_external_user_id.map(str::to_string);
     let mut allowed_ext_name = input.log_external_username.map(str::to_string);
 
@@ -279,7 +282,7 @@ pub async fn record_telemetry_and_check_anomalies(
             spoof_blocked = true;
             allowed_ext_id = None;
             allowed_ext_name = None;
-            insert_security_alert_dedup(
+            alerts_changed |= insert_security_alert_dedup(
                 pool,
                 user_id,
                 &username,
@@ -388,7 +391,7 @@ pub async fn record_telemetry_and_check_anomalies(
             let related = find_related_accounts(pool, user_id, Some(hwid), None).await?;
             let old_short = prev_hwid.as_deref().map(short_hash);
             let new_short = short_hash(hwid);
-            insert_security_alert_dedup(
+            alerts_changed |= insert_security_alert_dedup(
                 pool,
                 user_id,
                 &username,
@@ -432,7 +435,7 @@ pub async fn record_telemetry_and_check_anomalies(
     // Multi-account detection: other accounts sharing the same hardware/disk HWID
     let related = find_related_accounts(pool, user_id, input.hwid_hash, None).await?;
     if !related.is_empty() {
-        insert_security_alert_dedup(
+        alerts_changed |= insert_security_alert_dedup(
             pool,
             user_id,
             &username,
@@ -456,6 +459,7 @@ pub async fn record_telemetry_and_check_anomalies(
     Ok(TelemetryOutcome {
         allowed_ext_id,
         spoof_blocked,
+        alerts_changed,
     })
 }
 
@@ -572,7 +576,7 @@ async fn insert_security_alert_dedup(
     details: &str,
     related_accounts: &[String],
     now_ms: i64,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let related_json =
         serde_json::to_string(related_accounts).unwrap_or_else(|_| "[]".to_string());
 
@@ -604,7 +608,7 @@ async fn insert_security_alert_dedup(
             .bind(now_ms)
             .execute(pool)
             .await?;
-            return Ok(());
+            return Ok(true);
         }
     }
 
@@ -625,7 +629,7 @@ async fn insert_security_alert_dedup(
     .await?;
 
     if existing.is_some() {
-        return Ok(());
+        return Ok(false);
     }
 
     let id = Uuid::new_v4().to_string();
@@ -660,7 +664,7 @@ async fn insert_security_alert_dedup(
     .execute(pool)
     .await?;
 
-    Ok(())
+    Ok(true)
 }
 
 /// Prevents unverified auto-accounts from impersonating admins or verified Roblox accounts.

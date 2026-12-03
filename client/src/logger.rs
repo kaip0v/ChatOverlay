@@ -54,6 +54,23 @@ pub fn export_log_for_viewing() -> PathBuf {
     path
 }
 
+/// Writes a fatal/crash message into the standard in-memory buffer and immediately
+/// flushes `%TEMP%\ChatOverlay.log` to disk so startup failures are always diagnosable.
+pub fn flush_fatal_to_log(line: &str) -> PathBuf {
+    push_ram_line(format!("[FATAL] {line}"));
+    export_log_for_viewing()
+}
+
+pub fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info.to_string();
+        tracing::error!(panic = %msg, "Unhandled panic in ChatOverlay");
+        let _ = flush_fatal_to_log(&format!("PANIC: {msg}"));
+        prev(info);
+    }));
+}
+
 #[derive(Clone)]
 struct HybridLogWriter {
     e2e_file: Option<Arc<Mutex<File>>>,

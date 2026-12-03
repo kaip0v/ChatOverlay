@@ -3,7 +3,8 @@ use crate::config::{
     save_session_credentials_for,
 };
 use crate::updater::{
-    apply_self_update_and_relaunch, check_latest_manifest, download_and_verify_update,
+    apply_self_update_and_relaunch, check_latest_manifest_with_github_fallback,
+    download_and_verify_update,
 };
 use chatoverlay_shared::{
     decode_server_packet, encode_client_packet, AdminBanRequest, AdminReportView, ApiErrorResponse,
@@ -94,6 +95,19 @@ pub enum NetEvent {
         room_id: String,
         count: u32,
     },
+    RoomMembers {
+        room_id: String,
+        user_ids: Vec<String>,
+    },
+    RoomMemberJoined {
+        room_id: String,
+        user_id: String,
+    },
+    RoomMemberLeft {
+        room_id: String,
+        user_id: String,
+    },
+    ServerReachable(bool),
     PurgeUserMessages {
         user_ids: Vec<String>,
         external_user_id: Option<String>,
@@ -219,7 +233,9 @@ async fn network_loop(
     };
     let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
-    // Background startup check for client updates (non-blocking)
+    let mut last_fallback_upd_check: Option<tokio::time::Instant> = None;
+
+    // Background startup check for client updates (non-blocking, with GitHub latest.json fallback)
     {
         let http_upd = http.clone();
         let api_upd = api_base.clone();
@@ -227,7 +243,9 @@ async fn network_loop(
         let ctx_upd = ctx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            if let Ok(Some(manifest)) = check_latest_manifest(&http_upd, &api_upd).await {
+            if let Ok(Some(manifest)) =
+                check_latest_manifest_with_github_fallback(&http_upd, &api_upd).await
+            {
                 emit(&evt_upd, &ctx_upd, NetEvent::UpdateAvailable(manifest));
             }
         });
@@ -237,6 +255,7 @@ async fn network_loop(
         if let Some(ref token) = st.access_token {
             match connect_async(&ws_url).await {
                 Ok((ws_stream, _)) => {
+                    emit(&evt_tx, &ctx, NetEvent::ServerReachable(true));
                     emit(&evt_tx, &ctx, NetEvent::WsConnected);
 
                     let (mut write, mut read) = ws_stream.split();
@@ -315,6 +334,15 @@ async fn network_loop(
                                                 ServerPacket::RoomOnlineCount { room_id, count } => {
                                                     emit(&evt_tx, &ctx, NetEvent::RoomOnlineCount { room_id, count });
                                                 }
+                                                ServerPacket::RoomMembers { room_id, user_ids } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::RoomMembers { room_id, user_ids });
+                                                }
+                                                ServerPacket::RoomMemberJoined { room_id, user_id } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::RoomMemberJoined { room_id, user_id });
+                                                }
+                                                ServerPacket::RoomMemberLeft { room_id, user_id } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::RoomMemberLeft { room_id, user_id });
+                                                }
                                                 ServerPacket::PurgeUserMessages { user_ids, external_user_id } => {
                                                     emit(
                                                         &evt_tx,
@@ -340,7 +368,7 @@ async fn network_loop(
                                                         let evt_upd = evt_tx.clone();
                                                         let ctx_upd = ctx.clone();
                                                         tokio::spawn(async move {
-                                                            if let Ok(Some(m)) = check_latest_manifest(&http_upd, &api_upd).await {
+                                                            if let Ok(Some(m)) = check_latest_manifest_with_github_fallback(&http_upd, &api_upd).await {
                                                                 emit(&evt_upd, &ctx_upd, NetEvent::UpdateAvailable(m));
                                                             }
                                                         });
@@ -412,7 +440,25 @@ async fn network_loop(
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "WebSocket connect failed");
+                    emit(&evt_tx, &ctx, NetEvent::ServerReachable(false));
                     emit(&evt_tx, &ctx, NetEvent::WsDisconnected);
+                    let due = last_fallback_upd_check
+                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .unwrap_or(true);
+                    if due {
+                        last_fallback_upd_check = Some(tokio::time::Instant::now());
+                        let http_upd = http.clone();
+                        let api_upd = api_base.clone();
+                        let evt_upd = evt_tx.clone();
+                        let ctx_upd = ctx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(Some(m)) =
+                                check_latest_manifest_with_github_fallback(&http_upd, &api_upd).await
+                            {
+                                emit(&evt_upd, &ctx_upd, NetEvent::UpdateAvailable(m));
+                            }
+                        });
+                    }
                     tokio::select! {
                         Some(cmd) = cmd_rx.recv() => {
                             handle_cmd(cmd, &http, &api_base, &mut st, &ws_out_tx, &evt_tx, &ctx).await;
@@ -645,7 +691,7 @@ async fn handle_cmd(
             let evt_upd = evt_tx.clone();
             let ctx_upd = ctx.clone();
             tokio::spawn(async move {
-                match check_latest_manifest(&http_upd, &api_upd).await {
+                match check_latest_manifest_with_github_fallback(&http_upd, &api_upd).await {
                     Ok(Some(m)) => emit(&evt_upd, &ctx_upd, NetEvent::UpdateAvailable(m)),
                     Ok(None) => emit(&evt_upd, &ctx_upd, NetEvent::UpdateUpToDate),
                     Err(e) => emit(&evt_upd, &ctx_upd, NetEvent::UpdateError(e)),
@@ -692,6 +738,7 @@ async fn handle_auth_response(
     match res {
         Ok(resp) if resp.status().is_success() => match resp.json::<AuthResponse>().await {
             Ok(auth) => {
+                emit(evt_tx, ctx, NetEvent::ServerReachable(true));
                 let scope_id = auth
                     .user
                     .external_user_id
@@ -723,6 +770,7 @@ async fn handle_auth_response(
             emit(evt_tx, ctx, NetEvent::Error(msg));
         }
         Err(err) => {
+            emit(evt_tx, ctx, NetEvent::ServerReachable(false));
             emit(evt_tx, ctx, NetEvent::Error(format!("Нет связи с сервером: {err}")));
         }
     }

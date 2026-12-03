@@ -6,6 +6,15 @@
   let activeDashboardTab = 'moderation';
   let usersPage = 1;
   let usersTotal = 0;
+  let adminEventSource = null;
+  const livePending = {
+    reports: false,
+    alerts: false,
+    bans: false,
+    users: false,
+    modal: false
+  };
+  let liveFlushTimer = null;
   const USERS_PAGE_SIZE = 100;
 
   const BADGE_META = {
@@ -32,6 +41,11 @@
   function showAuthed(authed) {
     loginBox.classList.toggle('hidden', authed);
     appBody.classList.toggle('hidden', !authed);
+    if (authed) {
+      connectAdminEvents();
+    } else {
+      disconnectAdminEvents();
+    }
   }
 
   async function api(path, opts = {}) {
@@ -205,13 +219,15 @@
 
   async function loginWithKey(rawKey) {
     const key = String(rawKey || '').trim();
-    if (!key) { setStatus('Введите или перетащите ADMIN_API_KEY', true); return; }
+    if (key.length < 32) {
+      setStatus('Файл не содержит корректного ключа доступа (минимум 32 символа)', true);
+      return;
+    }
     try {
       const data = await api('/api/admin/session', {
         method: 'POST',
         body: JSON.stringify({ admin_key: key })
       });
-      el('adminKey').value = '';
       csrfToken = data.csrf_token || '';
       sessionStorage.setItem('co_csrf', csrfToken);
       showAuthed(true);
@@ -231,19 +247,115 @@
     const reader = new FileReader();
     reader.onload = () => {
       const text = String(reader.result || '').trim();
-      const firstLine = text.split(/\r?\n/)[0].trim();
+      const firstLine = (text.split(/\r?\n/)[0] || '').trim();
+      if (el('keyFileInput')) el('keyFileInput').value = '';
       loginWithKey(firstLine);
     };
     reader.readAsText(file);
   }
 
   async function logout() {
+    disconnectAdminEvents();
     try { await api('/api/admin/logout', { method: 'POST' }); } catch (_) {}
     csrfToken = '';
     sessionStorage.removeItem('co_csrf');
     closeUserModal();
     showAuthed(false);
     setStatus('Сессия завершена');
+  }
+
+  function disconnectAdminEvents() {
+    if (liveFlushTimer) {
+      clearTimeout(liveFlushTimer);
+      liveFlushTimer = null;
+    }
+    if (adminEventSource) {
+      adminEventSource.close();
+      adminEventSource = null;
+    }
+  }
+
+  async function flushLiveUpdates() {
+    liveFlushTimer = null;
+    const tasks = [];
+    if (livePending.reports) {
+      livePending.reports = false;
+      tasks.push(api('/api/admin/reports').then(renderReports).catch(() => {}));
+    }
+    if (livePending.alerts) {
+      livePending.alerts = false;
+      tasks.push(api('/api/admin/alerts').then(renderAlerts).catch(() => {}));
+    }
+    if (livePending.bans) {
+      livePending.bans = false;
+      tasks.push(api('/api/admin/bans').then(renderBans).catch(() => {}));
+    }
+    if (livePending.users) {
+      livePending.users = false;
+      tasks.push(loadUsersPage(usersPage));
+    }
+    if (livePending.modal) {
+      livePending.modal = false;
+      if (currentDetail) {
+        tasks.push(refreshModalIfOpen(true));
+      }
+    }
+    await Promise.all(tasks);
+  }
+
+  function scheduleLiveFlush() {
+    if (!liveFlushTimer) {
+      liveFlushTimer = setTimeout(flushLiveUpdates, 150);
+    }
+  }
+
+  function connectAdminEvents() {
+    if (adminEventSource || typeof EventSource === 'undefined') return;
+    const es = new EventSource('/api/admin/events');
+    adminEventSource = es;
+    let openedOnce = false;
+    es.onopen = () => {
+      setStatus('Подключено (Live)');
+      if (openedOnce) {
+        loadAll();
+      }
+      openedOnce = true;
+    };
+    es.addEventListener('admin_update', (ev) => {
+      let evt = null;
+      try {
+        evt = JSON.parse(ev.data || '{}');
+      } catch (_) {
+        return;
+      }
+      if (!evt || !evt.type) return;
+      if (evt.type === 'presence_changed') {
+        livePending.users = true;
+        if (currentDetail && (!evt.user_id || evt.user_id === currentDetail.id)) {
+          livePending.modal = true;
+        }
+      } else if (evt.type === 'user_changed') {
+        livePending.users = true;
+        if (currentDetail && (!evt.user_id || evt.user_id === currentDetail.id)) {
+          livePending.modal = true;
+        }
+      } else if (evt.type === 'reports_changed') {
+        livePending.reports = true;
+      } else if (evt.type === 'alerts_changed') {
+        livePending.alerts = true;
+        if (currentDetail) livePending.modal = true;
+      } else if (evt.type === 'bans_changed') {
+        livePending.bans = true;
+        livePending.users = true;
+        if (currentDetail) livePending.modal = true;
+      }
+      scheduleLiveFlush();
+    });
+    es.onerror = () => {
+      if (appBody.classList.contains('hidden')) {
+        disconnectAdminEvents();
+      }
+    };
   }
 
   async function loadUsersPage(page) {
@@ -350,7 +462,7 @@
         api('/api/admin/users?page=' + usersPage + '&limit=' + USERS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('usersSortSelect').value || 'last_seen') + '&q=' + encodeURIComponent((el('usersFilterInput').value || '').trim()))
       ]);
       showAuthed(true);
-      setStatus('Подключено');
+      setStatus(adminEventSource && adminEventSource.readyState === 1 ? 'Подключено (Live)' : 'Подключено');
       renderReports(reports);
       renderAlerts(alerts);
       renderBans(bans);
@@ -517,7 +629,7 @@
     }
   }
 
-  async function openUserModal(query) {
+  async function openUserModal(query, preserveInputs) {
     const q = String(query || '').trim();
     if (!q) {
       setStatus('Введите Roblox User ID или никнейм', true);
@@ -526,11 +638,15 @@
     try {
       const d = await api('/api/admin/user-detail?q=' + encodeURIComponent(q));
       currentDetail = d;
-      renderUserModal(d);
+      renderUserModal(d, Boolean(preserveInputs));
       modalBackdrop.classList.remove('hidden');
-      setStatus('Открыт профиль ' + (d.custom_nick || d.display_name));
+      if (!preserveInputs) {
+        setStatus('Открыт профиль ' + (d.custom_nick || d.display_name));
+      }
     } catch (e) {
-      setStatus('Не найден: ' + e.message, true);
+      if (!preserveInputs) {
+        setStatus('Не найден: ' + e.message, true);
+      }
     }
   }
 
@@ -688,7 +804,7 @@
     updateColorEditorUi(false);
   }
 
-  function renderUserModal(d) {
+  function renderUserModal(d, preserveInputs) {
     el('modalUserTitle').textContent = (d.custom_nick || d.display_name) + ' (@' + d.username + ')';
     el('modalUserMeta').textContent =
       (d.is_online ? '🟢 Онлайн • ' : '') +
@@ -699,7 +815,9 @@
       ' • Первый вход: ' + fmtTime(d.created_at) +
       (d.verified ? ' • Верифицирован' : '') +
       (d.active_badge ? (' • Активный бейдж: ' + d.active_badge) : '');
-    el('modalFlagDeleteMsgs').checked = false;
+    if (!preserveInputs) {
+      el('modalFlagDeleteMsgs').checked = false;
+    }
 
     const banBanner = el('modalBanBanner');
     banBanner.classList.toggle('hidden', !d.is_banned);
@@ -763,24 +881,28 @@
       presetsWrap.appendChild(btn);
     }
 
-    el('modalPrefixInput').value = d.custom_prefix || '';
-    el('modalPrefixColor').value = parseNickSpec(d.custom_prefix_color || '#FFFFFF', 'Tag').stops[0];
-    el('modalCustomNickInput').value = d.custom_nick || '';
-    el('modalSuffixInput').value = d.custom_suffix || '';
-    el('modalSuffixColor').value = parseNickSpec(d.custom_suffix_color || '#FFFFFF', 'Tag').stops[0];
+    if (!preserveInputs) {
+      el('modalPrefixInput').value = d.custom_prefix || '';
+      el('modalPrefixColor').value = parseNickSpec(d.custom_prefix_color || '#FFFFFF', 'Tag').stops[0];
+      el('modalCustomNickInput').value = d.custom_nick || '';
+      el('modalSuffixInput').value = d.custom_suffix || '';
+      el('modalSuffixColor').value = parseNickSpec(d.custom_suffix_color || '#FFFFFF', 'Tag').stops[0];
 
-    const roleCol = (d.role_color || '').trim();
-    const prefCol = (d.custom_prefix_color || '').trim();
-    const sufCol = (d.custom_suffix_color || '').trim();
-    const matchesRole = Boolean(roleCol) && (
-      (d.custom_prefix && prefCol === roleCol) ||
-      (d.custom_suffix && sufCol === roleCol)
-    );
-    const hasGradTag = prefCol.startsWith('grad:') || prefCol.startsWith('shimmer:') ||
-      sufCol.startsWith('grad:') || sufCol.startsWith('shimmer:');
-    el('modalTagsFollowColor').checked = Boolean(matchesRole || hasGradTag);
+      const roleCol = (d.role_color || '').trim();
+      const prefCol = (d.custom_prefix_color || '').trim();
+      const sufCol = (d.custom_suffix_color || '').trim();
+      const matchesRole = Boolean(roleCol) && (
+        (d.custom_prefix && prefCol === roleCol) ||
+        (d.custom_suffix && sufCol === roleCol)
+      );
+      const hasGradTag = prefCol.startsWith('grad:') || prefCol.startsWith('shimmer:') ||
+        sufCol.startsWith('grad:') || sufCol.startsWith('shimmer:');
+      el('modalTagsFollowColor').checked = Boolean(matchesRole || hasGradTag);
 
-    loadColorIntoEditor(d.role_color || '', d.custom_nick || d.display_name || d.username, d.external_username || d.username);
+      loadColorIntoEditor(d.role_color || '', d.custom_nick || d.display_name || d.username, d.external_username || d.username);
+    } else {
+      renderLiveChatPreview();
+    }
 
     const devList = el('modalDevicesList');
     clearNode(devList);
@@ -823,9 +945,9 @@
     }
   }
 
-  async function refreshModalIfOpen() {
+  async function refreshModalIfOpen(preserveInputs) {
     if (currentDetail) {
-      await openUserModal(currentDetail.id);
+      await openUserModal(currentDetail.id, preserveInputs);
     }
   }
 
@@ -1042,12 +1164,15 @@
   }
 
   // Event bindings
-  el('btnLogin').addEventListener('click', () => loginWithKey(el('adminKey').value));
-  el('adminKey').addEventListener('keydown', (e) => { if (e.key === 'Enter') loginWithKey(el('adminKey').value); });
-
   const dropZone = el('keyDropZone');
   const fileInput = el('keyFileInput');
   dropZone.addEventListener('click', () => fileInput.click());
+  dropZone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fileInput.click();
+    }
+  });
   fileInput.addEventListener('change', (e) => {
     if (e.target.files && e.target.files[0]) handleKeyFile(e.target.files[0]);
   });

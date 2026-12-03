@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const MIN_PROTOCOL_VERSION: u16 = 5;
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 pub const MIN_BUILD_CODE_LEN: usize = 32;
 pub const MAX_BUILD_CODE_LEN: usize = 128;
 /// Fallback 64-char build code embedded when compiling directly from open-source
@@ -152,6 +152,18 @@ pub enum ServerPacket {
     RoomOnlineCount {
         room_id: String,
         count: u32,
+    },
+    RoomMembers {
+        room_id: String,
+        user_ids: Vec<String>,
+    },
+    RoomMemberJoined {
+        room_id: String,
+        user_id: String,
+    },
+    RoomMemberLeft {
+        room_id: String,
+        user_id: String,
     },
     PurgeUserMessages {
         user_ids: Vec<String>,
@@ -531,6 +543,26 @@ mod tests {
             decode_server_packet(&encode_server_packet(&purge_pkt).unwrap()).unwrap(),
             purge_pkt
         );
+
+        for pkt in [
+            ServerPacket::RoomMembers {
+                room_id: "inst:123:abc".to_string(),
+                user_ids: vec!["u1".to_string(), "u2".to_string()],
+            },
+            ServerPacket::RoomMemberJoined {
+                room_id: "inst:123:abc".to_string(),
+                user_id: "u3".to_string(),
+            },
+            ServerPacket::RoomMemberLeft {
+                room_id: "inst:123:abc".to_string(),
+                user_id: "u1".to_string(),
+            },
+        ] {
+            assert_eq!(
+                decode_server_packet(&encode_server_packet(&pkt).unwrap()).unwrap(),
+                pkt
+            );
+        }
     }
 
     #[test]

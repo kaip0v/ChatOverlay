@@ -5,7 +5,7 @@ use crate::hwid::compute_hwid_hash;
 use crate::logger::export_log_for_viewing;
 use crate::net::{NetCommand, NetEvent, NetHandle};
 use crate::tray::{TrayAction, TrayHandle};
-use crate::updater::CURRENT_VERSION;
+use crate::updater::{CURRENT_VERSION, GITHUB_RELEASES_URL};
 use crate::win32::{OverlayWin32, TargetWindowState};
 use chatoverlay_shared::{
     dm_room_id, parse_nick_color, procedural_nick_rgb, AdminBanRequest, AdminReportView,
@@ -15,7 +15,7 @@ use egui::{
     Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Layout,
     Margin, Pos2, Rect, RichText, ScrollArea, Stroke, TextEdit, Vec2,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -171,6 +171,9 @@ pub struct ChatOverlayApp {
     bg_fade: f32,
     /// Number of active ChatOverlay users in the current server instance.
     room_online_count: u32,
+    /// Active user IDs currently subscribed to `active_room_id` (for Variant 2 offline indicator).
+    room_online_users: HashSet<String>,
+    room_members_synced: bool,
     /// Pending UI scale edited in Settings, applied on clicking "Готово".
     pending_ui_scale: Option<f32>,
     /// Per-tab smart scroll state surviving Settings/collapse/new messages.
@@ -184,6 +187,7 @@ pub struct ChatOverlayApp {
     update_busy: bool,
     update_status_note: Option<String>,
     version_unsupported: bool,
+    server_unreachable: bool,
 }
 
 struct E2eVisualDriver {
@@ -382,6 +386,8 @@ impl ChatOverlayApp {
             last_interactive_at: None,
             bg_fade: 0.0,
             room_online_count: 0,
+            room_online_users: HashSet::new(),
+            room_members_synced: false,
             pending_ui_scale: None,
             scroll_states: HashMap::new(),
             msg_layout_cache: HashMap::new(),
@@ -393,6 +399,7 @@ impl ChatOverlayApp {
             update_busy: false,
             update_status_note: None,
             version_unsupported: false,
+            server_unreachable: false,
         }
     }
 
@@ -473,6 +480,8 @@ impl ChatOverlayApp {
                     self.messages.clear();
                     self.unread_general = 0;
                     self.room_online_count = 0;
+                    self.room_online_users.clear();
+                    self.room_members_synced = false;
                     self.scroll_states.remove("general");
                     self.msg_layout_cache.remove("general");
                     self.report_draft = None;
@@ -552,6 +561,8 @@ impl ChatOverlayApp {
             self.messages.clear();
             self.unread_general = 0;
             self.room_online_count = 0;
+            self.room_online_users.clear();
+            self.room_members_synced = false;
             self.scroll_states.remove("general");
             self.msg_layout_cache.remove("general");
             self.report_draft = None;
@@ -658,10 +669,13 @@ impl ChatOverlayApp {
                 NetEvent::WsConnected => {
                     tracing::info!("WebSocket connected");
                     self.ws_connected = true;
+                    self.server_unreachable = false;
                 }
                 NetEvent::WsDisconnected => {
                     tracing::warn!("WebSocket disconnected");
                     self.ws_connected = false;
+                    self.room_online_users.clear();
+                    self.room_members_synced = false;
                 }
                 NetEvent::RoomHistory { room_id, messages } => {
                     tracing::info!(room_id = %room_id, count = messages.len(), "Received RoomHistory");
@@ -814,6 +828,25 @@ impl ChatOverlayApp {
                     if self.active_room_id.as_deref() == Some(room_id.as_str()) {
                         self.room_online_count = count;
                     }
+                }
+                NetEvent::RoomMembers { room_id, user_ids } => {
+                    if self.active_room_id.as_deref() == Some(room_id.as_str()) {
+                        self.room_online_users = user_ids.into_iter().collect();
+                        self.room_members_synced = true;
+                    }
+                }
+                NetEvent::RoomMemberJoined { room_id, user_id } => {
+                    if self.active_room_id.as_deref() == Some(room_id.as_str()) {
+                        self.room_online_users.insert(user_id);
+                    }
+                }
+                NetEvent::RoomMemberLeft { room_id, user_id } => {
+                    if self.active_room_id.as_deref() == Some(room_id.as_str()) {
+                        self.room_online_users.remove(&user_id);
+                    }
+                }
+                NetEvent::ServerReachable(reachable) => {
+                    self.server_unreachable = !reachable;
                 }
                 NetEvent::PurgeUserMessages {
                     user_ids,
@@ -1869,6 +1902,10 @@ impl ChatOverlayApp {
                                         &msg.text,
                                         &[self_username, self_ext_username, self_display, self_custom_nick],
                                     );
+                                    let author_offline = !is_dm_tab
+                                        && self.room_members_synced
+                                        && msg.kind != MessageKind::System
+                                        && !self.room_online_users.contains(&msg.author.id);
 
                                     let row_start_y = ui.cursor().min.y;
                                     let (act, used_shimmer) = render_message_row(
@@ -1877,6 +1914,7 @@ impl ChatOverlayApp {
                                         &self.config,
                                         &self.emoji,
                                         mentioned,
+                                        author_offline,
                                         font_px,
                                         scale,
                                         is_dm_tab,
@@ -2689,6 +2727,40 @@ impl ChatOverlayApp {
                                 });
                             });
                         click_rects.push(upd_resp.response.rect);
+                    } else if self.server_unreachable && !self.chat_collapsed {
+                        ui.add_space(5.0 * scale);
+                        let gh_resp = egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(150, 74, 34, 236))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(btn_rounding)
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(chat_width - 20.0 * scale);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Сервер не отвечает — новости и обновления на GitHub")
+                                            .font(semibold_font(11.5 * scale))
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("GitHub")
+                                                        .font(semibold_font(11.5 * scale))
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 110))
+                                                .corner_radius(btn_rounding),
+                                            )
+                                            .clicked()
+                                        {
+                                            open_external_url(GITHUB_RELEASES_URL);
+                                        }
+                                    });
+                                });
+                            });
+                        click_rects.push(gh_resp.response.rect);
                     }
 
                     // Toast banner (PM notifications are blue & clickable to jump straight into the PM)
@@ -4211,6 +4283,7 @@ fn render_message_row(
     config: &AppConfig,
     emoji: &EmojiRegistry,
     mentioned: bool,
+    author_offline: bool,
     font_px: f32,
     scale: f32,
     is_dm_tab: bool,
@@ -4226,15 +4299,24 @@ fn render_message_row(
         msg.author.role_color.as_deref(),
     );
 
+    const OFFLINE_TEXT_COLOR: Color32 = Color32::from_rgb(0x8E, 0x97, 0xA8);
     let rp_color = parse_hex_color(&config.rp_color).unwrap_or(Color32::from_rgb(0xC2, 0xA2, 0xDA));
-    let body_color = match msg.kind {
-        MessageKind::Ooc => Color32::from_rgb(0xB2, 0xB2, 0xB2),
-        MessageKind::RpAction if config.rp_mode => rp_color,
-        MessageKind::System => Color32::from_rgb(0xFE, 0xE7, 0x5C),
-        _ => Color32::WHITE,
+    let body_color = if author_offline && msg.kind != MessageKind::System {
+        OFFLINE_TEXT_COLOR
+    } else {
+        match msg.kind {
+            MessageKind::Ooc => Color32::from_rgb(0xB2, 0xB2, 0xB2),
+            MessageKind::RpAction if config.rp_mode => rp_color,
+            MessageKind::System => Color32::from_rgb(0xFE, 0xE7, 0x5C),
+            _ => Color32::WHITE,
+        }
     };
     let rp_inline_color = if config.rp_mode && msg.kind == MessageKind::Normal {
-        Some(rp_color)
+        Some(if author_offline {
+            OFFLINE_TEXT_COLOR
+        } else {
+            rp_color
+        })
     } else {
         None
     };
@@ -4298,6 +4380,12 @@ fn render_message_row(
 
     let badge_sz = (font_px * 0.92).max(11.0 * scale);
     let emoji_sz = (font_px * 1.12).max(13.0 * scale);
+    let offline_icon_sz = (font_px * 0.54).max(7.5 * scale);
+    let (offline_spacer_str, offline_spacer_w) = if author_offline {
+        badge_spacer_text(ui, &regular_font, offline_icon_sz + 4.0 * scale)
+    } else {
+        (String::new(), 0.0)
+    };
     let (badge_spacer_str, badge_spacer_w) = if effective_badge.is_some() {
         badge_spacer_text(ui, &regular_font, badge_sz + 4.0 * scale)
     } else {
@@ -4388,6 +4476,20 @@ fn render_message_row(
                     },
                 );
                 char_cursor += tag.chars().count();
+            }
+
+            // Offline indicator layer right BEFORE prefix / badge
+            if !offline_spacer_str.is_empty() {
+                job.append(
+                    &offline_spacer_str,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: regular_font.clone(),
+                        color: Color32::TRANSPARENT,
+                        ..Default::default()
+                    },
+                );
+                char_cursor += offline_spacer_str.chars().count();
             }
 
             // Custom prefix OR badge slot BEFORE nickname
@@ -4578,11 +4680,26 @@ fn render_message_row(
                 .x
         });
         let line_cy = rect.top() + (font_px * 0.62).min(rect.height() * 0.5);
+        if author_offline {
+            let off_r = offline_icon_sz * 0.5;
+            let off_center = Pos2::new(rect.left() + dm_w + off_r, line_cy);
+            let off_sw = (1.55 * scale).max(1.2);
+            p.circle_stroke(
+                off_center + Vec2::new(0.8 * scale, 0.8 * scale),
+                off_r,
+                Stroke::new(off_sw, shadow_color),
+            );
+            p.circle_stroke(
+                off_center,
+                off_r,
+                Stroke::new(off_sw, OFFLINE_TEXT_COLOR),
+            );
+        }
         if let Some(badge_id) = effective_badge {
-            let badge_center = Pos2::new(rect.left() + dm_w + badge_sz * 0.5, line_cy);
+            let badge_center = Pos2::new(rect.left() + dm_w + offline_spacer_w + badge_sz * 0.5, line_cy);
             draw_badge_icon_at(p, badge_center, badge_sz, badge_id);
         }
-        let nick_x_off = dm_w + custom_prefix_w + badge_spacer_w;
+        let nick_x_off = dm_w + offline_spacer_w + custom_prefix_w + badge_spacer_w;
         if show_verified {
             let verif_center = Pos2::new(
                 rect.left() + nick_x_off + nick_w + space_w + verif_spacer_w * 0.5,
@@ -4632,6 +4749,22 @@ fn render_message_row(
     }
 
     (action, is_shimmer)
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 fn shadowed_label(
@@ -5388,6 +5521,8 @@ mod tests {
             last_interactive_at: Some(Instant::now()),
             bg_fade: 1.0,
             room_online_count: 1,
+            room_online_users: HashSet::new(),
+            room_members_synced: false,
             pending_ui_scale: None,
             scroll_states: HashMap::new(),
             msg_layout_cache: HashMap::new(),
@@ -5399,6 +5534,7 @@ mod tests {
             update_busy: false,
             update_status_note: None,
             version_unsupported: false,
+            server_unreachable: false,
         };
         (app, cmd_rx)
     }
@@ -5708,5 +5844,67 @@ mod tests {
             vec![egui::Event::Paste("line1\r\nline2\nline3".into())],
         );
         assert_eq!(app.input_text, "@William_Smyth line1 line2 line3");
+    }
+
+    #[test]
+    fn room_member_leave_and_rejoin_toggles_offline_state_in_real_time() {
+        let ctx = egui::Context::default();
+        let (mut app, _cmd_rx, evt_tx) = {
+            let ctx_ref = &ctx;
+            let (net, _rx, tx) = NetHandle::mock();
+            let mut app = make_test_app(ctx_ref).0;
+            app.net = net;
+            (app, _rx, tx)
+        };
+        let mut t = 1.0_f64;
+
+        let bob = UserSummary {
+            id: "u_bob".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            verified: true,
+            hide_verification: false,
+            active_badge: None,
+            badges: vec![],
+            role_color: Some("#FF6B6B".into()),
+            role_name: None,
+            external_user_id: Some("200".into()),
+            external_username: Some("bob".into()),
+            custom_prefix: Some("[VIP]".into()),
+            custom_prefix_color: Some("#FFD166".into()),
+            custom_nick: None,
+            custom_suffix: None,
+            custom_suffix_color: None,
+        };
+        app.messages.push_back(ChatMessage {
+            id: "m_bob".into(),
+            room_id: "inst:1:1".into(),
+            author: bob,
+            text: "Всем привет".into(),
+            kind: MessageKind::Normal,
+            created_at: 10,
+        });
+
+        let _ = evt_tx.send(NetEvent::RoomMembers {
+            room_id: "inst:1:1".into(),
+            user_ids: vec!["u1".into(), "u_bob".into()],
+        });
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert!(app.room_members_synced);
+        assert!(app.room_online_users.contains("u_bob"));
+
+        let _ = evt_tx.send(NetEvent::RoomMemberLeft {
+            room_id: "inst:1:1".into(),
+            user_id: "u_bob".into(),
+        });
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert!(!app.room_online_users.contains("u_bob"));
+
+        let _ = evt_tx.send(NetEvent::RoomMemberJoined {
+            room_id: "inst:1:1".into(),
+            user_id: "u_bob".into(),
+        });
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert!(app.room_online_users.contains("u_bob"));
     }
 }
