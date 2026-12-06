@@ -3,10 +3,11 @@ use crate::auth::{
     normalize_hwid_hash, verify_access_token,
 };
 use crate::db::{
-    authorize_room_access, check_global_ban, create_report, fetch_user_summary_with_admin,
-    insert_player_diagnostic, record_telemetry_and_check_anomalies,
-    sanitize_unverified_display_name, set_user_active_badge, set_user_hide_verification,
-    touch_user_last_seen, update_auto_display_name, PlayerDiagnosticInput, TelemetryInput,
+    authorize_room_access, check_global_ban, create_report, fetch_public_user_summaries,
+    fetch_user_summary, fetch_user_summary_with_admin, insert_player_diagnostic,
+    record_telemetry_and_check_anomalies, sanitize_unverified_display_name, set_user_active_badge,
+    set_user_hide_verification, touch_user_last_seen, update_auto_display_name,
+    PlayerDiagnosticInput, TelemetryInput,
 };
 use crate::state::{scoped_room_key, AdminLiveEvent, AppState};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -577,10 +578,27 @@ async fn handle_socket(
                         &out_tx,
                         &ServerPacket::RoomMembers {
                             room_id: room_id.clone(),
-                            user_ids: member_ids,
+                            user_ids: member_ids.clone(),
                         },
                     )
                     .await;
+                    if let Ok(members) = fetch_public_user_summaries(
+                        &state.pool,
+                        &state.config,
+                        &member_ids,
+                        Some(&room_id),
+                    )
+                    .await
+                    {
+                        let _ = send_packet(
+                            &out_tx,
+                            &ServerPacket::RoomMembersInfo {
+                                room_id: room_id.clone(),
+                                members,
+                            },
+                        )
+                        .await;
+                    }
                     if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
                         room_id: room_id.clone(),
                         count,
@@ -595,6 +613,22 @@ async fn handle_socket(
                             user_id: id.user_id.clone(),
                         }) {
                             state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                        }
+                        if let Ok(Some(mut joined_user)) = fetch_user_summary(
+                            &state.pool,
+                            &state.config,
+                            &id.user_id,
+                            Some(&room_id),
+                        )
+                        .await
+                        {
+                            joined_user.badges.clear();
+                            if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberJoinedInfo {
+                                room_id: room_id.clone(),
+                                user: joined_user,
+                            }) {
+                                state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                            }
                         }
                         if room_id.starts_with("inst:") {
                             state.emit_admin_event(AdminLiveEvent::PresenceChanged {

@@ -4,9 +4,10 @@ use crate::auth::{
     verify_password, AuthUser,
 };
 use crate::db::{
-    check_global_ban, fetch_user_summary, fetch_user_summary_with_admin, insert_player_diagnostic,
-    record_telemetry_and_check_anomalies, sanitize_unverified_display_name,
-    update_auto_display_name, PlayerDiagnosticInput, TelemetryInput,
+    allocate_unique_username, check_global_ban, fetch_user_summary, fetch_user_summary_with_admin,
+    insert_player_diagnostic, record_telemetry_and_check_anomalies,
+    resolve_verified_external_claim, sanitize_unverified_display_name, update_auto_display_name,
+    PlayerDiagnosticInput, TelemetryInput, VerifiedExtResolution,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState};
@@ -213,23 +214,58 @@ pub async fn auto_auth(
         if matched.is_some() {
             matched
         } else {
-            // Legacy unbound !auto row on this device with no Roblox ID recorded yet
-            sqlx::query(
-                r#"
-                SELECT u.id, u.log_external_user_id AS bound_ext_id
-                FROM users u
-                LEFT JOIN external_links el ON el.user_id = u.id
-                WHERE u.device_key_hash = ?1
-                  AND u.password_hash = '!auto'
-                  AND el.external_user_id IS NULL
-                  AND u.log_external_user_id IS NULL
-                ORDER BY u.created_at DESC
-                LIMIT 1
-                "#,
+            // If this Roblox ID is already verified on an `!auto` account from an approved HWID
+            // (e.g. second app folder / fresh device.key on the owner's PC), recover cleanly instead
+            // of spawning duplicate `player_*` / `Guest_*` rows.
+            let recovered_uid = match resolve_verified_external_claim(
+                &state.pool,
+                ext_id,
+                hwid_hash.as_deref(),
+                Some(&ip_hash),
+                Some(&ip_prefix),
+                geo,
             )
-            .bind(&device_key_hash)
-            .fetch_optional(&state.pool)
             .await?
+            {
+                VerifiedExtResolution::RecoveredOwner(uid) => Some(uid),
+                VerifiedExtResolution::Blocked { alerts_changed } => {
+                    if alerts_changed {
+                        state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+                    }
+                    return Err(AppError::Forbidden(
+                        "Этот Roblox ID уже подтверждён. Войдите по логину/паролю или с привязанного устройства.".to_string(),
+                    ));
+                }
+                VerifiedExtResolution::NotVerified => None,
+            };
+
+            if let Some(ref owner_uid) = recovered_uid {
+                sqlx::query(
+                    "SELECT id, ?2 AS bound_ext_id FROM users WHERE id = ?1 LIMIT 1",
+                )
+                .bind(owner_uid)
+                .bind(ext_id)
+                .fetch_optional(&state.pool)
+                .await?
+            } else {
+                // Legacy unbound !auto row on this device with no Roblox ID recorded yet
+                sqlx::query(
+                    r#"
+                    SELECT u.id, u.log_external_user_id AS bound_ext_id
+                    FROM users u
+                    LEFT JOIN external_links el ON el.user_id = u.id
+                    WHERE u.device_key_hash = ?1
+                      AND u.password_hash = '!auto'
+                      AND el.external_user_id IS NULL
+                      AND u.log_external_user_id IS NULL
+                    ORDER BY u.created_at DESC
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&device_key_hash)
+                .fetch_optional(&state.pool)
+                .await?
+            }
         }
     } else {
         sqlx::query(
@@ -325,35 +361,33 @@ pub async fn auto_auth(
 
         let uid = Uuid::new_v4().to_string();
         let short_id = uid.replace('-', "");
+        let display_slug: Option<String> = clean_display_name.as_deref().and_then(|dn| {
+            let filtered: String = dn
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(19)
+                .collect();
+            if filtered.len() >= 3
+                && validate_username(&filtered)
+                && !state.config.is_admin_username(&filtered)
+            {
+                Some(filtered)
+            } else {
+                None
+            }
+        });
         let base_username = clean_ext_name
             .as_deref()
             .filter(|s| validate_username(s) && !state.config.is_admin_username(s))
-            .map(str::to_string);
+            .map(str::to_string)
+            .or(display_slug);
         let mut diag_reason: Option<&'static str> = None;
         let username = if let Some(ref uname) = base_username {
-            let taken = sqlx::query("SELECT 1 FROM users WHERE LOWER(username) = LOWER(?1)")
-                .bind(uname)
-                .fetch_optional(&state.pool)
-                .await?
-                .is_some();
-            if !taken {
-                uname.clone()
-            } else {
+            let chosen = allocate_unique_username(&state.pool, uname, &short_id, None).await?;
+            if chosen != *uname {
                 diag_reason = Some("username_taken_suffixed");
-                let prefix19: String = uname.chars().take(19).collect();
-                let alt1 = format!("{prefix19}_{}", &short_id[..4]);
-                let alt1_taken = sqlx::query("SELECT 1 FROM users WHERE LOWER(username) = LOWER(?1)")
-                    .bind(&alt1)
-                    .fetch_optional(&state.pool)
-                    .await?
-                    .is_some();
-                if !alt1_taken {
-                    alt1
-                } else {
-                    let prefix14: String = uname.chars().take(14).collect();
-                    format!("{prefix14}_{}", &short_id[..8])
-                }
             }
+            chosen
         } else {
             diag_reason = Some("missing_or_invalid_game_username");
             format!("player_{}", &short_id[..10])

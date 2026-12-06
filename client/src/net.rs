@@ -109,9 +109,17 @@ pub enum NetEvent {
         room_id: String,
         user_ids: Vec<String>,
     },
+    RoomMembersInfo {
+        room_id: String,
+        members: Vec<UserSummary>,
+    },
     RoomMemberJoined {
         room_id: String,
         user_id: String,
+    },
+    RoomMemberJoinedInfo {
+        room_id: String,
+        user: UserSummary,
     },
     RoomMemberLeft {
         room_id: String,
@@ -373,8 +381,14 @@ async fn network_loop(
                                                 ServerPacket::RoomMembers { room_id, user_ids } => {
                                                     emit(&evt_tx, &ctx, NetEvent::RoomMembers { room_id, user_ids });
                                                 }
+                                                ServerPacket::RoomMembersInfo { room_id, members } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::RoomMembersInfo { room_id, members });
+                                                }
                                                 ServerPacket::RoomMemberJoined { room_id, user_id } => {
                                                     emit(&evt_tx, &ctx, NetEvent::RoomMemberJoined { room_id, user_id });
+                                                }
+                                                ServerPacket::RoomMemberJoinedInfo { room_id, user } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::RoomMemberJoinedInfo { room_id, user });
                                                 }
                                                 ServerPacket::RoomMemberLeft { room_id, user_id } => {
                                                     emit(&evt_tx, &ctx, NetEvent::RoomMemberLeft { room_id, user_id });

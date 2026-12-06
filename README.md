@@ -13,6 +13,23 @@
   <a href="https://github.com/kaip0v/ChatOverlay/releases/latest"><b>Скачать ChatOverlay.exe (последняя версия)</b></a>
 </p>
 
+<div align="center">
+
+[![Платформа](https://img.shields.io/badge/Платформа-Windows-0078D4.svg?style=flat-square&logo=windows&logoColor=white)](README.md)
+[![Сеть](https://img.shields.io/badge/Сеть-VPN_не_нужен-2ea44f.svg?style=flat-square&logo=shield&logoColor=white)](README.md)
+[![Размер](https://img.shields.io/badge/Размер-~14.3_МБ_(Rust)-8A2BE2.svg?style=flat-square&logo=rust&logoColor=white)](https://github.com/kaip0v/ChatOverlay/releases)
+[![Лицензия](https://img.shields.io/badge/Лицензия-MIT-informational.svg?style=flat-square)](LICENSE)
+
+<p align="center">
+  <a href="#как-начать">Как начать</a> •
+  <a href="#как-это-выглядит">Скриншоты</a> •
+  <a href="#что-умеет-chatoverlay">Возможности</a> •
+  <a href="#приватность-и-безопасность">Безопасность</a> •
+  <a href="#для-разработчиков">Для разработчиков</a>
+</p>
+
+</div>
+
 ---
 
 ## Как начать
@@ -74,6 +91,7 @@
 
 ---
 
+<a id="для-разработчиков"></a>
 <details>
 <summary><b>Для разработчиков: сборка из исходников и лицензии</b></summary>
 

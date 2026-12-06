@@ -178,6 +178,27 @@ pub async fn fetch_user_summary(
     )
 }
 
+/// Fetches public `UserSummary` records (full badge inventory stripped) for a room's online members.
+pub async fn fetch_public_user_summaries(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    user_ids: &[String],
+    channel_server_id: Option<&str>,
+) -> Result<Vec<UserSummary>, AppError> {
+    let mut seen = std::collections::HashSet::with_capacity(user_ids.len());
+    let mut out = Vec::with_capacity(user_ids.len());
+    for uid in user_ids {
+        if !seen.insert(uid.clone()) {
+            continue;
+        }
+        if let Some(mut summary) = fetch_user_summary(pool, config, uid, channel_server_id).await? {
+            summary.badges.clear();
+            out.push(summary);
+        }
+    }
+    Ok(out)
+}
+
 pub struct TelemetryInput<'a> {
     pub ip_hash: Option<&'a str>,
     pub ip_prefix: Option<&'a str>,
@@ -345,20 +366,7 @@ pub async fn record_telemetry_and_check_anomalies(
     if username.starts_with("player_") {
         if let Some(ref ext_name) = allowed_ext_name {
             if validate_username(ext_name) {
-                let _ = sqlx::query(
-                    r#"
-                    UPDATE users SET username = ?2
-                    WHERE id = ?1
-                      AND username LIKE 'player\_%' ESCAPE '\'
-                      AND NOT EXISTS (
-                          SELECT 1 FROM users u2 WHERE u2.id != ?1 AND LOWER(u2.username) = LOWER(?2)
-                      )
-                    "#,
-                )
-                .bind(user_id)
-                .bind(ext_name)
-                .execute(pool)
-                .await;
+                let _ = upgrade_player_username(pool, user_id, ext_name).await;
             }
         }
     }
@@ -665,6 +673,145 @@ async fn insert_security_alert_dedup(
     .await?;
 
     Ok(true)
+}
+
+/// Picks a unique valid username derived from `base`, appending a short suffix on collision.
+pub async fn allocate_unique_username(
+    pool: &SqlitePool,
+    base: &str,
+    short_id: &str,
+    exclude_user_id: Option<&str>,
+) -> Result<String, AppError> {
+    let taken = sqlx::query(
+        "SELECT 1 FROM users WHERE (?2 IS NULL OR id != ?2) AND LOWER(username) = LOWER(?1)",
+    )
+    .bind(base)
+    .bind(exclude_user_id)
+    .fetch_optional(pool)
+    .await?
+    .is_some();
+    if !taken {
+        return Ok(base.to_string());
+    }
+
+    let prefix19: String = base.chars().take(19).collect();
+    let suffix4: String = short_id.chars().take(4).collect();
+    let alt1 = format!("{prefix19}_{suffix4}");
+    let alt1_taken = sqlx::query(
+        "SELECT 1 FROM users WHERE (?2 IS NULL OR id != ?2) AND LOWER(username) = LOWER(?1)",
+    )
+    .bind(&alt1)
+    .bind(exclude_user_id)
+    .fetch_optional(pool)
+    .await?
+    .is_some();
+    if !alt1_taken {
+        return Ok(alt1);
+    }
+
+    let prefix14: String = base.chars().take(14).collect();
+    let suffix8: String = short_id.chars().take(8).collect();
+    Ok(format!("{prefix14}_{suffix8}"))
+}
+
+async fn upgrade_player_username(
+    pool: &SqlitePool,
+    user_id: &str,
+    candidate: &str,
+) -> Result<(), AppError> {
+    let short_id = user_id.replace('-', "");
+    let chosen = allocate_unique_username(pool, candidate, &short_id, Some(user_id)).await?;
+    sqlx::query(
+        r#"
+        UPDATE users SET username = ?2
+        WHERE id = ?1
+          AND username LIKE 'player\_%' ESCAPE '\'
+          AND NOT EXISTS (
+              SELECT 1 FROM users u2 WHERE u2.id != ?1 AND LOWER(u2.username) = LOWER(?2)
+          )
+        "#,
+    )
+    .bind(user_id)
+    .bind(&chosen)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub enum VerifiedExtResolution {
+    NotVerified,
+    RecoveredOwner(String),
+    Blocked { alerts_changed: bool },
+}
+
+/// Checks whether a verified Roblox ID already belongs to another user; recovers `!auto` accounts
+/// on the owner's already-approved HWID and rejects unapproved claims without creating Guest rows.
+pub async fn resolve_verified_external_claim(
+    pool: &SqlitePool,
+    ext_id: &str,
+    hwid_hash: Option<&str>,
+    ip_hash: Option<&str>,
+    ip_prefix: Option<&str>,
+    geo: Option<(f64, f64)>,
+) -> Result<VerifiedExtResolution, AppError> {
+    let Some(row) = sqlx::query(
+        r#"
+        SELECT u.id, u.username, u.display_name, u.password_hash
+        FROM external_links el
+        JOIN users u ON u.id = el.user_id
+        WHERE el.external_user_id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(ext_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(VerifiedExtResolution::NotVerified);
+    };
+
+    let owner_uid: String = row.try_get("id")?;
+    let owner_uname: String = row.try_get("username")?;
+    let owner_dname: String = row.try_get("display_name")?;
+    let password_hash: String = row.try_get("password_hash")?;
+
+    if password_hash == "!auto" {
+        if let Some(hw) = hwid_hash {
+            let hwid_approved = sqlx::query(
+                "SELECT 1 FROM approved_devices WHERE user_id = ?1 AND kind = 'hwid' AND value_hash = ?2 LIMIT 1",
+            )
+            .bind(&owner_uid)
+            .bind(hw)
+            .fetch_optional(pool)
+            .await?
+            .is_some();
+            if hwid_approved {
+                return Ok(VerifiedExtResolution::RecoveredOwner(owner_uid));
+            }
+        }
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let alerts_changed = insert_security_alert_dedup(
+        pool,
+        &owner_uid,
+        &owner_uname,
+        &owner_dname,
+        Some(ext_id),
+        "verified_claim_attempt",
+        Some(&owner_uid),
+        Some(ext_id),
+        hwid_hash,
+        ip_hash,
+        ip_prefix,
+        geo,
+        None,
+        &format!("Отклонён автовход под чужим подтверждённым Roblox ID {ext_id}"),
+        &[owner_uid.clone()],
+        now_ms,
+    )
+    .await?;
+    Ok(VerifiedExtResolution::Blocked { alerts_changed })
 }
 
 /// Prevents unverified auto-accounts from impersonating admins or verified Roblox accounts.

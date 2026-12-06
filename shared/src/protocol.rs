@@ -171,9 +171,17 @@ pub enum ServerPacket {
         room_id: String,
         user_ids: Vec<String>,
     },
+    RoomMembersInfo {
+        room_id: String,
+        members: Vec<UserSummary>,
+    },
     RoomMemberJoined {
         room_id: String,
         user_id: String,
+    },
+    RoomMemberJoinedInfo {
+        room_id: String,
+        user: UserSummary,
     },
     RoomMemberLeft {
         room_id: String,
@@ -588,14 +596,40 @@ mod tests {
             purge_pkt
         );
 
+        let sample_member = UserSummary {
+            id: "u1".to_string(),
+            username: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            verified: true,
+            hide_verification: false,
+            badges: vec![],
+            active_badge: None,
+            role_color: None,
+            role_name: None,
+            external_user_id: Some("101".to_string()),
+            external_username: Some("AliceRbx".to_string()),
+            custom_prefix: None,
+            custom_prefix_color: None,
+            custom_nick: None,
+            custom_suffix: None,
+            custom_suffix_color: None,
+        };
         for pkt in [
             ServerPacket::RoomMembers {
                 room_id: "inst:123:abc".to_string(),
                 user_ids: vec!["u1".to_string(), "u2".to_string()],
             },
+            ServerPacket::RoomMembersInfo {
+                room_id: "inst:123:abc".to_string(),
+                members: vec![sample_member.clone()],
+            },
             ServerPacket::RoomMemberJoined {
                 room_id: "inst:123:abc".to_string(),
                 user_id: "u3".to_string(),
+            },
+            ServerPacket::RoomMemberJoinedInfo {
+                room_id: "inst:123:abc".to_string(),
+                user: sample_member,
             },
             ServerPacket::RoomMemberLeft {
                 room_id: "inst:123:abc".to_string(),
