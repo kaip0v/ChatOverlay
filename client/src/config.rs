@@ -37,6 +37,10 @@ pub struct AppConfig {
     pub bare_slash_hotkey: bool,
     /// Display Roblox Username instead of DisplayName in general and DM chat (disabled by default).
     pub show_username: bool,
+    /// Show "X печатает..." indicator at the bottom of the chat feed (disabled by default).
+    pub show_typing_indicator: bool,
+    /// Launch ChatOverlay automatically with Windows (disabled by default).
+    pub autostart_windows: bool,
     /// Message text size multiplier inside chat feeds (0.75..=1.35, default 1.0).
     pub chat_font_scale: f32,
     /// 0.0 = Auto-scale based on game window height; 0.70..=1.40 = manual UI scale.
@@ -54,6 +58,8 @@ impl Default for AppConfig {
             target_process_name: "RobloxPlayerBeta.exe".to_string(),
             bare_slash_hotkey: true,
             show_username: false,
+            show_typing_indicator: false,
+            autostart_windows: false,
             chat_font_scale: 1.0,
             ui_scale: 0.0,
         }
@@ -220,4 +226,71 @@ pub fn load_or_create_device_key() -> String {
     }
     let _ = fs::write(&fallback_path, &generated);
     generated
+}
+
+#[cfg(windows)]
+pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+        .encode_utf16()
+        .collect();
+    let val_name: Vec<u16> = "ChatOverlay\0".encode_utf16().collect();
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
+        if status.is_err() {
+            return Err(format!("RegOpenKeyExW failed: {:?}", status));
+        }
+
+        let res = if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("current_exe failed: {e}"))?;
+            let cmd = format!("\"{}\"", exe.display());
+            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_slice = std::slice::from_raw_parts(
+                wide.as_ptr() as *const u8,
+                wide.len() * std::mem::size_of::<u16>(),
+            );
+            let st = RegSetValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(byte_slice),
+            );
+            if st.is_err() {
+                Err(format!("RegSetValueExW failed: {:?}", st))
+            } else {
+                Ok(())
+            }
+        } else {
+            let st = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            if st.is_err() && st != ERROR_FILE_NOT_FOUND {
+                Err(format!("RegDeleteValueW failed: {:?}", st))
+            } else {
+                Ok(())
+            }
+        };
+
+        let _ = RegCloseKey(hkey);
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_autostart(_enabled: bool) -> Result<(), String> {
+    Ok(())
 }

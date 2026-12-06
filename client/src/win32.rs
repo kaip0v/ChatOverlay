@@ -24,7 +24,7 @@ mod platform {
         IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
         ShowWindow, GUITHREADINFO, GWL_EXSTYLE, GWLP_WNDPROC, HWND_TOPMOST, MNC_CLOSE,
         SC_KEYMENU, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_MENUCHAR, WM_SYSCHAR, WM_SYSCOMMAND,
+        SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_MENUCHAR, WM_SYSCHAR, WM_SYSCOMMAND,
         WM_SYSDEADCHAR, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_EX_TRANSPARENT, WNDPROC,
     };
@@ -66,6 +66,7 @@ mod platform {
     pub struct OverlayWin32 {
         hwnd: Option<HWND>,
         pub own_hwnd_shared: Arc<AtomicIsize>,
+        overlay_shown_shared: Arc<AtomicBool>,
         only_when_active_shared: Arc<AtomicBool>,
         target_exe_shared: Arc<Mutex<String>>,
         game_hwnd: Option<HWND>,
@@ -87,22 +88,25 @@ mod platform {
     impl OverlayWin32 {
         pub fn new(ctx: egui::Context, target_exe: String, only_when_game_active: bool) -> Self {
             let own_hwnd_shared = Arc::new(AtomicIsize::new(0));
+            let overlay_shown_shared = Arc::new(AtomicBool::new(true));
             let only_when_active_shared = Arc::new(AtomicBool::new(only_when_game_active));
             let target_exe_shared = Arc::new(Mutex::new(target_exe));
 
             let w_hwnd = Arc::clone(&own_hwnd_shared);
+            let w_shown = Arc::clone(&overlay_shown_shared);
             let w_only = Arc::clone(&only_when_active_shared);
             let w_exe = Arc::clone(&target_exe_shared);
             std::thread::Builder::new()
                 .name("chatoverlay-win-watcher".to_string())
                 .spawn(move || {
-                    visibility_watcher_loop(ctx, w_hwnd, w_only, w_exe);
+                    visibility_watcher_loop(ctx, w_hwnd, w_shown, w_only, w_exe);
                 })
                 .expect("Failed to spawn window watcher");
 
             Self {
                 hwnd: None,
                 own_hwnd_shared,
+                overlay_shown_shared,
                 only_when_active_shared,
                 target_exe_shared,
                 game_hwnd: None,
@@ -127,6 +131,7 @@ mod platform {
             Self {
                 hwnd: None,
                 own_hwnd_shared: Arc::new(AtomicIsize::new(0)),
+                overlay_shown_shared: Arc::new(AtomicBool::new(true)),
                 only_when_active_shared: Arc::new(AtomicBool::new(false)),
                 target_exe_shared: Arc::new(Mutex::new(String::new())),
                 game_hwnd: None,
@@ -496,12 +501,13 @@ mod platform {
                 return;
             };
 
-            let actual_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-            if self.last_visible != Some(visible) || actual_visible != visible {
-                tracing::info!(visible, actual_visible, "Overlay visibility changed");
-                unsafe {
-                    let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-                    if visible {
+            self.overlay_shown_shared.store(visible, Ordering::Relaxed);
+            if self.last_visible != Some(visible) {
+                tracing::info!(visible, "Overlay visibility changed");
+                self.last_visible = Some(visible);
+                if visible {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(
                             hwnd,
                             Some(HWND_TOPMOST),
@@ -512,13 +518,27 @@ mod platform {
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                         );
                     }
-                }
-                self.last_visible = Some(visible);
-                if visible {
-                    // Re-sync hit-test styles and topmost after Alt+Tab / SW_HIDE -> SW_SHOWNOACTIVATE
                     self.last_transparent = None;
                     self.last_no_activate = None;
                     self.force_style_sync = true;
+                } else {
+                    // Park off-screen instead of SW_HIDE so Windows continues delivering WM_PAINT
+                    // when eframe processes a pending redraw and returns cleanly to WaitMessage().
+                    let off_pos = (-32000, -32000);
+                    if self.last_pos != Some(off_pos) {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                off_pos.0,
+                                off_pos.1,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                            );
+                        }
+                        self.last_pos = Some(off_pos);
+                    }
                 }
             }
 
@@ -540,17 +560,22 @@ mod platform {
                         self.last_topmost_refresh = Instant::now();
                     }
                 }
-                if self.last_topmost_refresh.elapsed() >= Duration::from_millis(1200) {
-                    unsafe {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            Some(HWND_TOPMOST),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
+                if self.last_topmost_refresh.elapsed() >= Duration::from_secs(4) {
+                    let has_topmost = unsafe {
+                        (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0
+                    };
+                    if !has_topmost {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
                     }
                     self.last_topmost_refresh = Instant::now();
                 }
@@ -742,29 +767,84 @@ mod platform {
         }
     }
 
+    fn snapshot_roblox_watch_sig(
+        logs_dir: Option<&std::path::Path>,
+        app_storage_path: Option<&std::path::Path>,
+    ) -> (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>) {
+        let app_mtime = app_storage_path
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        let mut best_log: Option<(std::time::SystemTime, u64)> = None;
+        if let Some(dir) = logs_dir {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("log") {
+                        continue;
+                    }
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains("CrashHandler"))
+                    {
+                        continue;
+                    }
+                    if let Ok(meta) = entry.metadata() {
+                        if let Ok(mt) = meta.modified() {
+                            if best_log.map(|(bt, _)| mt > bt).unwrap_or(true) {
+                                best_log = Some((mt, meta.len()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (
+            best_log.map(|(t, _)| t),
+            best_log.map(|(_, l)| l).unwrap_or(0),
+            app_mtime,
+        )
+    }
+
     /// Background watcher so that even when `ShowWindow(SW_HIDE)` pauses `winit`'s `WM_PAINT`
-    /// loop, focusing the target game, hovering the overlay, or pressing the chat hotkey
-    /// immediately wakes the overlay window and requests a repaint without running a 60Hz idle loop.
+    /// loop, focusing the target game, moving the cursor over the overlay, pressing the chat
+    /// hotkey, or receiving new Roblox log entries immediately wakes the overlay window without
+    /// running a continuous idle repaint loop.
     fn visibility_watcher_loop(
         ctx: egui::Context,
         own_hwnd_shared: Arc<AtomicIsize>,
+        overlay_shown: Arc<AtomicBool>,
         only_when_active: Arc<AtomicBool>,
         target_exe_shared: Arc<Mutex<String>>,
     ) {
         let own_pid = unsafe { GetCurrentProcessId() };
+        let roblox_dir = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .map(|p| p.join("Roblox"));
+        let logs_dir = roblox_dir.as_ref().map(|p| p.join("logs"));
+        let app_storage_path = roblox_dir
+            .as_ref()
+            .map(|p| p.join("LocalStorage").join("appStorage.json"));
+        let mut last_log_sig =
+            snapshot_roblox_watch_sig(logs_dir.as_deref(), app_storage_path.as_deref());
+        let mut last_log_watch_check = Instant::now();
+
         let mut cached_game_hwnd: Option<HWND> = None;
         let mut last_scan = Instant::now() - Duration::from_secs(5);
         let mut last_cursor_inside = false;
+        let mut last_cursor_pos: (i32, i32) = (i32::MIN, i32::MIN);
         let mut last_hotkey_down = false;
+        let mut last_fg_match: Option<bool> = None;
+        let mut last_game_rect: Option<(i32, i32, i32, i32)> = None;
 
         loop {
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(33));
             let raw_hwnd = own_hwnd_shared.load(Ordering::Relaxed);
             if raw_hwnd == 0 {
                 continue;
             }
             let own_hwnd = HWND(raw_hwnd as *mut _);
-            let is_vis = unsafe { IsWindowVisible(own_hwnd).as_bool() };
+            let is_vis = overlay_shown.load(Ordering::Relaxed);
             let only_active = only_when_active.load(Ordering::Relaxed);
 
             let mut should_wake = false;
@@ -772,6 +852,16 @@ mod platform {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
+
+            if last_log_watch_check.elapsed() >= Duration::from_millis(450) {
+                last_log_watch_check = Instant::now();
+                let sig =
+                    snapshot_roblox_watch_sig(logs_dir.as_deref(), app_storage_path.as_deref());
+                if sig != last_log_sig {
+                    last_log_sig = sig;
+                    should_wake = true;
+                }
+            }
 
             let game_match = if exe.trim().is_empty() {
                 None
@@ -809,6 +899,11 @@ mod platform {
                     should_wake = true;
                 }
             } else if let Some((game_hwnd, rect)) = game_match {
+                let rect_tuple = (rect.left, rect.top, rect.right, rect.bottom);
+                if last_game_rect != Some(rect_tuple) {
+                    last_game_rect = Some(rect_tuple);
+                    should_wake = true;
+                }
                 let fg = unsafe { GetForegroundWindow() };
                 let mut fg_pid = 0u32;
                 let mut game_pid = 0u32;
@@ -820,6 +915,10 @@ mod platform {
                 }
                 let fg_match = fg == game_hwnd
                     || (fg_pid != 0 && (fg_pid == game_pid || fg_pid == own_pid));
+                if last_fg_match != Some(fg_match) {
+                    last_fg_match = Some(fg_match);
+                    should_wake = true;
+                }
                 if fg_match && !is_vis {
                     unsafe {
                         let _ = SetWindowPos(
@@ -841,8 +940,15 @@ mod platform {
                 } else if !fg_match && is_vis {
                     should_wake = true;
                 }
-            } else if is_vis {
-                should_wake = true;
+            } else {
+                if last_game_rect.is_some() || last_fg_match == Some(true) {
+                    last_game_rect = None;
+                    last_fg_match = Some(false);
+                    should_wake = true;
+                }
+                if is_vis {
+                    should_wake = true;
+                }
             }
 
             if is_vis {
@@ -856,10 +962,12 @@ mod platform {
                         && cursor.y >= win_rect.top
                         && cursor.y <= win_rect.bottom
                 };
-                if inside || inside != last_cursor_inside {
+                let moved = cursor.x != last_cursor_pos.0 || cursor.y != last_cursor_pos.1;
+                if inside != last_cursor_inside || (inside && moved) {
                     should_wake = true;
                 }
                 last_cursor_inside = inside;
+                last_cursor_pos = (cursor.x, cursor.y);
 
                 let hotkey_down = unsafe {
                     GetAsyncKeyState(VK_OEM_2.0 as i32) < 0
@@ -871,6 +979,7 @@ mod platform {
                 last_hotkey_down = hotkey_down;
             } else {
                 last_cursor_inside = false;
+                last_cursor_pos = (i32::MIN, i32::MIN);
                 last_hotkey_down = false;
             }
 

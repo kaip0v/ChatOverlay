@@ -2,9 +2,9 @@ use crate::config::AppConfig;
 use crate::error::AppError;
 use chatoverlay_shared::{
     sanitize_custom_tag, sanitize_display_name, validate_badge_id, validate_nick_color,
-    validate_username, AdminCustomTagsRequest, AdminDeviceRecord, AdminReportView,
-    AdminSecurityAlertView, AdminUserDetailView, AdminUserLookupItem, AdminUsersPage, ChatMessage,
-    ReportContextLine, UserSummary,
+    validate_username, AdminCustomTagsRequest, AdminDeviceRecord, AdminPlayerDiagnosticView,
+    AdminReportView, AdminSecurityAlertView, AdminUserDetailView, AdminUserLookupItem,
+    AdminUsersPage, ChatMessage, ReportContextLine, UserSummary,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -1169,9 +1169,23 @@ pub async fn lookup_users(
     pool: &SqlitePool,
     query: &str,
 ) -> Result<Vec<AdminUserLookupItem>, AppError> {
-    let empty_online = HashSet::new();
-    let page = list_users_paginated(pool, query, "last_seen", 1, 25, &empty_online).await?;
+    let empty = HashSet::new();
+    let page = list_users_paginated(pool, query, "last_seen", 1, 25, &empty, &empty).await?;
     Ok(page.items)
+}
+
+fn pipe_joined_ids(ids: &HashSet<String>) -> String {
+    if ids.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("|");
+    for id in ids {
+        if !id.is_empty() && !id.contains('|') {
+            out.push_str(id);
+            out.push('|');
+        }
+    }
+    out
 }
 
 pub async fn list_users_paginated(
@@ -1181,6 +1195,7 @@ pub async fn list_users_paginated(
     page: i64,
     page_size: i64,
     online_ids: &HashSet<String>,
+    in_game_ids: &HashSet<String>,
 ) -> Result<AdminUsersPage, AppError> {
     let q = query.trim();
     let pattern = format!("%{q}%");
@@ -1210,7 +1225,11 @@ pub async fn list_users_paginated(
     .fetch_one(pool)
     .await?;
 
+    let in_game_pipe = pipe_joined_ids(in_game_ids);
+    let online_pipe = pipe_joined_ids(online_ids);
+
     let order_clause = match sort.trim() {
+        "online" => "CASE WHEN INSTR(?5, '|' || u.id || '|') > 0 THEN 2 WHEN INSTR(?6, '|' || u.id || '|') > 0 THEN 1 ELSE 0 END DESC, COALESCE(u.last_seen_at, u.created_at) DESC, u.created_at DESC",
         "verified" => "is_verif DESC, badge_count DESC, CASE WHEN u.username NOT LIKE 'player\\_%' ESCAPE '\\' THEN 0 ELSE 1 END ASC, COALESCE(u.last_seen_at, u.created_at) DESC",
         "newest" => "u.created_at DESC",
         "oldest" => "u.created_at ASC",
@@ -1275,6 +1294,8 @@ pub async fn list_users_paginated(
         .bind(&pattern)
         .bind(page_size)
         .bind(offset)
+        .bind(&in_game_pipe)
+        .bind(&online_pipe)
         .fetch_all(pool)
         .await?;
 
@@ -1320,6 +1341,7 @@ pub async fn list_users_paginated(
         .is_some();
 
         let is_online = online_ids.contains(&uid);
+        let in_game = in_game_ids.contains(&uid);
         items.push(AdminUserLookupItem {
             id: uid,
             username: r.try_get("username")?,
@@ -1339,6 +1361,7 @@ pub async fn list_users_paginated(
             created_at: r.try_get("created_at")?,
             last_seen_at: r.try_get("last_seen_at")?,
             is_online,
+            in_game,
         });
     }
 
@@ -2211,6 +2234,7 @@ pub async fn fetch_user_detail(
     config: &AppConfig,
     query: &str,
     online_ids: &HashSet<String>,
+    in_game_ids: &HashSet<String>,
 ) -> Result<Option<AdminUserDetailView>, AppError> {
     let q = query.trim();
     if q.is_empty() {
@@ -2259,6 +2283,7 @@ pub async fn fetch_user_detail(
     let created_at: i64 = row.try_get("created_at")?;
     let last_seen_at: i64 = row.try_get("last_seen_at")?;
     let is_online = online_ids.contains(&uid);
+    let in_game = in_game_ids.contains(&uid);
 
     let Some((summary, _)) = fetch_user_summary_with_admin(pool, config, &uid, None).await? else {
         return Ok(None);
@@ -2381,6 +2406,7 @@ pub async fn fetch_user_detail(
         let badges = fetch_user_badges_by_ext_id(pool, ext_id.as_deref()).await?;
         let rel_uid: String = r.try_get("id")?;
         let rel_online = online_ids.contains(&rel_uid);
+        let rel_in_game = in_game_ids.contains(&rel_uid);
         related_accounts.push(AdminUserLookupItem {
             id: rel_uid,
             username: r.try_get("username")?,
@@ -2400,6 +2426,7 @@ pub async fn fetch_user_detail(
             created_at: r.try_get("created_at")?,
             last_seen_at: r.try_get("last_seen_at")?,
             is_online: rel_online,
+            in_game: rel_in_game,
         });
     }
 
@@ -2428,7 +2455,93 @@ pub async fn fetch_user_detail(
         created_at,
         last_seen_at,
         is_online,
+        in_game,
     }))
+}
+
+pub struct PlayerDiagnosticInput<'a> {
+    pub user_id: Option<&'a str>,
+    pub reason: &'a str,
+    pub username: Option<&'a str>,
+    pub display_name: Option<&'a str>,
+    pub game_user_id: Option<&'a str>,
+    pub game_username: Option<&'a str>,
+    pub client_version: Option<&'a str>,
+    pub log_excerpt: Option<&'a str>,
+}
+
+pub async fn insert_player_diagnostic(pool: &SqlitePool, input: PlayerDiagnosticInput<'_>) {
+    let id = Uuid::new_v4().to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let reason: String = input.reason.chars().take(128).collect();
+    let excerpt: Option<String> = input.log_excerpt.map(|s| s.chars().take(4000).collect());
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO player_diagnostic_logs (
+            id, user_id, reason, username, display_name,
+            game_user_id, game_username, client_version, log_excerpt, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "#,
+    )
+    .bind(&id)
+    .bind(input.user_id)
+    .bind(&reason)
+    .bind(input.username)
+    .bind(input.display_name)
+    .bind(input.game_user_id)
+    .bind(input.game_username)
+    .bind(input.client_version)
+    .bind(excerpt.as_deref())
+    .bind(now_ms)
+    .execute(pool)
+    .await;
+
+    let _ = sqlx::query(
+        r#"
+        DELETE FROM player_diagnostic_logs
+        WHERE id NOT IN (
+            SELECT id FROM player_diagnostic_logs ORDER BY created_at DESC LIMIT 200
+        )
+        "#,
+    )
+    .execute(pool)
+    .await;
+}
+
+pub async fn list_player_diagnostics(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<AdminPlayerDiagnosticView>, AppError> {
+    let lim = limit.clamp(1, 200);
+    let rows = sqlx::query(
+        r#"
+        SELECT id, user_id, reason, username, display_name,
+               game_user_id, game_username, client_version, log_excerpt, created_at
+        FROM player_diagnostic_logs
+        ORDER BY created_at DESC
+        LIMIT ?1
+        "#,
+    )
+    .bind(lim)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(AdminPlayerDiagnosticView {
+            id: r.try_get("id")?,
+            user_id: r.try_get("user_id")?,
+            reason: r.try_get("reason")?,
+            username: r.try_get("username")?,
+            display_name: r.try_get("display_name")?,
+            game_user_id: r.try_get("game_user_id")?,
+            game_username: r.try_get("game_username")?,
+            client_version: r.try_get("client_version")?,
+            log_excerpt: r.try_get("log_excerpt")?,
+            created_at: r.try_get("created_at")?,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2757,7 +2870,10 @@ mod tests {
             .unwrap();
         assert_ne!(safe.to_lowercase(), "alicerbx");
 
-        let detail = fetch_user_detail(&pool, &cfg, "100500", &HashSet::new()).await.unwrap().unwrap();
+        let detail = fetch_user_detail(&pool, &cfg, "100500", &HashSet::new(), &HashSet::new())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(detail.id, "u1");
         assert!(detail.verified);
         assert_eq!(detail.badges, vec!["alpha_tester".to_string(), "developer".to_string()]);
@@ -2817,16 +2933,21 @@ mod tests {
             Some("shimmer:#64B5F6,#F472B6")
         );
 
-        // Paginated & sorted user listing (by last_seen default + verified + custom prefix/suffix colors)
+        // Paginated & sorted user listing (by last_seen default + verified + online + custom prefix/suffix colors)
         let mut online_set = HashSet::new();
         online_set.insert("u1".to_string());
-        let page = list_users_paginated(&pool, "", "verified", 1, 100, &online_set)
+        online_set.insert("u2".to_string());
+        let mut in_game_set = HashSet::new();
+        in_game_set.insert("u1".to_string());
+        let page = list_users_paginated(&pool, "", "verified", 1, 100, &online_set, &in_game_set)
             .await
             .unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.items[0].id, "u1");
         assert!(page.items[0].is_online);
-        assert!(!page.items[1].is_online);
+        assert!(page.items[0].in_game);
+        assert!(page.items[1].is_online);
+        assert!(!page.items[1].in_game);
         assert_eq!(page.items[0].custom_nick.as_deref(), Some("KaipovCustom"));
         assert_eq!(
             page.items[0].custom_prefix_color.as_deref(),
@@ -2910,5 +3031,59 @@ mod tests {
                 .any(|a| a.alert_type == "multi_account" && (a.user_id == "m1" || a.user_id == "m2")),
             "approved multi_account pair must not re-alert on either side"
         );
+
+        // Online sort: in-game (green) -> overlay-only (orange) -> offline, regardless of last_seen_at
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at, last_seen_at) VALUES ('off_new', 'OffNew', 'OffNew', '!auto', ?1, ?2)")
+            .bind(now)
+            .bind(now + 50_000)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at, last_seen_at) VALUES ('ovl_mid', 'OvlMid', 'OvlMid', '!auto', ?1, ?2)")
+            .bind(now)
+            .bind(now + 10_000)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at, last_seen_at) VALUES ('game_old', 'GameOld', 'GameOld', '!auto', ?1, ?2)")
+            .bind(now)
+            .bind(now - 50_000)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut on_set = HashSet::new();
+        on_set.insert("ovl_mid".to_string());
+        on_set.insert("game_old".to_string());
+        let mut game_set = HashSet::new();
+        game_set.insert("game_old".to_string());
+        let sorted_online = list_users_paginated(&pool, "", "online", 1, 100, &on_set, &game_set)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = sorted_online.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids[0], "game_old");
+        assert_eq!(ids[1], "ovl_mid");
+        assert_eq!(ids[2], "off_new");
+        assert!(sorted_online.items[0].in_game && sorted_online.items[0].is_online);
+        assert!(!sorted_online.items[1].in_game && sorted_online.items[1].is_online);
+        assert!(!sorted_online.items[2].in_game && !sorted_online.items[2].is_online);
+
+        // Diagnostic logging persists and caps cleanly
+        insert_player_diagnostic(
+            &pool,
+            PlayerDiagnosticInput {
+                user_id: Some("u1"),
+                reason: "test_player_fallback",
+                username: Some("player_123"),
+                display_name: Some("Player"),
+                game_user_id: Some("999"),
+                game_username: None,
+                client_version: Some("0.1.2"),
+                log_excerpt: Some("sample excerpt"),
+            },
+        )
+        .await;
+        let diags = list_player_diagnostics(&pool, 10).await.unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].reason, "test_player_fallback");
     }
 }

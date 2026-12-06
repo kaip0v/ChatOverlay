@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::updater::{
     apply_self_update_and_relaunch, check_latest_manifest_with_github_fallback,
-    download_and_verify_update,
+    download_and_verify_update, CURRENT_VERSION,
 };
 use chatoverlay_shared::{
     decode_server_packet, encode_client_packet, AdminBanRequest, AdminReportView, ApiErrorResponse,
@@ -59,6 +59,16 @@ pub enum NetCommand {
     },
     SetHideVerification {
         hide: bool,
+    },
+    SendTyping {
+        room_id: String,
+        is_typing: bool,
+    },
+    SendDiagnostic {
+        reason: String,
+        game_user_id: Option<String>,
+        game_username: Option<String>,
+        log_excerpt: String,
     },
     FetchReports,
     AdminBan(AdminBanRequest),
@@ -116,7 +126,17 @@ pub enum NetEvent {
     UpdateAvailable(UpdateManifest),
     UpdateUpToDate,
     UpdateProgress(String),
+    UpdateReadyToRelaunch,
     UpdateError(String),
+    TypingState {
+        room_id: String,
+        user_id: String,
+        username: String,
+        display_name: String,
+        custom_nick: Option<String>,
+        external_username: Option<String>,
+        is_typing: bool,
+    },
     VersionUnsupported,
     Notice(String),
     Error(String),
@@ -262,6 +282,7 @@ async fn network_loop(
                     if let Ok(hello) = encode_client_packet(&ClientPacket::Hello {
                         protocol_version: PROTOCOL_VERSION,
                         client_hash: Some(client_build_code()),
+                        client_version: Some(CURRENT_VERSION.to_string()),
                         access_token: token.clone(),
                         hwid_hash: st.hwid_hash.clone(),
                         game_user_id: st.game_user_id.clone(),
@@ -279,6 +300,8 @@ async fn network_loop(
 
                     let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
                     ping_interval.tick().await;
+                    let mut upd_interval = tokio::time::interval(Duration::from_secs(1800));
+                    upd_interval.tick().await;
 
                     loop {
                         tokio::select! {
@@ -302,6 +325,19 @@ async fn network_loop(
                                         break;
                                     }
                                 }
+                            }
+                            _ = upd_interval.tick() => {
+                                let http_upd = http.clone();
+                                let api_upd = api_base.clone();
+                                let evt_upd = evt_tx.clone();
+                                let ctx_upd = ctx.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(Some(m)) =
+                                        check_latest_manifest_with_github_fallback(&http_upd, &api_upd).await
+                                    {
+                                        emit(&evt_upd, &ctx_upd, NetEvent::UpdateAvailable(m));
+                                    }
+                                });
                             }
                             msg = read.next() => {
                                 match msg {
@@ -355,6 +391,41 @@ async fn network_loop(
                                                 }
                                                 ServerPacket::ReportSubmitted { .. } => {
                                                     emit(&evt_tx, &ctx, NetEvent::Notice("Жалоба отправлена модератору".to_string()));
+                                                }
+                                                ServerPacket::TypingState {
+                                                    room_id,
+                                                    user_id,
+                                                    username,
+                                                    display_name,
+                                                    custom_nick,
+                                                    external_username,
+                                                    is_typing,
+                                                } => {
+                                                    emit(
+                                                        &evt_tx,
+                                                        &ctx,
+                                                        NetEvent::TypingState {
+                                                            room_id,
+                                                            user_id,
+                                                            username,
+                                                            display_name,
+                                                            custom_nick,
+                                                            external_username,
+                                                            is_typing,
+                                                        },
+                                                    );
+                                                }
+                                                ServerPacket::UpdateAvailable { manifest } => {
+                                                    let newer = match (
+                                                        semver::Version::parse(CURRENT_VERSION),
+                                                        semver::Version::parse(manifest.version.trim()),
+                                                    ) {
+                                                        (Ok(cur), Ok(rem)) => rem > cur,
+                                                        _ => false,
+                                                    };
+                                                    if newer {
+                                                        emit(&evt_tx, &ctx, NetEvent::UpdateAvailable(manifest));
+                                                    }
                                                 }
                                                 ServerPacket::Error { code, message } => {
                                                     if code == "unauthorized" {
@@ -631,6 +702,27 @@ async fn handle_cmd(
                 let _ = ws_out_tx.send(bytes);
             }
         }
+        NetCommand::SendTyping { room_id, is_typing } => {
+            if let Ok(bytes) = encode_client_packet(&ClientPacket::Typing { room_id, is_typing }) {
+                let _ = ws_out_tx.send(bytes);
+            }
+        }
+        NetCommand::SendDiagnostic {
+            reason,
+            game_user_id,
+            game_username,
+            log_excerpt,
+        } => {
+            if let Ok(bytes) = encode_client_packet(&ClientPacket::ClientDiagnostic {
+                reason,
+                game_user_id,
+                game_username,
+                client_version: Some(CURRENT_VERSION.to_string()),
+                log_excerpt,
+            }) {
+                let _ = ws_out_tx.send(bytes);
+            }
+        }
         NetCommand::FetchReports => {
             let Some(tok) = st.access_token.as_ref() else {
                 return;
@@ -717,7 +809,11 @@ async fn handle_cmd(
                             NetEvent::UpdateProgress("Установка и перезапуск...".to_string()),
                         );
                         match apply_self_update_and_relaunch(&bytes) {
-                            Ok(()) => std::process::exit(0),
+                            Ok(()) => {
+                                emit(&evt_upd, &ctx_upd, NetEvent::UpdateReadyToRelaunch);
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                std::process::exit(0);
+                            }
                             Err(e) => emit(&evt_upd, &ctx_upd, NetEvent::UpdateError(e)),
                         }
                     }

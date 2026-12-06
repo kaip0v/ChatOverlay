@@ -14,10 +14,53 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
+use chatoverlay_shared::{encode_server_packet, ServerPacket, UpdateManifest};
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
+
+async fn watch_release_manifest_loop(state: AppState) {
+    let manifest_path = state.config.releases_dir.join("latest.json");
+    let mut last_sig: Option<(Option<std::time::SystemTime>, u64)> = None;
+    let mut first_load = true;
+
+    loop {
+        if let Ok(meta) = tokio::fs::metadata(&manifest_path).await {
+            let sig = (meta.modified().ok(), meta.len());
+            if last_sig.as_ref() != Some(&sig) {
+                last_sig = Some(sig);
+                if let Ok(raw) = tokio::fs::read_to_string(&manifest_path).await {
+                    if let Ok(manifest) = serde_json::from_str::<UpdateManifest>(&raw) {
+                        let changed = {
+                            let mut guard = state.latest_manifest.write().await;
+                            let prev = guard.as_ref().map(|m| (m.version.clone(), m.sha256.clone()));
+                            let next = Some((manifest.version.clone(), manifest.sha256.clone()));
+                            let diff = prev != next;
+                            *guard = Some(manifest.clone());
+                            diff
+                        };
+                        if changed && !first_load {
+                            tracing::info!(
+                                version = %manifest.version,
+                                "Detected new release manifest; notifying connected clients"
+                            );
+                            if let Ok(bytes) = encode_server_packet(&ServerPacket::UpdateAvailable {
+                                manifest,
+                            }) {
+                                state.hub.broadcast_to_all_online(Arc::new(bytes)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        first_load = false;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
 
 async fn security_headers_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
     let mut resp = next.run(req).await;
@@ -49,6 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = db::init_pool(&config.database_url).await?;
     let bind_addr = config.bind_addr.clone();
     let state = AppState::new(pool, config);
+    tokio::spawn(watch_release_manifest_loop(state.clone()));
 
     let app = Router::new()
         .merge(routes::api_router())

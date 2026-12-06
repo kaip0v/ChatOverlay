@@ -4,8 +4,9 @@ use crate::auth::{
 };
 use crate::db::{
     authorize_room_access, check_global_ban, create_report, fetch_user_summary_with_admin,
-    record_telemetry_and_check_anomalies, sanitize_unverified_display_name, set_user_active_badge,
-    set_user_hide_verification, touch_user_last_seen, update_auto_display_name, TelemetryInput,
+    insert_player_diagnostic, record_telemetry_and_check_anomalies,
+    sanitize_unverified_display_name, set_user_active_badge, set_user_hide_verification,
+    touch_user_last_seen, update_auto_display_name, PlayerDiagnosticInput, TelemetryInput,
 };
 use crate::state::{scoped_room_key, AdminLiveEvent, AppState};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -164,6 +165,7 @@ async fn handle_socket(
             ClientPacket::Hello {
                 protocol_version,
                 client_hash,
+                client_version,
                 access_token,
                 hwid_hash,
                 game_user_id,
@@ -247,8 +249,8 @@ async fn handle_socket(
                 )
                 .await;
                 let (effective_ext, alerts_changed) = match outcome {
-                    Ok(o) => (o.allowed_ext_id.or(clean_ext_id), o.alerts_changed),
-                    Err(_) => (clean_ext_id, false),
+                    Ok(o) => (o.allowed_ext_id.or_else(|| clean_ext_id.clone()), o.alerts_changed),
+                    Err(_) => (clean_ext_id.clone(), false),
                 };
                 if alerts_changed {
                     state.emit_admin_event(AdminLiveEvent::AlertsChanged);
@@ -275,6 +277,20 @@ async fn handle_socket(
                                 is_online: true,
                             });
                         }
+                        let user_is_player_placeholder = user.username.to_ascii_lowercase().starts_with("player_")
+                            || user.username.eq_ignore_ascii_case("player")
+                            || user.display_name.eq_ignore_ascii_case("player");
+                        if user_is_player_placeholder {
+                            tracing::warn!(
+                                user_id = %user.id,
+                                username = %user.username,
+                                display_name = %user.display_name,
+                                game_user_id = ?clean_ext_id,
+                                game_username = ?clean_ext_name,
+                                client_version = ?client_version,
+                                "WS Hello authenticated user with player placeholder name"
+                            );
+                        }
                         identity = Some(ConnIdentity {
                             conn_id,
                             user_id: uid,
@@ -293,6 +309,18 @@ async fn handle_socket(
                             },
                         )
                         .await;
+                        if let Some(manifest) = state.latest_manifest.read().await.clone() {
+                            let should_notify = match (
+                                client_version.as_deref().and_then(|v| semver::Version::parse(v.trim()).ok()),
+                                semver::Version::parse(manifest.version.trim()).ok(),
+                            ) {
+                                (Some(cur), Some(rem)) => rem > cur,
+                                _ => false,
+                            };
+                            if should_notify {
+                                let _ = send_packet(&out_tx, &ServerPacket::UpdateAvailable { manifest }).await;
+                            }
+                        }
                     }
                     _ => {
                         let _ = send_error(&out_tx, "unauthorized", "User not found").await;
@@ -568,6 +596,12 @@ async fn handle_socket(
                         }) {
                             state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
                         }
+                        if room_id.starts_with("inst:") {
+                            state.emit_admin_event(AdminLiveEvent::PresenceChanged {
+                                user_id: id.user_id.clone(),
+                                is_online: true,
+                            });
+                        }
                     }
                 }
             }
@@ -585,9 +619,15 @@ async fn handle_socket(
                             if let Some(uid) = left_uid {
                                 if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberLeft {
                                     room_id: room_id.clone(),
-                                    user_id: uid,
+                                    user_id: uid.clone(),
                                 }) {
                                     state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                                }
+                                if room_id.starts_with("inst:") {
+                                    state.emit_admin_event(AdminLiveEvent::PresenceChanged {
+                                        user_id: uid,
+                                        is_online: true,
+                                    });
                                 }
                             }
                         }
@@ -763,6 +803,81 @@ async fn handle_socket(
                         let _ = send_error(&out_tx, "internal_error", "Не удалось отправить жалобу").await;
                     }
                 }
+            }
+            ClientPacket::Typing { room_id, is_typing } => {
+                let Some(ref id) = identity else {
+                    continue;
+                };
+                if !validate_room_id(&room_id) || !room_tasks.contains_key(&room_id) {
+                    continue;
+                }
+                if state
+                    .typing_limiter
+                    .check(&format!("typ:{}", id.user_id))
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                if let Ok(Some((user, _))) =
+                    fetch_user_summary_with_admin(&state.pool, &state.config, &id.user_id, None)
+                        .await
+                {
+                    let hub_key = scoped_room_key(&id.version_tag, &room_id);
+                    if let Ok(bytes) = encode_server_packet(&ServerPacket::TypingState {
+                        room_id,
+                        user_id: user.id,
+                        username: user.username,
+                        display_name: user.display_name,
+                        custom_nick: user.custom_nick,
+                        external_username: user.external_username,
+                        is_typing,
+                    }) {
+                        state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                    }
+                }
+            }
+            ClientPacket::ClientDiagnostic {
+                reason,
+                game_user_id,
+                game_username,
+                client_version,
+                log_excerpt,
+            } => {
+                let Some(ref id) = identity else {
+                    continue;
+                };
+                if state
+                    .report_limiter
+                    .check(&format!("diag:{}", id.user_id))
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                tracing::warn!(
+                    user_id = %id.user_id,
+                    username = %id.username,
+                    reason = %reason,
+                    game_user_id = ?game_user_id,
+                    game_username = ?game_username,
+                    client_version = ?client_version,
+                    "Received client player diagnostic log"
+                );
+                insert_player_diagnostic(
+                    &state.pool,
+                    PlayerDiagnosticInput {
+                        user_id: Some(&id.user_id),
+                        reason: &reason,
+                        username: Some(&id.username),
+                        display_name: None,
+                        game_user_id: game_user_id.as_deref(),
+                        game_username: game_username.as_deref(),
+                        client_version: client_version.as_deref(),
+                        log_excerpt: Some(&log_excerpt),
+                    },
+                )
+                .await;
             }
         }
     }

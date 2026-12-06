@@ -381,6 +381,32 @@ def test_multi_bot_sync_dm_badges_security_and_admin(tmp_path):
                     alerts = await resp.json()
                     assert any(a["alert_type"] == "verified_claim_attempt" for a in alerts)
 
+                # 5b) Typing indicator broadcast + online sort (in_game 🟢 vs overlay-only 🟠 vs offline)
+                await ws_a.send_bytes(msgspec.msgpack.encode({
+                    "op": "TYPING",
+                    "d": {"room_id": room, "is_typing": True},
+                }))
+                typing_pkt = await ws_recv_until(ws_b, lambda p: p.get("op") == "TYPING_STATE")
+                assert typing_pkt["d"]["user_id"] == alice_id
+                assert typing_pkt["d"]["is_typing"] is True
+
+                await ws_b.send_bytes(msgspec.msgpack.encode({"op": "UNSUBSCRIBE_ROOM", "d": {"room_id": room}}))
+                await ws_recv_until(ws_b, lambda p: p.get("op") == "UNSUBSCRIBED")
+
+                async with session.get(f"{base_url}/api/admin/users?sort=online") as resp:
+                    assert resp.status == 200
+                    users_page = await resp.json()
+                    by_id = {u["id"]: u for u in users_page["items"]}
+                    assert by_id[alice_id]["in_game"] is True
+                    assert by_id[alice_id]["is_online"] is True
+                    assert by_id[bob_id]["is_online"] is True
+                    assert by_id[bob_id]["in_game"] is False
+                    ordered_ids = [u["id"] for u in users_page["items"]]
+                    assert ordered_ids.index(alice_id) < ordered_ids.index(bob_id)
+
+                await ws_b.send_bytes(msgspec.msgpack.encode({"op": "SUBSCRIBE_ROOM", "d": {"room_id": room}}))
+                await ws_recv_until(ws_b, lambda p: p.get("op") == "ROOM_HISTORY")
+
                 # 6) Report & Ban Charlie -> Charlie is immediately kicked over WS
                 await ws_c.send_bytes(msgspec.msgpack.encode({
                     "op": "SEND_MESSAGE",

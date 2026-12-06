@@ -5,9 +5,9 @@ use crate::auth::{
 use crate::db::{
     apply_global_ban, approve_security_alert, block_device_from_alert, dismiss_report,
     fetch_user_detail, grant_badge, grant_verification, ignore_security_alert, list_active_bans,
-    list_open_reports, list_open_security_alerts, list_user_ids_for_target, list_users_paginated,
-    revoke_badge, revoke_global_ban, revoke_verification, set_user_custom_tags,
-    set_user_role_color, ActiveBanRow,
+    list_open_reports, list_open_security_alerts, list_player_diagnostics,
+    list_user_ids_for_target, list_users_paginated, revoke_badge, revoke_global_ban,
+    revoke_verification, set_user_custom_tags, set_user_role_color, ActiveBanRow,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState, KickSignal};
@@ -20,8 +20,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chatoverlay_shared::{
     encode_server_packet, AdminBadgeRequest, AdminBanRequest, AdminColorRequest,
-    AdminCustomTagsRequest, AdminReportView, AdminSecurityAlertView, AdminUserDetailView,
-    AdminUsersPage, AdminVerifyRequest, ServerPacket,
+    AdminCustomTagsRequest, AdminPlayerDiagnosticView, AdminReportView, AdminSecurityAlertView,
+    AdminUserDetailView, AdminUsersPage, AdminVerifyRequest, ServerPacket,
 };
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -235,7 +235,7 @@ pub async fn search_users(
     _admin: AdminUser,
     Query(query): Query<LookupQuery>,
 ) -> Result<Json<AdminUsersPage>, AppError> {
-    let online_ids = state.hub.online_user_ids().await;
+    let (online_ids, in_game_ids) = state.hub.online_presence().await;
     let page = list_users_paginated(
         &state.pool,
         query.q.as_deref().unwrap_or(""),
@@ -243,6 +243,7 @@ pub async fn search_users(
         query.page.unwrap_or(1),
         query.limit.unwrap_or(100),
         &online_ids,
+        &in_game_ids,
     )
     .await?;
     Ok(Json(page))
@@ -403,11 +404,19 @@ pub async fn get_user_detail_handler(
     Query(query): Query<LookupQuery>,
 ) -> Result<Json<AdminUserDetailView>, AppError> {
     let q = query.q.as_deref().unwrap_or("").trim();
-    let online_ids = state.hub.online_user_ids().await;
-    let detail = fetch_user_detail(&state.pool, &state.config, q, &online_ids)
+    let (online_ids, in_game_ids) = state.hub.online_presence().await;
+    let detail = fetch_user_detail(&state.pool, &state.config, q, &online_ids, &in_game_ids)
         .await?
         .ok_or_else(|| AppError::NotFound("Пользователь не найден".to_string()))?;
     Ok(Json(detail))
+}
+
+pub async fn get_diagnostics_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> Result<Json<Vec<AdminPlayerDiagnosticView>>, AppError> {
+    let rows = list_player_diagnostics(&state.pool, 100).await?;
+    Ok(Json(rows))
 }
 
 pub async fn grant_badge_handler(

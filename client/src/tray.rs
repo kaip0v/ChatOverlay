@@ -63,6 +63,15 @@ mod platform {
             self.rx.try_recv().ok()
         }
 
+        pub fn cleanup_now(&self) {
+            let raw = self.tray_hwnd_raw.load(Ordering::SeqCst);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+
         #[cfg(test)]
         pub fn mock() -> Self {
             let (_tx, rx) = mpsc::channel();

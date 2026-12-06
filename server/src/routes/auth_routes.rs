@@ -4,9 +4,9 @@ use crate::auth::{
     verify_password, AuthUser,
 };
 use crate::db::{
-    check_global_ban, fetch_user_summary, fetch_user_summary_with_admin,
+    check_global_ban, fetch_user_summary, fetch_user_summary_with_admin, insert_player_diagnostic,
     record_telemetry_and_check_anomalies, sanitize_unverified_display_name,
-    update_auto_display_name, TelemetryInput,
+    update_auto_display_name, PlayerDiagnosticInput, TelemetryInput,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState};
@@ -329,18 +329,33 @@ pub async fn auto_auth(
             .as_deref()
             .filter(|s| validate_username(s) && !state.config.is_admin_username(s))
             .map(str::to_string);
-        let candidate_taken = if let Some(ref uname) = base_username {
-            sqlx::query("SELECT 1 FROM users WHERE username = ?1")
+        let mut diag_reason: Option<&'static str> = None;
+        let username = if let Some(ref uname) = base_username {
+            let taken = sqlx::query("SELECT 1 FROM users WHERE LOWER(username) = LOWER(?1)")
                 .bind(uname)
                 .fetch_optional(&state.pool)
                 .await?
-                .is_some()
+                .is_some();
+            if !taken {
+                uname.clone()
+            } else {
+                diag_reason = Some("username_taken_suffixed");
+                let prefix19: String = uname.chars().take(19).collect();
+                let alt1 = format!("{prefix19}_{}", &short_id[..4]);
+                let alt1_taken = sqlx::query("SELECT 1 FROM users WHERE LOWER(username) = LOWER(?1)")
+                    .bind(&alt1)
+                    .fetch_optional(&state.pool)
+                    .await?
+                    .is_some();
+                if !alt1_taken {
+                    alt1
+                } else {
+                    let prefix14: String = uname.chars().take(14).collect();
+                    format!("{prefix14}_{}", &short_id[..8])
+                }
+            }
         } else {
-            true
-        };
-        let username = if !candidate_taken {
-            base_username.unwrap()
-        } else {
+            diag_reason = Some("missing_or_invalid_game_username");
             format!("player_{}", &short_id[..10])
         };
 
@@ -351,8 +366,50 @@ pub async fn auto_auth(
             clean_display_name.as_deref(),
         )
         .await?;
-        let display_name = safe_dn.unwrap_or_else(|| "Player".to_string());
+        let display_name = safe_dn
+            .or_else(|| clean_ext_name.clone())
+            .unwrap_or_else(|| {
+                if diag_reason.is_none() {
+                    diag_reason = Some("missing_display_name");
+                }
+                "Player".to_string()
+            });
         let now_ms = chrono::Utc::now().timestamp_millis();
+
+        if diag_reason.is_some()
+            || username.to_ascii_lowercase().starts_with("player_")
+            || username.eq_ignore_ascii_case("player")
+            || display_name.eq_ignore_ascii_case("player")
+        {
+            let reason = diag_reason.unwrap_or("player_literal_detected");
+            tracing::warn!(
+                user_id = %uid,
+                reason,
+                username = %username,
+                display_name = %display_name,
+                game_user_id = ?clean_ext_id,
+                game_username = ?clean_ext_name,
+                raw_display_name = ?req.display_name,
+                "AutoAuth created account with fallback/collision diagnostics"
+            );
+            insert_player_diagnostic(
+                &state.pool,
+                PlayerDiagnosticInput {
+                    user_id: Some(&uid),
+                    reason,
+                    username: Some(&username),
+                    display_name: Some(&display_name),
+                    game_user_id: clean_ext_id.as_deref(),
+                    game_username: clean_ext_name.as_deref(),
+                    client_version: None,
+                    log_excerpt: Some(&format!(
+                        "auto_auth: req.game_user_id={:?}, req.game_username={:?}, req.display_name={:?}",
+                        req.game_user_id, req.game_username, req.display_name
+                    )),
+                },
+            )
+            .await;
+        }
 
         sqlx::query(
             r#"

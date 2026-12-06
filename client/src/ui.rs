@@ -1,4 +1,6 @@
-use crate::config::{load_or_create_device_key, load_refresh_token_for, AppConfig};
+use crate::config::{
+    load_or_create_device_key, load_refresh_token_for, set_windows_autostart, AppConfig,
+};
 use crate::emoji::{active_emoji_query, EmojiRegistry, TextOrEmoji};
 use crate::game_adapter::GameLogAdapter;
 use crate::hwid::compute_hwid_hash;
@@ -109,6 +111,39 @@ struct ReportDraft {
     custom_reason: String,
 }
 
+#[derive(Debug, Clone)]
+struct TypingPeer {
+    username: String,
+    display_name: String,
+    custom_nick: Option<String>,
+    external_username: Option<String>,
+    expires_at: Instant,
+}
+
+impl TypingPeer {
+    fn display_nick(&self, show_username: bool) -> &str {
+        if let Some(ref cn) = self.custom_nick {
+            let t = cn.trim();
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        if show_username {
+            if let Some(ref ext) = self.external_username {
+                let t = ext.trim();
+                if !t.is_empty() {
+                    return t;
+                }
+            }
+        }
+        if !self.display_name.trim().is_empty() {
+            &self.display_name
+        } else {
+            &self.username
+        }
+    }
+}
+
 enum RowAction {
     OpenDm(UserSummary),
     OpenContextMenu(Pos2, ChatMessage),
@@ -188,6 +223,10 @@ pub struct ChatOverlayApp {
     update_status_note: Option<String>,
     version_unsupported: bool,
     server_unreachable: bool,
+    typing_peers: HashMap<String, HashMap<String, TypingPeer>>,
+    last_typing_sent: Option<(String, bool, Instant)>,
+    diagnostic_sent: bool,
+    pending_relaunch_close: bool,
 }
 
 struct E2eVisualDriver {
@@ -276,6 +315,9 @@ impl ChatOverlayApp {
         cc.egui_ctx.set_visuals(visuals);
 
         let config = AppConfig::load();
+        if config.autostart_windows {
+            let _ = set_windows_autostart(true);
+        }
         let hwid_hash = compute_hwid_hash();
         let device_key = load_or_create_device_key();
         let game_logs = GameLogAdapter::new();
@@ -400,6 +442,10 @@ impl ChatOverlayApp {
             update_status_note: None,
             version_unsupported: false,
             server_unreachable: false,
+            typing_peers: HashMap::new(),
+            last_typing_sent: None,
+            diagnostic_sent: false,
+            pending_relaunch_close: false,
         }
     }
 
@@ -457,7 +503,7 @@ impl ChatOverlayApp {
     }
 
     fn sync_game_session(&mut self) {
-        if self.last_log_poll.elapsed() < Duration::from_millis(450) {
+        if self.last_log_poll.elapsed() < Duration::from_millis(200) {
             return;
         }
         self.last_log_poll = Instant::now();
@@ -555,6 +601,7 @@ impl ChatOverlayApp {
         if detected_room != self.active_room_id {
             if let Some(old_room) = self.active_room_id.take() {
                 tracing::info!(room_id = %old_room, "Unsubscribed from room");
+                self.typing_peers.remove(&old_room);
                 self.net
                     .send(NetCommand::UnsubscribeRoom { room_id: old_room });
             }
@@ -575,6 +622,86 @@ impl ChatOverlayApp {
                 self.active_room_id = Some(new_room);
             }
         }
+    }
+
+    fn sync_typing_outbound(&mut self) {
+        let is_typing_now = self.input_active
+            && !self.input_text.trim().is_empty()
+            && self.ws_connected
+            && self.current_user.is_some();
+        let target_room = if is_typing_now {
+            self.current_target_room_id()
+        } else {
+            None
+        };
+
+        match (target_room, self.last_typing_sent.clone()) {
+            (Some(rid), Some((prev_rid, true, sent_at))) if prev_rid == rid => {
+                if sent_at.elapsed() >= Duration::from_millis(2800) {
+                    self.net.send(NetCommand::SendTyping {
+                        room_id: rid.clone(),
+                        is_typing: true,
+                    });
+                    self.last_typing_sent = Some((rid, true, Instant::now()));
+                }
+            }
+            (Some(rid), prev) => {
+                if let Some((prev_rid, true, _)) = prev {
+                    if prev_rid != rid {
+                        self.net.send(NetCommand::SendTyping {
+                            room_id: prev_rid,
+                            is_typing: false,
+                        });
+                    }
+                }
+                self.net.send(NetCommand::SendTyping {
+                    room_id: rid.clone(),
+                    is_typing: true,
+                });
+                self.last_typing_sent = Some((rid, true, Instant::now()));
+            }
+            (None, Some((prev_rid, true, _))) => {
+                self.net.send(NetCommand::SendTyping {
+                    room_id: prev_rid,
+                    is_typing: false,
+                });
+                self.last_typing_sent = None;
+            }
+            (None, _) => {}
+        }
+    }
+
+    fn prune_expired_typing_peers(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut earliest: Option<Instant> = None;
+        self.typing_peers.retain(|_, map| {
+            map.retain(|_, peer| peer.expires_at > now);
+            for peer in map.values() {
+                earliest = Some(match earliest {
+                    Some(prev) => prev.min(peer.expires_at),
+                    None => peer.expires_at,
+                });
+            }
+            !map.is_empty()
+        });
+        earliest.map(|t| t.saturating_duration_since(now))
+    }
+
+    fn active_typing_names_for_tab(&self) -> Vec<String> {
+        let Some(rid) = self.current_target_room_id() else {
+            return Vec::new();
+        };
+        let Some(map) = self.typing_peers.get(&rid) else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let mut names: Vec<String> = map
+            .values()
+            .filter(|p| p.expires_at > now)
+            .map(|p| p.display_nick(self.config.show_username).to_string())
+            .collect();
+        names.sort_by_key(|a| a.to_lowercase());
+        names
     }
 
     fn open_dm_with(&mut self, peer: &UserSummary) {
@@ -658,6 +785,19 @@ impl ChatOverlayApp {
                             });
                         }
                     }
+                    if !self.diagnostic_sent
+                        && (user.username.to_ascii_lowercase().starts_with("player_")
+                            || user.username.eq_ignore_ascii_case("player")
+                            || user.display_name.eq_ignore_ascii_case("player"))
+                    {
+                        self.diagnostic_sent = true;
+                        self.net.send(NetCommand::SendDiagnostic {
+                            reason: "client_observed_player_account".to_string(),
+                            game_user_id: self.game_logs.state.game_user_id.clone(),
+                            game_username: self.game_logs.state.game_username.clone(),
+                            log_excerpt: self.game_logs.build_sanitized_log_excerpt(),
+                        });
+                    }
                     self.current_user = Some(user);
                     self.is_admin = is_admin;
                 }
@@ -676,6 +816,8 @@ impl ChatOverlayApp {
                     self.ws_connected = false;
                     self.room_online_users.clear();
                     self.room_members_synced = false;
+                    self.typing_peers.clear();
+                    self.last_typing_sent = None;
                 }
                 NetEvent::RoomHistory { room_id, messages } => {
                     tracing::info!(room_id = %room_id, count = messages.len(), "Received RoomHistory");
@@ -694,6 +836,9 @@ impl ChatOverlayApp {
                     }
                 }
                 NetEvent::MessageCreate { message } => {
+                    if let Some(map) = self.typing_peers.get_mut(&message.room_id) {
+                        map.remove(&message.author.id);
+                    }
                     let my_id = self
                         .current_user
                         .as_ref()
@@ -841,6 +986,9 @@ impl ChatOverlayApp {
                     }
                 }
                 NetEvent::RoomMemberLeft { room_id, user_id } => {
+                    if let Some(map) = self.typing_peers.get_mut(&room_id) {
+                        map.remove(&user_id);
+                    }
                     if self.active_room_id.as_deref() == Some(room_id.as_str()) {
                         self.room_online_users.remove(&user_id);
                     }
@@ -867,9 +1015,26 @@ impl ChatOverlayApp {
                     self.admin_reports = list;
                 }
                 NetEvent::UpdateAvailable(manifest) => {
+                    let is_new_ver = self
+                        .available_update
+                        .as_ref()
+                        .map(|m| m.version != manifest.version)
+                        .unwrap_or(true);
                     self.update_busy = false;
                     self.update_status_note = Some(format!("Доступна v{}", manifest.version));
-                    self.available_update = Some(manifest);
+                    if (manifest.mandatory || self.version_unsupported) && !self.update_busy {
+                        self.update_busy = true;
+                        self.available_update = Some(manifest.clone());
+                        self.net.send(NetCommand::InstallUpdate(manifest));
+                    } else {
+                        if is_new_ver {
+                            self.push_info_toast(format!(
+                                "Вышло обновление v{} — нажмите «Обновить»",
+                                manifest.version
+                            ));
+                        }
+                        self.available_update = Some(manifest);
+                    }
                 }
                 NetEvent::UpdateUpToDate => {
                     self.update_busy = false;
@@ -880,10 +1045,47 @@ impl ChatOverlayApp {
                     self.update_busy = true;
                     self.update_status_note = Some(msg);
                 }
+                NetEvent::UpdateReadyToRelaunch => {
+                    self.tray.cleanup_now();
+                    self.pending_relaunch_close = true;
+                }
                 NetEvent::UpdateError(err) => {
                     self.update_busy = false;
                     self.update_status_note = Some(err.clone());
                     self.push_toast(err, true);
+                }
+                NetEvent::TypingState {
+                    room_id,
+                    user_id,
+                    username,
+                    display_name,
+                    custom_nick,
+                    external_username,
+                    is_typing,
+                } => {
+                    let my_id = self
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.id.as_str())
+                        .unwrap_or("");
+                    if !my_id.is_empty() && user_id == my_id {
+                        continue;
+                    }
+                    if is_typing {
+                        let entry = self.typing_peers.entry(room_id).or_default();
+                        entry.insert(
+                            user_id,
+                            TypingPeer {
+                                username,
+                                display_name,
+                                custom_nick,
+                                external_username,
+                                expires_at: Instant::now() + Duration::from_secs(6),
+                            },
+                        );
+                    } else if let Some(map) = self.typing_peers.get_mut(&room_id) {
+                        map.remove(&user_id);
+                    }
                 }
                 NetEvent::VersionUnsupported => {
                     self.version_unsupported = true;
@@ -1327,9 +1529,17 @@ impl ChatOverlayApp {
             }
         }
 
+        if self.pending_relaunch_close {
+            self.pending_relaunch_close = false;
+            self.tray.cleanup_now();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         self.process_tray_actions();
         self.process_net_events();
         self.sync_game_session();
+        self.sync_typing_outbound();
+        let typing_next_expiry = self.prune_expired_typing_peers();
         self.win32
             .sync_watch_settings(&self.config.target_process_name, self.config.only_when_game_active);
         self.step_e2e_visual_driver(ctx);
@@ -2176,6 +2386,72 @@ impl ChatOverlayApp {
                                 }
                             }
 
+                            // Typing indicator overlaid at the bottom of the feed with a bottom-up curtain gradient
+                            let typing_names = if self.config.show_typing_indicator {
+                                self.active_typing_names_for_tab()
+                            } else {
+                                Vec::new()
+                            };
+                            if !typing_names.is_empty() {
+                                let typ_font = semibold_font(11.5 * scale);
+                                let typ_label = format_typing_indicator_label(
+                                    ctx,
+                                    &typing_names,
+                                    &typ_font,
+                                    (chat_width - 36.0 * scale).max(80.0),
+                                );
+                                let typ_origin = feed_rect.left_bottom() + Vec2::new(10.0 * scale, -7.0 * scale);
+                                let typ_area = egui::Area::new(egui::Id::new("overlay_typing_indicator"))
+                                    .pivot(egui::Align2::LEFT_BOTTOM)
+                                    .fixed_pos(typ_origin)
+                                    .order(egui::Order::Foreground)
+                                    .interactable(false)
+                                    .show(ctx, |ui| {
+                                        egui::Frame::NONE
+                                            .fill(Color32::from_rgba_unmultiplied(12, 13, 18, 195))
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(btn_rounding)
+                                            .inner_margin(Margin::symmetric(
+                                                (8.0 * scale).round() as i8,
+                                                (3.0 * scale).round() as i8,
+                                            ))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(typ_label)
+                                                        .font(typ_font)
+                                                        .color(Color32::from_rgb(0xE8, 0xEC, 0xF5)),
+                                                );
+                                            });
+                                    });
+                                let typ_rect = typ_area.response.rect;
+                                let solid_y = (typ_rect.top() - 4.0 * scale).max(feed_rect.top());
+                                let fade_y = (solid_y - 22.0 * scale).max(feed_rect.top());
+                                let solid_col = Color32::from_rgba_unmultiplied(14, 15, 20, 232);
+                                let top_col = Color32::from_rgba_unmultiplied(14, 15, 20, 0);
+                                let mut mesh = egui::Mesh::default();
+                                if solid_y > fade_y {
+                                    let v0 = mesh.vertices.len() as u32;
+                                    mesh.colored_vertex(Pos2::new(feed_rect.left(), fade_y), top_col);
+                                    mesh.colored_vertex(Pos2::new(feed_rect.right(), fade_y), top_col);
+                                    mesh.colored_vertex(Pos2::new(feed_rect.right(), solid_y), solid_col);
+                                    mesh.colored_vertex(Pos2::new(feed_rect.left(), solid_y), solid_col);
+                                    mesh.add_triangle(v0, v0 + 1, v0 + 2);
+                                    mesh.add_triangle(v0, v0 + 2, v0 + 3);
+                                }
+                                let v1 = mesh.vertices.len() as u32;
+                                mesh.colored_vertex(Pos2::new(feed_rect.left(), solid_y), solid_col);
+                                mesh.colored_vertex(Pos2::new(feed_rect.right(), solid_y), solid_col);
+                                mesh.colored_vertex(feed_rect.right_bottom(), solid_col);
+                                mesh.colored_vertex(feed_rect.left_bottom(), solid_col);
+                                mesh.add_triangle(v1, v1 + 1, v1 + 2);
+                                mesh.add_triangle(v1, v1 + 2, v1 + 3);
+                                ctx.layer_painter(egui::LayerId::new(
+                                    egui::Order::Middle,
+                                    egui::Id::new("typing_ind_grad"),
+                                ))
+                                .add(egui::Shape::mesh(mesh));
+                            }
+
                             if !is_actively_used {
                                 // Allow hovering anywhere over the chat feed or the 1-line input slot below it
                                 // to reveal the interactive chat & input bar without blocking idle clicks.
@@ -2867,19 +3143,65 @@ impl ChatOverlayApp {
                     .any(|s| matches!(s, NickColorSpec::Shimmer(_)))
                 })
                 .unwrap_or(false);
-        let active_ui = should_show
-            && (over_hover
-                || self.bg_fade > 0.005
-                || self.input_active
-                || self.modal != ModalPanel::None
-                || self.toast.is_some()
-                || self.context_menu.is_some()
-                || self.report_draft.is_some()
+        if should_show {
+            let fade_animating = !self.chat_collapsed
+                && self.modal == ModalPanel::None
+                && self.e2e_driver.is_none()
+                && ((self.bg_fade > 0.005 && self.bg_fade < 0.995)
+                    || self
+                        .last_interactive_at
+                        .map(|t| t.elapsed().as_secs_f32() >= 3.0 && t.elapsed().as_secs_f32() < 3.35)
+                        .unwrap_or(false));
+            let need_anim_fps = fade_animating
                 || has_pulse
-                || has_shimmer_nick
+                || (has_shimmer_nick && !self.chat_collapsed && self.modal == ModalPanel::None)
                 || preview_shimmer
-                || self.e2e_driver.is_some());
-        ctx.request_repaint_after(Duration::from_millis(if active_ui { 20 } else { 150 }));
+                || self.e2e_driver.is_some();
+
+            let mut next_wake: Option<Duration> = if need_anim_fps {
+                Some(Duration::from_millis(33))
+            } else {
+                None
+            };
+
+            let mut schedule_min = |dur: Duration| {
+                next_wake = Some(match next_wake {
+                    Some(prev) => prev.min(dur),
+                    None => dur,
+                });
+            };
+
+            // Schedule a single exact wakeup when the 3.0s hover/input hold ends and fade-out begins
+            if !self.chat_collapsed
+                && self.modal == ModalPanel::None
+                && !self.input_active
+                && self.report_draft.is_none()
+                && self.context_menu.is_none()
+                && !self.last_pointer_over_hover
+            {
+                if let Some(t) = self.last_interactive_at {
+                    let elapsed = t.elapsed().as_secs_f32();
+                    if elapsed < 3.0 {
+                        schedule_min(Duration::from_secs_f32((3.0 - elapsed).max(0.03)));
+                    }
+                }
+            }
+
+            if let Some((_, _, until)) = self.toast {
+                let now = Instant::now();
+                if until > now {
+                    schedule_min(until - now + Duration::from_millis(10));
+                }
+            }
+
+            if let Some(dur) = typing_next_expiry {
+                schedule_min(dur + Duration::from_millis(20));
+            }
+
+            if let Some(dur) = next_wake {
+                ctx.request_repaint_after(dur);
+            }
+        }
     }
 }
 
@@ -2933,7 +3255,7 @@ impl ChatOverlayApp {
         let item_r = CornerRadius::same((5.0 * scale).round() as u8);
         let pad = (5.0 * scale).round() as i8;
         let menu_w = 224.0 * scale;
-        let est_h = if is_self { 155.0 * scale } else if self.is_admin { 255.0 * scale } else { 225.0 * scale };
+        let est_h = if is_self { 128.0 * scale } else if self.is_admin { 225.0 * scale } else { 195.0 * scale };
         let clamped_pos = Pos2::new(
             menu.pos.x.clamp(4.0, (viewport_size.x - menu_w - 14.0 * scale).max(4.0)),
             menu.pos.y.clamp(header_reserve_y, (viewport_size.y - est_h - 8.0 * scale).max(header_reserve_y)),
@@ -2941,6 +3263,7 @@ impl ChatOverlayApp {
 
         let mut close_menu = false;
         let mut opened_input_for_mention = false;
+        let time_sec = ctx.input(|i| i.time);
 
         let area_resp = egui::Area::new(egui::Id::new("msg_context_menu"))
             .fixed_pos(clamped_pos)
@@ -2962,56 +3285,169 @@ impl ChatOverlayApp {
                         ui.set_width(menu_w);
                         ui.spacing_mut().item_spacing.y = 2.0 * scale;
 
-                        // Header card with author identity
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 8))
+                        // Clickable header card with prefix/badge, nick, suffix/verified checkmark, and secondary handle/ID
+                        let header_id = ui.id().with("ctx_header_copy");
+                        let was_hovered = ui
+                            .ctx()
+                            .memory(|m| m.data.get_temp::<bool>(header_id).unwrap_or(false));
+                        let header_fill = Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            if was_hovered { 18 } else { 8 },
+                        );
+                        let header_frame = egui::Frame::NONE
+                            .fill(header_fill)
                             .corner_radius(item_r)
                             .inner_margin(Margin::symmetric((8.0 * scale).round() as i8, (6.0 * scale).round() as i8))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
+                                let author = &menu.message.author;
                                 let nick_spec = resolve_nick_spec(
-                                    menu.message.author.external_username.as_deref(),
-                                    &menu.message.author.username,
-                                    menu.message.author.role_color.as_deref(),
+                                    author.external_username.as_deref(),
+                                    &author.username,
+                                    author.role_color.as_deref(),
                                 );
                                 let header_font = semibold_font(12.5 * scale);
                                 let emoji_sz = 14.0 * scale;
+                                let badge_sz = 12.5 * scale;
                                 let (emoji_sp, emoji_sp_w) = badge_spacer_text(ui, &header_font, emoji_sz);
-                                let expanded_nick = self.emoji.replace_shortcodes_in_text(&shown_nick);
-                                let mut job = egui::text::LayoutJob::default();
-                                let mut cursor = 0usize;
-                                let mut emoji_pos = Vec::new();
-                                append_nickname_with_spec(
-                                    &mut job,
-                                    &expanded_nick,
-                                    "",
-                                    &header_font,
-                                    &nick_spec,
-                                    &self.emoji,
-                                    &emoji_sp,
-                                    ctx.input(|i| i.time),
-                                    false,
-                                    &mut cursor,
-                                    &mut emoji_pos,
-                                );
-                                let galley = ui.fonts(|f| f.layout_job(job));
-                                let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
-                                ui.painter().galley(rect.min, galley.clone(), Color32::TRANSPARENT);
-                                draw_galley_emojis(
-                                    ui.painter(),
-                                    rect.min,
-                                    &galley,
-                                    &self.emoji,
-                                    &emoji_pos,
-                                    emoji_sz,
-                                    emoji_sp_w,
-                                );
+
+                                let custom_prefix = author
+                                    .custom_prefix
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| self.emoji.replace_shortcodes_in_text(s));
+                                let custom_prefix_spec = resolve_tag_spec(author.custom_prefix_color.as_deref());
+                                let custom_suffix = author
+                                    .custom_suffix
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| self.emoji.replace_shortcodes_in_text(s));
+                                let custom_suffix_spec = resolve_tag_spec(author.custom_suffix_color.as_deref());
+                                let effective_badge = if custom_prefix.is_some() {
+                                    None
+                                } else {
+                                    author.active_badge.as_deref().filter(|b| *b != "verified")
+                                };
+                                let show_verified =
+                                    custom_suffix.is_none() && author.verified && !author.hide_verification;
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    if let Some(ref pref) = custom_prefix {
+                                        let mut job = egui::text::LayoutJob::default();
+                                        let mut cur = 0usize;
+                                        let mut ep = Vec::new();
+                                        append_nickname_with_spec(
+                                            &mut job,
+                                            pref,
+                                            " ",
+                                            &header_font,
+                                            &custom_prefix_spec,
+                                            &self.emoji,
+                                            &emoji_sp,
+                                            time_sec,
+                                            false,
+                                            &mut cur,
+                                            &mut ep,
+                                        );
+                                        let g = ui.fonts(|f| f.layout_job(job));
+                                        let (r, _) = ui.allocate_exact_size(g.size(), egui::Sense::hover());
+                                        ui.painter().galley(r.min, g.clone(), Color32::TRANSPARENT);
+                                        draw_galley_emojis(ui.painter(), r.min, &g, &self.emoji, &ep, emoji_sz, emoji_sp_w);
+                                    } else if let Some(badge_id) = effective_badge {
+                                        let (br, _) = ui.allocate_exact_size(Vec2::splat(badge_sz), egui::Sense::hover());
+                                        draw_badge_icon_at(ui.painter(), br.center(), badge_sz, badge_id);
+                                        ui.add_space(4.0 * scale);
+                                    }
+
+                                    let expanded_nick = self.emoji.replace_shortcodes_in_text(&shown_nick);
+                                    let mut job = egui::text::LayoutJob::default();
+                                    let mut cursor = 0usize;
+                                    let mut emoji_pos = Vec::new();
+                                    append_nickname_with_spec(
+                                        &mut job,
+                                        &expanded_nick,
+                                        "",
+                                        &header_font,
+                                        &nick_spec,
+                                        &self.emoji,
+                                        &emoji_sp,
+                                        time_sec,
+                                        false,
+                                        &mut cursor,
+                                        &mut emoji_pos,
+                                    );
+                                    let galley = ui.fonts(|f| f.layout_job(job));
+                                    let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+                                    ui.painter().galley(rect.min, galley.clone(), Color32::TRANSPARENT);
+                                    draw_galley_emojis(
+                                        ui.painter(),
+                                        rect.min,
+                                        &galley,
+                                        &self.emoji,
+                                        &emoji_pos,
+                                        emoji_sz,
+                                        emoji_sp_w,
+                                    );
+
+                                    if let Some(ref suf) = custom_suffix {
+                                        let mut sjob = egui::text::LayoutJob::default();
+                                        sjob.append(
+                                            " ",
+                                            0.0,
+                                            egui::TextFormat {
+                                                font_id: header_font.clone(),
+                                                color: Color32::TRANSPARENT,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        let mut scur = 1usize;
+                                        let mut sep = Vec::new();
+                                        append_nickname_with_spec(
+                                            &mut sjob,
+                                            suf,
+                                            "",
+                                            &header_font,
+                                            &custom_suffix_spec,
+                                            &self.emoji,
+                                            &emoji_sp,
+                                            time_sec,
+                                            false,
+                                            &mut scur,
+                                            &mut sep,
+                                        );
+                                        let sg = ui.fonts(|f| f.layout_job(sjob));
+                                        let (sr, _) = ui.allocate_exact_size(sg.size(), egui::Sense::hover());
+                                        ui.painter().galley(sr.min, sg.clone(), Color32::TRANSPARENT);
+                                        draw_galley_emojis(ui.painter(), sr.min, &sg, &self.emoji, &sep, emoji_sz, emoji_sp_w);
+                                    } else if show_verified {
+                                        ui.add_space(4.0 * scale);
+                                        let (vr, _) = ui.allocate_exact_size(Vec2::splat(badge_sz), egui::Sense::hover());
+                                        draw_badge_icon_at(ui.painter(), vr.center(), badge_sz, "verified");
+                                    }
+                                });
                                 ui.label(
                                     RichText::new(format!("@{secondary_handle} • ID: {ext_id}"))
                                         .size(10.5 * scale)
                                         .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
                                 );
                             });
+                        let header_resp = ui
+                            .interact(header_frame.response.rect, header_id, egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Нажмите, чтобы скопировать ник и ID");
+                        ui.ctx()
+                            .memory_mut(|m| m.data.insert_temp(header_id, header_resp.hovered()));
+                        if header_resp.clicked() {
+                            let label = format!("{shown_nick} (@{secondary_handle}, ID:{ext_id})");
+                            ctx.copy_text(label);
+                            self.push_toast("Ник и ID скопированы".to_string(), false);
+                            close_menu = true;
+                        }
 
                         ui.add_space(2.0 * scale);
 
@@ -3043,18 +3479,6 @@ impl ChatOverlayApp {
                         if ctx_menu_action(ui, CtxIcon::Copy, "Копировать сообщение", scale, item_r, false) {
                             ctx.copy_text(menu.message.text.clone());
                             self.push_toast("Сообщение скопировано".to_string(), false);
-                            close_menu = true;
-                        }
-
-                        if ctx_menu_action(ui, CtxIcon::Id, &format!("Копировать ник и ID ({ext_id})"), scale, item_r, false) {
-                            let label = format!(
-                                "{} (@{}, ID:{})",
-                                shown_nick,
-                                secondary_handle,
-                                ext_id
-                            );
-                            ctx.copy_text(label);
-                            self.push_toast("Ник и ID скопированы".to_string(), false);
                             close_menu = true;
                         }
 
@@ -3658,6 +4082,29 @@ impl ChatOverlayApp {
                                     .color(Color32::WHITE),
                             )
                             .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.show_typing_indicator,
+                                RichText::new("Показывать индикатор печати («печатает...»)")
+                                    .size(12.0 * scale)
+                                    .color(Color32::WHITE),
+                            )
+                            .changed();
+                        if ui
+                            .checkbox(
+                                &mut self.config.autostart_windows,
+                                RichText::new("Запускать вместе с Windows")
+                                    .size(12.0 * scale)
+                                    .color(Color32::WHITE),
+                            )
+                            .changed()
+                        {
+                            if let Err(err) = set_windows_autostart(self.config.autostart_windows) {
+                                tracing::warn!(error = %err, "Failed to update Windows autostart");
+                                self.push_toast("Не удалось изменить автозапуск Windows".to_string(), true);
+                            }
+                            changed = true;
+                        }
 
                         ui.add_space(4.0 * scale);
                         ui.horizontal(|ui| {
@@ -3957,7 +4404,6 @@ enum CtxIcon {
     Mention,
     Dm,
     Copy,
-    Id,
     Report,
     Shield,
 }
@@ -4026,13 +4472,6 @@ fn draw_ctx_icon(p: &egui::Painter, c: Pos2, scale: f32, icon: CtxIcon, color: C
             p.rect_filled(r1, CornerRadius::same(1), Color32::from_rgb(18, 20, 26));
             p.rect_stroke(r1, CornerRadius::same(1), st, egui::StrokeKind::Inside);
         }
-        CtxIcon::Id => {
-            let r = Rect::from_center_size(c, Vec2::new(11.5 * scale, 8.5 * scale));
-            p.rect_stroke(r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
-            p.circle_filled(Pos2::new(r.left() + 3.2 * scale, c.y), 1.4 * scale, color);
-            p.line_segment([Pos2::new(r.left() + 6.0 * scale, c.y - 1.3 * scale), Pos2::new(r.right() - 2.0 * scale, c.y - 1.3 * scale)], st);
-            p.line_segment([Pos2::new(r.left() + 6.0 * scale, c.y + 1.5 * scale), Pos2::new(r.right() - 3.0 * scale, c.y + 1.5 * scale)], st);
-        }
         CtxIcon::Report => {
             let x = c.x - 3.2 * scale;
             p.line_segment([Pos2::new(x, c.y - 5.2 * scale), Pos2::new(x, c.y + 5.2 * scale)], st);
@@ -4055,6 +4494,43 @@ fn draw_ctx_icon(p: &egui::Painter, c: Pos2, scale: f32, icon: CtxIcon, color: C
             ];
             p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
         }
+    }
+}
+
+fn format_typing_indicator_label(
+    ctx: &egui::Context,
+    names: &[String],
+    font: &FontId,
+    max_width: f32,
+) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    if names.len() == 1 {
+        let full = format!("{} печатает...", names[0]);
+        let w = ctx.fonts(|f| f.layout_no_wrap(full.clone(), font.clone(), Color32::WHITE).size().x);
+        if w <= max_width {
+            return full;
+        }
+        let mut short = String::new();
+        for ch in names[0].chars() {
+            let mut next = short.clone();
+            next.push(ch);
+            let cand = format!("{next}… печатает...");
+            let cw = ctx.fonts(|f| f.layout_no_wrap(cand, font.clone(), Color32::WHITE).size().x);
+            if cw > max_width && short.chars().count() >= 3 {
+                break;
+            }
+            short = next;
+        }
+        return format!("{short}… печатает...");
+    }
+    let joined = format!("{} печатают...", names.join(", "));
+    let w = ctx.fonts(|f| f.layout_no_wrap(joined.clone(), font.clone(), Color32::WHITE).size().x);
+    if w <= max_width {
+        joined
+    } else {
+        "Несколько печатают...".to_string()
     }
 }
 
@@ -5476,7 +5952,7 @@ mod tests {
             config: cfg,
             win32: OverlayWin32::mock(),
             tray: TrayHandle::mock(),
-            game_logs: GameLogAdapter::new(),
+            game_logs: GameLogAdapter::mock(),
             net,
             device_key: "test-device".into(),
             current_user: Some(test_user()),
@@ -5535,6 +6011,10 @@ mod tests {
             update_status_note: None,
             version_unsupported: false,
             server_unreachable: false,
+            typing_peers: HashMap::new(),
+            last_typing_sent: None,
+            diagnostic_sent: false,
+            pending_relaunch_close: false,
         };
         (app, cmd_rx)
     }
@@ -5618,7 +6098,12 @@ mod tests {
             }],
         );
         assert_eq!(app.input_text, "🥀");
-        assert!(cmd_rx.try_recv().is_err(), "picking emoji should not send message");
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            assert!(
+                !matches!(cmd, NetCommand::SendMessage { .. }),
+                "picking emoji should not send message: {cmd:?}"
+            );
+        }
         assert!(
             ctx.memory(|m| m.focused()).is_some(),
             "TextEdit must retain focus after picking emoji"
@@ -5655,9 +6140,14 @@ mod tests {
             }],
         );
 
-        let sent = cmd_rx
-            .try_recv()
-            .expect("Enter after returning to chat must send the message");
+        let mut sent = None;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, NetCommand::SendMessage { .. }) {
+                sent = Some(cmd);
+                break;
+            }
+        }
+        let sent = sent.expect("Enter after returning to chat must send the message");
         match sent {
             NetCommand::SendMessage { text, .. } => assert_eq!(text, "🥀 тест"),
             other => panic!("Unexpected command: {other:?}"),
@@ -5723,7 +6213,14 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        match cmd_rx.try_recv().expect("Enter after emoji click must send") {
+        let mut sent2 = None;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, NetCommand::SendMessage { .. }) {
+                sent2 = Some(cmd);
+                break;
+            }
+        }
+        match sent2.expect("Enter after emoji click must send") {
             NetCommand::SendMessage { text, .. } => assert_eq!(text, "🥀 ok"),
             other => panic!("Unexpected command: {other:?}"),
         }
@@ -5906,5 +6403,148 @@ mod tests {
         });
         step_frames(&ctx, &mut app, &mut t, 2, vec![]);
         assert!(app.room_online_users.contains("u_bob"));
+    }
+
+    #[test]
+    fn typing_indicator_formats_single_multiple_and_overflow_with_default_off() {
+        let def = AppConfig::default();
+        assert!(!def.show_typing_indicator);
+        assert!(!def.autostart_windows);
+
+        let ctx = egui::Context::default();
+        install_montserrat_fonts(&ctx);
+        let (mut app, _) = make_test_app(&ctx);
+        let mut t = 1.0_f64;
+        step_frames(&ctx, &mut app, &mut t, 1, vec![]);
+        let font = semibold_font(11.5);
+
+        let one = format_typing_indicator_label(&ctx, &["kaip0v".to_string()], &font, 360.0);
+        assert_eq!(one, "kaip0v печатает...");
+
+        let two = format_typing_indicator_label(
+            &ctx,
+            &["Alice".to_string(), "Bob".to_string()],
+            &font,
+            360.0,
+        );
+        assert_eq!(two, "Alice, Bob печатают...");
+
+        let overflow = format_typing_indicator_label(
+            &ctx,
+            &[
+                "VeryLongPlayerOne".to_string(),
+                "VeryLongPlayerTwo".to_string(),
+                "VeryLongPlayerThree".to_string(),
+            ],
+            &font,
+            180.0,
+        );
+        assert_eq!(overflow, "Несколько печатают...");
+
+        // Ensure typing indicator Area renders only when show_typing_indicator is enabled
+        app.typing_peers.insert(
+            "inst:1:1".into(),
+            HashMap::from([(
+                "u2".into(),
+                TypingPeer {
+                    username: "bob".into(),
+                    display_name: "Bob".into(),
+                    custom_nick: None,
+                    external_username: Some("bob".into()),
+                    expires_at: Instant::now() + Duration::from_secs(5),
+                },
+            )]),
+        );
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert!(ctx
+            .memory(|m| m.area_rect(egui::Id::new("overlay_typing_indicator")))
+            .is_none());
+
+        app.config.show_typing_indicator = true;
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert!(ctx
+            .memory(|m| m.area_rect(egui::Id::new("overlay_typing_indicator")))
+            .is_some());
+    }
+
+    #[test]
+    fn context_menu_header_click_copies_nick_and_id_and_bottom_item_removed() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = make_test_app(&ctx);
+        let mut t = 1.0_f64;
+
+        let msg = ChatMessage {
+            id: "m_ctx".into(),
+            room_id: "inst:1:1".into(),
+            author: UserSummary {
+                id: "u2".into(),
+                username: "kaip0v".into(),
+                display_name: "kaip0v".into(),
+                verified: true,
+                hide_verification: false,
+                active_badge: Some("developer".into()),
+                badges: vec![],
+                role_color: None,
+                role_name: None,
+                external_user_id: Some("847679495".into()),
+                external_username: Some("kaip0v".into()),
+                custom_prefix: Some("[DEV]".into()),
+                custom_prefix_color: Some("#64B5F6".into()),
+                custom_nick: None,
+                custom_suffix: Some("[VIP]".into()),
+                custom_suffix_color: Some("#FFD166".into()),
+            },
+            text: "Test message".into(),
+            kind: MessageKind::Normal,
+            created_at: 1,
+        };
+        app.context_menu = Some(MessageContextMenu {
+            pos: Pos2::new(60.0, 100.0),
+            message: msg,
+        });
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+
+        let menu_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("msg_context_menu")))
+            .expect("context menu should render");
+
+        // Click the top header card (~24px below menu top)
+        let header_pt = Pos2::new(menu_rect.center().x, menu_rect.top() + 24.0);
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            1,
+            vec![
+                egui::Event::PointerMoved(header_pt),
+                egui::Event::PointerButton {
+                    pos: header_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            1,
+            vec![
+                egui::Event::PointerMoved(header_pt),
+                egui::Event::PointerButton {
+                    pos: header_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert!(app.context_menu.is_none(), "header click should copy and close menu");
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _, _)| m.as_str()),
+            Some("Ник и ID скопированы")
+        );
     }
 }

@@ -65,6 +65,21 @@ impl GameLogAdapter {
         adapter
     }
 
+    #[cfg(test)]
+    pub fn mock() -> Self {
+        Self {
+            logs_dir: None,
+            app_storage_path: None,
+            current_file: None,
+            offset: 0,
+            partial_line: String::new(),
+            last_app_storage_check: None,
+            app_storage_mtime: None,
+            app_storage_user_id: None,
+            state: GameSessionState::default(),
+        }
+    }
+
     pub fn refresh_app_storage(&mut self, force: bool) -> bool {
         let Some(ref path) = self.app_storage_path else {
             return false;
@@ -202,8 +217,7 @@ impl GameLogAdapter {
                 if parse_log_line(&line, &mut self.state) {
                     // `rbxuid=` in Roblox startup logs can carry a stale tracker cookie from a previous login;
                     // keep `appStorage.json`'s active UserId authoritative when `rbxuid=` disagrees.
-                    if line.contains("rbxuid=")
-                        && !line.contains("userid:")
+                    if (line.contains("rbxuid=") && !line.contains("userid:"))
                         && self.app_storage_user_id.is_some()
                     {
                         self.state.game_user_id = self.app_storage_user_id.clone();
@@ -211,12 +225,63 @@ impl GameLogAdapter {
                             changed = true;
                         }
                     } else {
+                        if line.contains("userid:") && self.state.game_user_id != self.app_storage_user_id {
+                            let _ = self.refresh_app_storage(true);
+                        }
                         changed = true;
                     }
                 }
             }
         }
         changed
+    }
+
+    pub fn build_sanitized_log_excerpt(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "app_storage_uid={:?} state_uid={:?} state_user={:?} state_dn={:?}\n",
+            self.app_storage_user_id,
+            self.state.game_user_id,
+            self.state.game_username,
+            self.state.game_display_name
+        ));
+        if let Some(ref p) = self.current_file {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                out.push_str(&format!("file={name}\n"));
+            }
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                let mut picked = Vec::new();
+                for line in raw.lines() {
+                    let interesting = line.contains("Joining game")
+                        || line.contains("GameJoinLoadTime")
+                        || line.contains("SingleSurfaceApp")
+                        || line.contains("userid:")
+                        || line.contains("rbxuid=")
+                        || line.contains("NetworkClient")
+                        || line.contains("leaveUGCGameInternal")
+                        || line.contains("Players.");
+                    if interesting {
+                        let mut clean = line.to_string();
+                        if let Some(idx) = clean.find("browserid=") {
+                            clean.truncate(idx);
+                            clean.push_str("browserid=[redacted]");
+                        }
+                        if clean.len() > 220 {
+                            clean.truncate(220);
+                        }
+                        picked.push(clean);
+                        if picked.len() >= 18 {
+                            break;
+                        }
+                    }
+                }
+                for l in picked {
+                    out.push_str(&l);
+                    out.push('\n');
+                }
+            }
+        }
+        out.chars().take(3500).collect()
     }
 }
 
@@ -299,18 +364,49 @@ pub fn parse_log_line(line: &str, state: &mut GameSessionState) -> bool {
         }
     }
 
-    // Example: "userid:123456789", "rbxuid=123456789", "\"userId\":123456789", "UserId=123456789"
-    for marker in ["userid:", "rbxuid=", "\"userId\":", "UserId=", "user_id="] {
-        if let Some(after) = line.split(marker).nth(1) {
-            let digits: String = after
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if !digits.is_empty() && digits != "0" && state.game_user_id.as_deref() != Some(&digits)
-            {
-                state.game_user_id = Some(digits);
-                changed = true;
+    // Authoritative local player ID: "userid:123456789" (GameJoinLoadTime / SingleSurfaceApp).
+    // Fallback markers ("rbxuid=", "\"userId\":", "UserId=", "user_id=") are only used when
+    // `game_user_id` is not yet known, so stale cookies or other players' metadata never overwrite it.
+    if let Some(after) = line.split("userid:").nth(1) {
+        let digits: String = after
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() && digits != "0" && state.game_user_id.as_deref() != Some(&digits) {
+            state.game_user_id = Some(digits);
+            changed = true;
+        }
+    } else if state.game_user_id.is_none() {
+        for marker in ["rbxuid=", "\"userId\":", "UserId=", "user_id="] {
+            if let Some(after) = line.split(marker).nth(1) {
+                let digits: String = after
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if !digits.is_empty() && digits != "0" {
+                    state.game_user_id = Some(digits);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fallback local username extraction from CreatorOutput/Warning e.g. `Players.kaip0v.PlayerGui`
+    if state.game_username.is_none() {
+        if let Some(after_players) = line.split("Players.").nth(1) {
+            if let Some((cand, rest)) = after_players.split_once('.') {
+                let c = cand.trim();
+                if (rest.starts_with("PlayerGui") || rest.starts_with("PlayerScripts"))
+                    && (3..=24).contains(&c.len())
+                    && !c.eq_ignore_ascii_case("player")
+                    && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+                {
+                    state.game_username = Some(c.to_string());
+                    changed = true;
+                }
             }
         }
     }
@@ -464,5 +560,24 @@ mod tests {
             Some("inst:891852901:job-1")
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn random_userid_json_does_not_overwrite_known_id_and_extracts_players_name() {
+        let mut st = GameSessionState::default();
+        parse_log_line("[FLog::GameJoinLoadTime] userid:847679495", &mut st);
+        assert_eq!(st.game_user_id.as_deref(), Some("847679495"));
+
+        // Stale cookie or unrelated JSON userId must NOT overwrite authoritative userid:
+        parse_log_line(r#"{"userId":999999999}"#, &mut st);
+        parse_log_line("cookie rbxuid=111111111", &mut st);
+        assert_eq!(st.game_user_id.as_deref(), Some("847679495"));
+
+        // Fallback username extraction from Players.<name>.PlayerGui
+        parse_log_line(
+            "Info: Script 'Players.kaip0v.PlayerGui.Tutorial.Handler', Line 26",
+            &mut st,
+        );
+        assert_eq!(st.game_username.as_deref(), Some("kaip0v"));
     }
 }

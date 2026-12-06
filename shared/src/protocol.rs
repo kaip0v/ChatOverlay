@@ -80,6 +80,8 @@ pub enum ClientPacket {
         protocol_version: u16,
         #[serde(default)]
         client_hash: Option<String>,
+        #[serde(default)]
+        client_version: Option<String>,
         access_token: String,
         hwid_hash: String,
         game_user_id: Option<String>,
@@ -114,6 +116,18 @@ pub enum ClientPacket {
     },
     SetHideVerification {
         hide: bool,
+    },
+    Typing {
+        room_id: String,
+        is_typing: bool,
+    },
+    ClientDiagnostic {
+        reason: String,
+        game_user_id: Option<String>,
+        game_username: Option<String>,
+        #[serde(default)]
+        client_version: Option<String>,
+        log_excerpt: String,
     },
 }
 
@@ -171,6 +185,18 @@ pub enum ServerPacket {
     },
     ReportSubmitted {
         report_id: String,
+    },
+    TypingState {
+        room_id: String,
+        user_id: String,
+        username: String,
+        display_name: String,
+        custom_nick: Option<String>,
+        external_username: Option<String>,
+        is_typing: bool,
+    },
+    UpdateAvailable {
+        manifest: UpdateManifest,
     },
     Error {
         code: String,
@@ -316,6 +342,8 @@ pub struct AdminUserLookupItem {
     pub last_seen_at: i64,
     #[serde(default)]
     pub is_online: bool,
+    #[serde(default)]
+    pub in_game: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,6 +444,22 @@ pub struct AdminUserDetailView {
     pub last_seen_at: i64,
     #[serde(default)]
     pub is_online: bool,
+    #[serde(default)]
+    pub in_game: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminPlayerDiagnosticView {
+    pub id: String,
+    pub user_id: Option<String>,
+    pub reason: String,
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+    pub game_user_id: Option<String>,
+    pub game_username: Option<String>,
+    pub client_version: Option<String>,
+    pub log_excerpt: Option<String>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

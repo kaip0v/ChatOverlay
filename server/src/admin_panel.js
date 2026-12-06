@@ -361,7 +361,7 @@
   async function loadUsersPage(page) {
     usersPage = Math.max(1, page || 1);
     const q = (el('usersFilterInput').value || '').trim();
-    const sort = el('usersSortSelect').value || 'last_seen';
+    const sort = el('usersSortSelect').value || 'online';
     try {
       const data = await api(
         '/api/admin/users?page=' + usersPage +
@@ -398,8 +398,10 @@
       const main = mk('div', { className: 'user-row-main' });
       const title = mk('div', { className: 'user-row-title' });
 
-      if (u.is_online) {
-        title.appendChild(mk('span', { className: 'online-emoji', title: 'Сейчас онлайн' }, '🟢'));
+      if (u.in_game) {
+        title.appendChild(mk('span', { className: 'online-emoji', title: 'На сервере Roblox' }, '🟢'));
+      } else if (u.is_online) {
+        title.appendChild(mk('span', { className: 'online-emoji', title: 'Запущен оверлей (без сервера Roblox)' }, '🟠'));
       }
 
       const shownNick = u.custom_nick || u.display_name || u.username;
@@ -459,7 +461,7 @@
         api('/api/admin/reports'),
         api('/api/admin/alerts'),
         api('/api/admin/bans'),
-        api('/api/admin/users?page=' + usersPage + '&limit=' + USERS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('usersSortSelect').value || 'last_seen') + '&q=' + encodeURIComponent((el('usersFilterInput').value || '').trim()))
+        api('/api/admin/users?page=' + usersPage + '&limit=' + USERS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('usersSortSelect').value || 'online') + '&q=' + encodeURIComponent((el('usersFilterInput').value || '').trim()))
       ]);
       showAuthed(true);
       setStatus(adminEventSource && adminEventSource.readyState === 1 ? 'Подключено (Live)' : 'Подключено');
@@ -807,7 +809,7 @@
   function renderUserModal(d, preserveInputs) {
     el('modalUserTitle').textContent = (d.custom_nick || d.display_name) + ' (@' + d.username + ')';
     el('modalUserMeta').textContent =
-      (d.is_online ? '🟢 Онлайн • ' : '') +
+      (d.in_game ? '🟢 На сервере • ' : (d.is_online ? '🟠 В оверлее • ' : '')) +
       'UserID: ' + d.id +
       ' • Roblox ID: ' + (d.external_user_id || '—') +
       (d.external_username ? (' • Roblox: @' + d.external_username) : '') +

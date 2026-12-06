@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::rate_limit::{IpLockout, SlidingRateLimiter};
-use chatoverlay_shared::{ChatMessage, UserSummary};
+use chatoverlay_shared::{ChatMessage, UpdateManifest, UserSummary};
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -38,6 +38,8 @@ pub struct AppState {
     pub ws_limiter: Arc<SlidingRateLimiter>,
     pub admin_lockout: Arc<IpLockout>,
     pub report_limiter: Arc<SlidingRateLimiter>,
+    pub typing_limiter: Arc<SlidingRateLimiter>,
+    pub latest_manifest: Arc<RwLock<Option<UpdateManifest>>>,
     pub kick_tx: broadcast::Sender<KickSignal>,
     pub admin_tx: broadcast::Sender<AdminLiveEvent>,
 }
@@ -56,6 +58,8 @@ impl AppState {
             // 1 wrong admin key attempt -> 1 hour lockout for that IP
             admin_lockout: Arc::new(IpLockout::new(Duration::from_secs(3600))),
             report_limiter: Arc::new(SlidingRateLimiter::new(Duration::from_secs(60), 5)),
+            typing_limiter: Arc::new(SlidingRateLimiter::new(Duration::from_secs(2), 4)),
+            latest_manifest: Arc::new(RwLock::new(None)),
             kick_tx,
             admin_tx,
         }
@@ -132,6 +136,38 @@ impl RoomHub {
     pub async fn online_user_ids(&self) -> HashSet<String> {
         let guard = self.online_users.read().await;
         guard.keys().cloned().collect()
+    }
+
+    /// Returns `(online_user_ids, in_game_user_ids)` where `in_game` means the user
+    /// currently has an active subscription to an `inst:` (Roblox server) room.
+    pub async fn online_presence(&self) -> (HashSet<String>, HashSet<String>) {
+        let online_ids = self.online_user_ids().await;
+        let mut in_game_ids = HashSet::new();
+        let rooms = self.rooms.read().await;
+        for (scoped_key, ch) in rooms.iter() {
+            let raw_room = scoped_key.split_once('|').map(|(_, r)| r).unwrap_or(scoped_key);
+            if raw_room.starts_with("inst:") {
+                for uid in ch.members.values() {
+                    if online_ids.contains(uid) {
+                        in_game_ids.insert(uid.clone());
+                    }
+                }
+            }
+        }
+        (online_ids, in_game_ids)
+    }
+
+    pub async fn broadcast_to_all_online(&self, payload: Arc<Vec<u8>>) {
+        let senders: Vec<mpsc::Sender<Arc<Vec<u8>>>> = {
+            let guard = self.online_users.read().await;
+            guard
+                .values()
+                .flat_map(|v| v.iter().map(|(_, _, tx)| tx.clone()))
+                .collect()
+        };
+        for tx in senders {
+            let _ = tx.send(Arc::clone(&payload)).await;
+        }
     }
 
     pub async fn notify_user(&self, user_id: &str, payload: Arc<Vec<u8>>) {

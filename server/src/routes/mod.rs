@@ -45,6 +45,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/admin/color", post(admin_routes::set_user_color_handler))
         .route("/api/admin/user-tags", post(admin_routes::set_user_tags_handler))
         .route("/api/admin/ban", post(admin_routes::ban_user))
+        .route("/api/admin/diagnostics", get(admin_routes::get_diagnostics_handler))
         .route("/api/admin/alerts", get(admin_routes::get_security_alerts))
         .route(
             "/api/admin/alerts/{id}/approve",
