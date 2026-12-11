@@ -150,6 +150,22 @@ button.ok:hover { background: #26855a; }
 button.danger { background: #7a242b; border-color: #9e323b; }
 button.danger:hover { background: #962c35; }
 button.sm { padding: 4px 9px; font-size: 12px; }
+a.btn-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  border-radius: 6px;
+  border: 1px solid #35517a;
+  background: #1a2c47;
+  color: #dbeafe;
+  font-weight: 500;
+  padding: 4px 9px;
+  font-size: 12px;
+  transition-property: background-color, border-color;
+  transition-duration: 120ms;
+  transition-timing-function: ease-out;
+}
+a.btn-link:hover { background: #233c61; border-color: #4c74ad; }
 
 .muted { color: #8c95a6; font-size: 12px; }
 .status { font-size: 13px; }

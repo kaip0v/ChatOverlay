@@ -3,30 +3,26 @@
 **/*.rs.bk
 *.pdb
 
-# Environment and secrets
+# Environment, certificates & keys
 .env
 .env.*
-.endpoints.env
-.admin.key
-.build_code.key
-.release_signing.key
-.release_signing.pub
+*.env
 *.pem
 *.key
+*.pub
 *.p12
 *.pfx
 
-# Internal planning, ops docs & E2E screenshot artifacts
-info.txt
-Job.md
-ARCHITECTURE_AND_PLAN.md
-RELEASE_PLAYBOOK.md
+# Build, test & runtime outputs
+/dist/
+/data/
 tests/e2e/artifacts/
 .pytest_cache/
 __pycache__/
 *.pyc
 *.log
-/dist/
+*.old
+*.exe
 
 # SQLite databases & journals
 *.db
@@ -34,12 +30,6 @@ __pycache__/
 *.db-shm
 *.sqlite
 *.sqlite3
-/data/
-
-# Self-update & runtime artifacts
-*.old
-*.new.exe
-ChatOverlay.exe
 
 # IDE & OS files
 .vscode/

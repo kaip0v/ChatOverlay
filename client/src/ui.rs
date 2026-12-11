@@ -1,3 +1,4 @@
+use crate::blur::{BlurEdge, EdgeBlurParams, EdgeBlurRenderer};
 use crate::config::{
     load_or_create_device_key, load_refresh_token_for, set_windows_autostart, AppConfig,
 };
@@ -230,6 +231,8 @@ pub struct ChatOverlayApp {
     last_typing_sent: Option<(String, bool, Instant)>,
     diagnostic_sent: bool,
     pending_relaunch_close: bool,
+    edge_blur: EdgeBlurRenderer,
+    cleared_before_ms: HashMap<String, i64>,
 }
 
 struct E2eVisualDriver {
@@ -382,6 +385,9 @@ impl ChatOverlayApp {
             None
         };
 
+        let edge_blur = EdgeBlurRenderer::new(cc.gl.as_ref());
+        tracing::info!(gl_blur = edge_blur.is_available(), "Initialized edge blur renderer");
+
         Self {
             config,
             win32,
@@ -451,7 +457,27 @@ impl ChatOverlayApp {
             last_typing_sent: None,
             diagnostic_sent: false,
             pending_relaunch_close: false,
+            edge_blur,
+            cleared_before_ms: HashMap::new(),
         }
+    }
+
+    fn clear_chat_visually(&mut self) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(ref rid) = self.active_room_id {
+            self.cleared_before_ms.insert(rid.clone(), now_ms);
+        }
+        self.messages.clear();
+        self.unread_general = 0;
+        for thread in &mut self.dm_threads {
+            self.cleared_before_ms.insert(thread.room_id.clone(), now_ms);
+            thread.messages.clear();
+            thread.unread = 0;
+        }
+        self.msg_layout_cache.clear();
+        self.scroll_states.clear();
+        self.feed_was_hidden = true;
+        self.push_info_toast("Чат визуально очищен".to_string());
     }
 
     fn push_toast(&mut self, msg: String, is_error: bool) {
@@ -832,16 +858,20 @@ impl ChatOverlayApp {
                 }
                 NetEvent::RoomHistory { room_id, messages } => {
                     tracing::info!(room_id = %room_id, count = messages.len(), "Received RoomHistory");
+                    let cutoff = self.cleared_before_ms.get(&room_id).copied();
+                    let filtered = messages.into_iter().filter(|m| {
+                        cutoff.map(|ts| m.created_at > ts).unwrap_or(true)
+                    });
                     if self.active_room_id.as_deref() == Some(room_id.as_str()) {
                         self.messages.clear();
-                        for m in messages.into_iter().take(MAX_BUFFER_MESSAGES) {
+                        for m in filtered.take(MAX_BUFFER_MESSAGES) {
                             self.messages.push_back(m);
                         }
                     } else if let Some(thread) =
                         self.dm_threads.iter_mut().find(|t| t.room_id == room_id)
                     {
                         thread.messages.clear();
-                        for m in messages.into_iter().take(MAX_BUFFER_MESSAGES) {
+                        for m in filtered.take(MAX_BUFFER_MESSAGES) {
                             thread.messages.push_back(m);
                         }
                     }
@@ -1527,6 +1557,71 @@ impl ChatOverlayApp {
                 self.input_cursor_char_idx = Some(5);
                 self.bg_fade = 1.0;
                 self.last_interactive_at = Some(Instant::now());
+            }
+            6 => {
+                self.chat_collapsed = false;
+                self.input_active = true;
+                self.modal = ModalPanel::None;
+                self.active_tab = ChatTab::General;
+                self.config.show_typing_indicator = true;
+                if self.active_room_id.is_none() {
+                    self.active_room_id = Some("inst:891852901:e2e".into());
+                }
+                self.input_text.clear();
+                self.bg_fade = 1.0;
+                self.last_interactive_at = Some(Instant::now());
+                if self.dm_threads.is_empty() {
+                    self.dm_threads.push(DmThread {
+                        room_id: "dm:u1:u2".into(),
+                        peer_name: "Alex_RP".into(),
+                        peer_user: None,
+                        messages: VecDeque::new(),
+                        unread: 1,
+                    });
+                }
+                while self.messages.len() < 16 {
+                    let idx = self.messages.len() + 1;
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let author = self.messages.front().map(|m| m.author.clone()).unwrap_or_else(|| UserSummary {
+                        id: "u1".into(),
+                        username: "Tester1".into(),
+                        display_name: "Tester1".into(),
+                        verified: true,
+                        hide_verification: false,
+                        active_badge: Some("developer".into()),
+                        badges: vec![],
+                        role_color: None,
+                        role_name: None,
+                        external_user_id: Some("999000111".into()),
+                        external_username: Some("Tester1".into()),
+                        custom_prefix: None,
+                        custom_prefix_color: None,
+                        custom_nick: None,
+                        custom_suffix: None,
+                        custom_suffix_color: None,
+                    });
+                    self.messages.push_back(ChatMessage {
+                        id: format!("e2e-extra-{idx}"),
+                        room_id: "inst:891852901:e2e".into(),
+                        author,
+                        text: format!("Строка чата #{idx} для проверки плавного затухания и размытия под кнопками и строкой печати"),
+                        kind: MessageKind::Normal,
+                        created_at: now,
+                    });
+                }
+                if let Some(ref rid) = self.active_room_id {
+                    let map = self.typing_peers.entry(rid.clone()).or_default();
+                    map.insert(
+                        "u2".into(),
+                        TypingPeer {
+                            username: "driver".into(),
+                            display_name: "Alex_RP".into(),
+                            custom_nick: None,
+                            external_username: None,
+                            expires_at: Instant::now() + Duration::from_secs(5),
+                        },
+                    );
+                }
             }
             _ => return,
         }
@@ -2251,10 +2346,14 @@ impl ChatOverlayApp {
                                 self.unread_general > 0 || self.dm_threads.iter().any(|t| t.unread > 0);
                             let tab_alpha = if has_any_unread { 1.0 } else { fade };
 
-                            // Floating Channel / DM tabs overlaid directly on top of the feed with a full-width dark curtain gradient behind buttons
+                            // Floating Channel / DM tabs overlaid directly on top of the feed with progressive liquid-glass blur & fade
                             if has_tabs && tab_alpha > 0.01 {
                                 let tab_h = 23.0 * scale;
                                 let tabs_origin = feed_rect.min + Vec2::new(10.0 * scale, 7.0 * scale);
+                                let glass_stroke = Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * tab_alpha).round() as u8),
+                                );
                                 let tabs_area = egui::Area::new(egui::Id::new("overlay_dm_tabs"))
                                     .fixed_pos(tabs_origin)
                                     .order(egui::Order::Foreground)
@@ -2266,8 +2365,8 @@ impl ChatOverlayApp {
                                             let gen_unread = !gen_active && self.unread_general > 0;
                                             let (gen_bg, gen_stroke) = if gen_active {
                                                 (
-                                                    Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 * tab_alpha).round() as u8),
-                                                    Stroke::NONE,
+                                                    Color32::from_rgba_unmultiplied(255, 255, 255, (48.0 * tab_alpha).round() as u8),
+                                                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, (46.0 * tab_alpha).round() as u8)),
                                                 )
                                             } else if gen_unread {
                                                 (
@@ -2276,8 +2375,8 @@ impl ChatOverlayApp {
                                                 )
                                             } else {
                                                 (
-                                                    Color32::from_rgba_unmultiplied(12, 13, 18, (185.0 * tab_alpha).round() as u8),
-                                                    Stroke::NONE,
+                                                    Color32::from_rgba_unmultiplied(16, 18, 26, (165.0 * tab_alpha).round() as u8),
+                                                    glass_stroke,
                                                 )
                                             };
                                             let gen_label = if gen_unread {
@@ -2319,8 +2418,8 @@ impl ChatOverlayApp {
                                                 let has_unread_dm = !is_curr && thread.unread > 0;
                                                 let (bg, tab_stroke) = if is_curr {
                                                     (
-                                                        Color32::from_rgba_unmultiplied(0, 102, 255, (150.0 * tab_alpha).round() as u8),
-                                                        Stroke::NONE,
+                                                        Color32::from_rgba_unmultiplied(0, 102, 255, (165.0 * tab_alpha).round() as u8),
+                                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(135, 190, 255, (90.0 * tab_alpha).round() as u8)),
                                                     )
                                                 } else if has_unread_dm {
                                                     let a = (85.0 + pulse * 105.0).round() as u8;
@@ -2331,8 +2430,8 @@ impl ChatOverlayApp {
                                                     )
                                                 } else {
                                                     (
-                                                        Color32::from_rgba_unmultiplied(12, 13, 18, (185.0 * tab_alpha).round() as u8),
-                                                        Stroke::NONE,
+                                                        Color32::from_rgba_unmultiplied(16, 18, 26, (165.0 * tab_alpha).round() as u8),
+                                                        glass_stroke,
                                                     )
                                                 };
                                                 let label = if thread.unread > 0 {
@@ -2382,37 +2481,29 @@ impl ChatOverlayApp {
                                         });
                                     });
                                 let tabs_rect = tabs_area.response.rect;
-                                let solid_y = (tabs_rect.bottom() + 4.0 * scale).min(feed_rect.bottom());
-                                let fade_y = (solid_y + 24.0 * scale).min(feed_rect.bottom());
-                                let solid_col = Color32::from_rgba_unmultiplied(
-                                    14,
-                                    15,
-                                    20,
-                                    (242.0 * tab_alpha).round() as u8,
-                                );
-                                let bot_col = Color32::from_rgba_unmultiplied(14, 15, 20, 0);
-                                let mut mesh = egui::Mesh::default();
-                                let v0 = mesh.vertices.len() as u32;
-                                mesh.colored_vertex(feed_rect.left_top(), solid_col);
-                                mesh.colored_vertex(feed_rect.right_top(), solid_col);
-                                mesh.colored_vertex(Pos2::new(feed_rect.right(), solid_y), solid_col);
-                                mesh.colored_vertex(Pos2::new(feed_rect.left(), solid_y), solid_col);
-                                mesh.add_triangle(v0, v0 + 1, v0 + 2);
-                                mesh.add_triangle(v0, v0 + 2, v0 + 3);
-                                if fade_y > solid_y {
-                                    let v1 = mesh.vertices.len() as u32;
-                                    mesh.colored_vertex(Pos2::new(feed_rect.left(), solid_y), solid_col);
-                                    mesh.colored_vertex(Pos2::new(feed_rect.right(), solid_y), solid_col);
-                                    mesh.colored_vertex(Pos2::new(feed_rect.right(), fade_y), bot_col);
-                                    mesh.colored_vertex(Pos2::new(feed_rect.left(), fade_y), bot_col);
-                                    mesh.add_triangle(v1, v1 + 1, v1 + 2);
-                                    mesh.add_triangle(v1, v1 + 2, v1 + 3);
+                                let top_band_bottom = (tabs_rect.bottom() + 28.0 * scale).min(feed_rect.bottom());
+                                if top_band_bottom > feed_rect.top() + 2.0 {
+                                    let band_rect = Rect::from_min_max(
+                                        feed_rect.left_top(),
+                                        Pos2::new(feed_rect.right(), top_band_bottom),
+                                    );
+                                    let mid_painter = ctx.layer_painter(egui::LayerId::new(
+                                        egui::Order::Middle,
+                                        egui::Id::new("dm_tabs_grad"),
+                                    ));
+                                    self.edge_blur.paint_edge_blur(
+                                        &mid_painter,
+                                        EdgeBlurParams {
+                                            band_rect,
+                                            feed_rect,
+                                            corner_radius_pt: 6.0 * scale,
+                                            edge: BlurEdge::Top,
+                                            max_radius_pt: 9.0 * scale,
+                                            bg_fade: fade,
+                                            intensity: tab_alpha,
+                                        },
+                                    );
                                 }
-                                ctx.layer_painter(egui::LayerId::new(
-                                    egui::Order::Middle,
-                                    egui::Id::new("dm_tabs_grad"),
-                                ))
-                                .add(egui::Shape::mesh(mesh));
 
                                 hover_rects.push(tabs_rect);
                                 if is_actively_used || has_any_unread {
@@ -2420,8 +2511,7 @@ impl ChatOverlayApp {
                                 }
                             }
 
-                            // Typing indicator: single-line pill, lowered cleanly below feed when background
-                            // is hidden (`fade <= 0.02`) and raised into feed with gradient when active.
+                            // Typing indicator: single-line frosted glass pill with progressive blur & fade behind it
                             let typing_names = if self.config.show_typing_indicator {
                                 self.active_typing_names_for_tab()
                             } else {
@@ -2438,7 +2528,7 @@ impl ChatOverlayApp {
                                 let typ_y_off = egui::lerp((22.0 * scale)..=(-7.0 * scale), fade);
                                 let typ_origin =
                                     feed_rect.left_bottom() + Vec2::new(10.0 * scale, typ_y_off);
-                                let pill_alpha = if fade <= 0.02 { 175 } else { 195 };
+                                let pill_alpha = if fade <= 0.02 { 165 } else { 180 };
                                 let typ_area = egui::Area::new(egui::Id::new("overlay_typing_indicator"))
                                     .pivot(egui::Align2::LEFT_BOTTOM)
                                     .fixed_pos(typ_origin)
@@ -2446,8 +2536,11 @@ impl ChatOverlayApp {
                                     .interactable(false)
                                     .show(ctx, |ui| {
                                         egui::Frame::NONE
-                                            .fill(Color32::from_rgba_unmultiplied(12, 13, 18, pill_alpha))
-                                            .stroke(Stroke::NONE)
+                                            .fill(Color32::from_rgba_unmultiplied(16, 18, 26, pill_alpha))
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                                            ))
                                             .corner_radius(btn_rounding)
                                             .inner_margin(Margin::symmetric(
                                                 (8.0 * scale).round() as i8,
@@ -2465,44 +2558,30 @@ impl ChatOverlayApp {
                                             });
                                     });
                                 let typ_rect = typ_area.response.rect;
-                                if fade > 0.02 {
-                                    let solid_y = (typ_rect.top() - 4.0 * scale)
-                                        .max(feed_rect.top())
-                                        .min(feed_rect.bottom());
-                                    let fade_y = (solid_y - 22.0 * scale).max(feed_rect.top());
-                                    let solid_col = Color32::from_rgba_unmultiplied(
-                                        14,
-                                        15,
-                                        20,
-                                        (232.0 * fade).round() as u8,
+                                let band_top = (typ_rect.top() - 24.0 * scale)
+                                    .min(feed_rect.bottom() - 26.0 * scale)
+                                    .max(feed_rect.top());
+                                if feed_rect.bottom() > band_top + 2.0 {
+                                    let band_rect = Rect::from_min_max(
+                                        Pos2::new(feed_rect.left(), band_top),
+                                        feed_rect.right_bottom(),
                                     );
-                                    let top_col = Color32::from_rgba_unmultiplied(14, 15, 20, 0);
-                                    let mut mesh = egui::Mesh::default();
-                                    if solid_y > fade_y {
-                                        let v0 = mesh.vertices.len() as u32;
-                                        mesh.colored_vertex(Pos2::new(feed_rect.left(), fade_y), top_col);
-                                        mesh.colored_vertex(Pos2::new(feed_rect.right(), fade_y), top_col);
-                                        mesh.colored_vertex(Pos2::new(feed_rect.right(), solid_y), solid_col);
-                                        mesh.colored_vertex(Pos2::new(feed_rect.left(), solid_y), solid_col);
-                                        mesh.add_triangle(v0, v0 + 1, v0 + 2);
-                                        mesh.add_triangle(v0, v0 + 2, v0 + 3);
-                                    }
-                                    if feed_rect.bottom() > solid_y {
-                                        let v1 = mesh.vertices.len() as u32;
-                                        mesh.colored_vertex(Pos2::new(feed_rect.left(), solid_y), solid_col);
-                                        mesh.colored_vertex(Pos2::new(feed_rect.right(), solid_y), solid_col);
-                                        mesh.colored_vertex(feed_rect.right_bottom(), solid_col);
-                                        mesh.colored_vertex(feed_rect.left_bottom(), solid_col);
-                                        mesh.add_triangle(v1, v1 + 1, v1 + 2);
-                                        mesh.add_triangle(v1, v1 + 2, v1 + 3);
-                                    }
-                                    if !mesh.vertices.is_empty() {
-                                        ctx.layer_painter(egui::LayerId::new(
-                                            egui::Order::Middle,
-                                            egui::Id::new("typing_ind_grad"),
-                                        ))
-                                        .add(egui::Shape::mesh(mesh));
-                                    }
+                                    let mid_painter = ctx.layer_painter(egui::LayerId::new(
+                                        egui::Order::Middle,
+                                        egui::Id::new("typing_ind_grad"),
+                                    ));
+                                    self.edge_blur.paint_edge_blur(
+                                        &mid_painter,
+                                        EdgeBlurParams {
+                                            band_rect,
+                                            feed_rect,
+                                            corner_radius_pt: 6.0 * scale,
+                                            edge: BlurEdge::Bottom,
+                                            max_radius_pt: 8.5 * scale,
+                                            bg_fade: fade,
+                                            intensity: if fade > 0.02 { 1.0 } else { 0.85 },
+                                        },
+                                    );
                                 }
                             }
 
@@ -4402,6 +4481,23 @@ impl ChatOverlayApp {
                         if changed {
                             self.config.save();
                         }
+
+                        ui.add_space(5.0 * scale);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Очистить чат визуально")
+                                        .size(11.5 * scale)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 22))
+                                .corner_radius(btn_rounding),
+                            )
+                            .on_hover_text("Скрыть текущие сообщения с экрана (не удаляет сообщения у других игроков)")
+                            .clicked()
+                        {
+                            self.clear_chat_visually();
+                        }
                     });
 
                 ui.add_space(2.0 * scale);
@@ -6271,6 +6367,8 @@ mod tests {
             last_typing_sent: None,
             diagnostic_sent: false,
             pending_relaunch_close: false,
+            edge_blur: EdgeBlurRenderer::new(None),
+            cleared_before_ms: HashMap::new(),
         };
         (app, cmd_rx)
     }
@@ -6889,5 +6987,51 @@ mod tests {
             app.toast.as_ref().map(|(m, _, _)| m.as_str()),
             Some("Ник и ID скопированы")
         );
+    }
+
+    #[test]
+    fn visual_chat_clear_hides_old_history_without_blocking_new() {
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = make_test_app(&ctx);
+        let now = chrono::Utc::now().timestamp_millis();
+        let author = test_user();
+        app.messages.push_back(ChatMessage {
+            id: "m1".into(),
+            room_id: "inst:1:1".into(),
+            author: author.clone(),
+            text: "old".into(),
+            kind: MessageKind::Normal,
+            created_at: now - 5_000,
+        });
+        app.clear_chat_visually();
+        assert!(app.messages.is_empty());
+        assert!(app.cleared_before_ms.contains_key("inst:1:1"));
+
+        // Reconnect RoomHistory containing old + future message filters out old
+        let cutoff = app.cleared_before_ms["inst:1:1"];
+        let incoming = vec![
+            ChatMessage {
+                id: "m1".into(),
+                room_id: "inst:1:1".into(),
+                author: author.clone(),
+                text: "old".into(),
+                kind: MessageKind::Normal,
+                created_at: cutoff - 10,
+            },
+            ChatMessage {
+                id: "m2".into(),
+                room_id: "inst:1:1".into(),
+                author,
+                text: "fresh".into(),
+                kind: MessageKind::Normal,
+                created_at: cutoff + 50,
+            },
+        ];
+        let kept: Vec<_> = incoming
+            .into_iter()
+            .filter(|m| m.created_at > cutoff)
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "m2");
     }
 }

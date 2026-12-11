@@ -521,6 +521,14 @@
       prof.addEventListener('click', () => openUserModal(r.target_external_user_id || r.target_user_id));
       actions.appendChild(prof);
 
+      const chatLink = mk('a', {
+        className: 'btn-link',
+        href: '/admin/reports/' + encodeURIComponent(r.id) + '/chat#reported',
+        target: '_blank',
+        rel: 'noopener noreferrer',
+      }, 'Весь чат (HTML)');
+      actions.appendChild(chatLink);
+
       const d = mk('button', { className: 'sm', type: 'button' }, 'Отклонить');
       d.addEventListener('click', () => dismissReport(r.id));
       actions.appendChild(d);

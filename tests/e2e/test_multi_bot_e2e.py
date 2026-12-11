@@ -428,6 +428,15 @@ def test_multi_bot_sync_dm_badges_security_and_admin(tmp_path):
                     reports = await resp.json()
                     assert len(reports) == 1
                     rep_id = reports[0]["id"]
+                    assert reports[0]["message_id"] == c_msg_id
+
+                # Telegram-style HTML full chat transcript viewer for the open report
+                async with session.get(f"{base_url}/admin/reports/{rep_id}/chat") as resp:
+                    assert resp.status == 200
+                    chat_html = await resp.text()
+                    assert "Привет от Алисы!" in chat_html
+                    assert "Плохое сообщение" in chat_html
+                    assert 'id="reported"' in chat_html
 
                 async with session.post(
                     f"{base_url}/api/admin/ban",
@@ -445,6 +454,7 @@ def test_multi_bot_sync_dm_badges_security_and_admin(tmp_path):
                     },
                 ) as resp:
                     assert resp.status == 200
+                    ban_id = (await resp.json())["ban_id"]
 
                 purge_pkt = await ws_recv_until(ws_b, lambda p: p.get("op") == "PURGE_USER_MESSAGES")
                 assert charlie["user"]["id"] in purge_pkt["d"]["user_ids"]
@@ -462,6 +472,35 @@ def test_multi_bot_sync_dm_badges_security_and_admin(tmp_path):
                 await ws_a.close()
                 await ws_b.close()
                 await ws_c.close()
+
+                # Revoke localhost test IP ban so Alice (on same 127.0.0.1) can reconnect
+                async with session.post(
+                    f"{base_url}/api/admin/bans/{ban_id}/revoke",
+                    headers=adm_hdrs,
+                ) as resp:
+                    assert resp.status == 200
+
+                # Reconnect after everyone left (room emptied from RAM): Alice still gets persisted history,
+                # and Charlie's deleted message stays purged from SQLite!
+                ws_a2 = await session.ws_connect(ws_url)
+                await ws_a2.send_bytes(msgspec.msgpack.encode({
+                    "op": "HELLO",
+                    "d": {
+                        "protocol_version": 5,
+                        "client_hash": build_v5,
+                        "access_token": alice["access_token"],
+                        "hwid_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "game_user_id": "111001",
+                        "game_username": "AliceBot",
+                    },
+                }))
+                await ws_recv_until(ws_a2, lambda p: p.get("op") == "WELCOME")
+                await ws_a2.send_bytes(msgspec.msgpack.encode({"op": "SUBSCRIBE_ROOM", "d": {"room_id": room}}))
+                hist_after = await ws_recv_until(ws_a2, lambda p: p.get("op") == "ROOM_HISTORY")
+                texts_after = [m["text"] for m in hist_after["d"]["messages"]]
+                assert "Привет от Алисы!" in texts_after
+                assert "Плохое сообщение" not in texts_after
+                await ws_a2.close()
 
         asyncio.run(scenario())
     finally:

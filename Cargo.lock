@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "chatoverlay-client"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "chatoverlay-shared",
@@ -749,7 +749,9 @@ dependencies = [
  "directories",
  "eframe",
  "egui",
+ "egui_glow",
  "futures-util",
+ "glow",
  "hex",
  "keyring",
  "reqwest",
@@ -769,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "chatoverlay-server"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "argon2",
  "axum",
@@ -796,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "chatoverlay-shared"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rmp-serde",
  "serde",

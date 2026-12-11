@@ -77,6 +77,22 @@ async fn security_headers_middleware(req: Request<axum::body::Body>, next: Next)
     resp
 }
 
+async fn cleanup_expired_messages_loop(pool: sqlx::SqlitePool) {
+    const RETENTION_7D_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    loop {
+        match db::cleanup_expired_messages(&pool, RETENTION_7D_MS).await {
+            Ok(deleted) if deleted > 0 => {
+                tracing::info!(deleted, "Cleaned up expired (>7d) unpinned chat messages");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to clean up expired chat messages");
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
@@ -93,6 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = config.bind_addr.clone();
     let state = AppState::new(pool, config);
     tokio::spawn(watch_release_manifest_loop(state.clone()));
+    tokio::spawn(cleanup_expired_messages_loop(state.pool.clone()));
 
     let app = Router::new()
         .merge(routes::api_router())

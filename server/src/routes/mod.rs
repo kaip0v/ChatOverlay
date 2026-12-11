@@ -25,6 +25,8 @@ pub fn api_router() -> Router<AppState> {
         .route("/admin", get(admin_routes::admin_page))
         .route("/admin/styles.css", get(admin_routes::admin_css))
         .route("/admin/app.js", get(admin_routes::admin_js))
+        .route("/admin/report-chat.css", get(admin_routes::report_chat_css))
+        .route("/admin/reports/{id}/chat", get(admin_routes::report_chat_html_handler))
         .route("/api/auth/register", post(auth_routes::register))
         .route("/api/auth/login", post(auth_routes::login))
         .route("/api/auth/auto", post(auth_routes::auto_auth))

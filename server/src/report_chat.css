@@ -1,0 +1,264 @@
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: #0e1621;
+  color: #f5f5f5;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: rgba(23, 33, 43, 0.94);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid #1f2c3a;
+  padding: 12px 18px;
+}
+
+.tg-topbar-inner {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tg-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tg-title img {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+}
+
+.tg-title h1 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.tg-sub {
+  font-size: 12px;
+  color: #7f91a4;
+  margin-top: 2px;
+}
+
+.tg-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tg-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: #22303f;
+  color: #a9bacb;
+}
+
+.tg-pill.open {
+  background: rgba(235, 87, 87, 0.18);
+  color: #ff8a8a;
+  border: 1px solid rgba(235, 87, 87, 0.35);
+}
+
+.tg-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  background: #243447;
+  color: #e6eef7;
+  border: 1px solid #30445b;
+}
+
+.tg-btn:hover {
+  background: #2c4057;
+}
+
+.tg-btn.primary {
+  background: #2b5278;
+  border-color: #3d6f9e;
+  color: #ffffff;
+}
+
+.tg-summary {
+  max-width: 820px;
+  margin: 14px auto 4px;
+  padding: 11px 15px;
+  background: #17212b;
+  border: 1px solid #22303e;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #d6e1ec;
+}
+
+.tg-summary strong { color: #ffffff; }
+.tg-summary code {
+  background: #0e1621;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: #8ab4f8;
+}
+
+.tg-feed {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 12px 14px 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tg-date-sep {
+  align-self: center;
+  margin: 10px 0 4px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(23, 33, 43, 0.85);
+  border: 1px solid #22303e;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #8fa1b3;
+}
+
+.tg-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 9px;
+  max-width: 86%;
+}
+
+.tg-row.target-author {
+  align-self: flex-start;
+}
+
+.tg-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  flex: 0 0 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 13px;
+  color: #ffffff;
+  background: #375a7f;
+  user-select: none;
+}
+.tg-avatar.av-0 { background: #3b82f6; }
+.tg-avatar.av-1 { background: #8b5cf6; }
+.tg-avatar.av-2 { background: #ec4899; }
+.tg-avatar.av-3 { background: #ef4444; }
+.tg-avatar.av-4 { background: #f97316; }
+.tg-avatar.av-5 { background: #ca8a04; }
+.tg-avatar.av-6 { background: #16a34a; }
+.tg-avatar.av-7 { background: #0d9488; }
+.tg-avatar.av-8 { background: #0891b2; }
+
+.tg-bubble {
+  background: #182533;
+  border: 1px solid #223244;
+  border-radius: 12px 12px 12px 4px;
+  padding: 8px 12px 7px;
+  min-width: 160px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.tg-row.target-author .tg-bubble {
+  background: #1e2c3c;
+  border-color: #2f455e;
+}
+
+.tg-row.reported .tg-bubble {
+  background: #2f1b24;
+  border: 1.5px solid #e0535f;
+  box-shadow: 0 0 0 3px rgba(224, 83, 95, 0.16);
+}
+
+.tg-author-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.tg-author-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #7cc0ff;
+}
+
+.tg-author-meta {
+  font-size: 11.5px;
+  color: #798c9f;
+}
+
+.tg-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #25364a;
+  color: #c5d6e8;
+}
+
+.tg-tag.report-flag {
+  background: rgba(224, 83, 95, 0.24);
+  color: #ff9ba3;
+}
+
+.tg-tag.rp {
+  background: rgba(194, 162, 218, 0.18);
+  color: #d6bdf0;
+}
+
+.tg-tag.ooc {
+  background: rgba(178, 178, 178, 0.16);
+  color: #c4c8ce;
+}
+
+.tg-text {
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: #f0f4f8;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tg-time {
+  margin-top: 4px;
+  text-align: right;
+  font-size: 11px;
+  color: #6e8296;
+}
+
+.tg-empty {
+  text-align: center;
+  padding: 40px 16px;
+  color: #7f91a4;
+  font-size: 13.5px;
+}

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, RwLock};
 
-const ROOM_RING_BUFFER_CAPACITY: usize = 40;
+pub const ROOM_RING_BUFFER_CAPACITY: usize = 40;
 
 #[derive(Debug, Clone)]
 pub struct KickSignal {
@@ -72,7 +72,7 @@ impl AppState {
 
 struct RoomChannel {
     tx: broadcast::Sender<Arc<Vec<u8>>>,
-    /// In-memory ring buffer only: chat history is never persisted to disk unless reported.
+    /// Warm ring buffer of the latest 40 messages (restored from SQLite on room load).
     recent: VecDeque<ChatMessage>,
     /// Active WS connections in this room (`conn_id -> user_id`) for live online count.
     members: HashMap<u64, String>,
@@ -206,11 +206,17 @@ impl RoomHub {
         }
     }
 
+    pub async fn has_room(&self, room_id: &str) -> bool {
+        let guard = self.rooms.read().await;
+        guard.contains_key(room_id)
+    }
+
     pub async fn subscribe(
         &self,
         room_id: &str,
         conn_id: u64,
         user_id: &str,
+        initial_history: Vec<ChatMessage>,
     ) -> (
         broadcast::Receiver<Arc<Vec<u8>>>,
         Vec<ChatMessage>,
@@ -219,10 +225,17 @@ impl RoomHub {
         bool,
     ) {
         let mut guard = self.rooms.write().await;
-        let ch = guard.entry(room_id.to_string()).or_insert_with(|| RoomChannel {
-            tx: broadcast::channel(256).0,
-            recent: VecDeque::with_capacity(ROOM_RING_BUFFER_CAPACITY),
-            members: HashMap::new(),
+        let ch = guard.entry(room_id.to_string()).or_insert_with(|| {
+            let mut recent = VecDeque::with_capacity(ROOM_RING_BUFFER_CAPACITY);
+            let skip = initial_history.len().saturating_sub(ROOM_RING_BUFFER_CAPACITY);
+            for msg in initial_history.into_iter().skip(skip) {
+                recent.push_back(msg);
+            }
+            RoomChannel {
+                tx: broadcast::channel(256).0,
+                recent,
+                members: HashMap::new(),
+            }
         });
         let already_present = ch.members.values().any(|uid| uid == user_id);
         ch.members.insert(conn_id, user_id.to_string());

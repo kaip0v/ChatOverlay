@@ -4,12 +4,13 @@ use crate::auth::{
 };
 use crate::db::{
     authorize_room_access, check_global_ban, create_report, fetch_public_user_summaries,
-    fetch_user_summary, fetch_user_summary_with_admin, insert_player_diagnostic,
-    record_telemetry_and_check_anomalies, sanitize_unverified_display_name, set_user_active_badge,
-    set_user_hide_verification, touch_user_last_seen, update_auto_display_name,
+    fetch_user_summary, fetch_user_summary_with_admin, insert_chat_message,
+    insert_player_diagnostic, load_recent_room_messages, record_telemetry_and_check_anomalies,
+    sanitize_unverified_display_name, set_user_active_badge, set_user_hide_verification,
+    snapshot_report_context_from_db, touch_user_last_seen, update_auto_display_name,
     PlayerDiagnosticInput, TelemetryInput,
 };
-use crate::state::{scoped_room_key, AdminLiveEvent, AppState};
+use crate::state::{scoped_room_key, AdminLiveEvent, AppState, ROOM_RING_BUFFER_CAPACITY};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -531,8 +532,23 @@ async fn handle_socket(
 
                 let hub_key = scoped_room_key(&id.version_tag, &room_id);
                 let (history, online_info) = if !room_tasks.contains_key(&room_id) {
-                    let (mut rx, recent, count, member_ids, just_joined) =
-                        state.hub.subscribe(&hub_key, id.conn_id, &id.user_id).await;
+                    let initial_history = if !state.hub.has_room(&hub_key).await {
+                        load_recent_room_messages(
+                            &state.pool,
+                            &state.config,
+                            &id.version_tag,
+                            &room_id,
+                            ROOM_RING_BUFFER_CAPACITY,
+                        )
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let (mut rx, recent, count, member_ids, just_joined) = state
+                        .hub
+                        .subscribe(&hub_key, id.conn_id, &id.user_id, initial_history)
+                        .await;
                     let fwd_tx = out_tx.clone();
                     let rid = room_id.clone();
                     let handle = tokio::spawn(async move {
@@ -736,6 +752,10 @@ async fn handle_socket(
                     created_at: now_ms,
                 };
 
+                if let Err(err) = insert_chat_message(&state.pool, &id.version_tag, &chat_msg).await {
+                    tracing::warn!(error = %err, room_id = %room_id, "Failed to persist chat message");
+                }
+
                 let hub_key = scoped_room_key(&id.version_tag, &room_id);
                 if let Ok(encoded) = encode_server_packet(&ServerPacket::MessageCreate {
                     message: chat_msg.clone(),
@@ -800,9 +820,20 @@ async fn handle_socket(
                     .collect();
 
                 let hub_key = scoped_room_key(&id.version_tag, &room_id);
-                let Some((target_msg, context)) =
-                    state.hub.snapshot_report_context(&hub_key, &message_id).await
-                else {
+                let snapshot = match state.hub.snapshot_report_context(&hub_key, &message_id).await {
+                    Some(pair) => Some(pair),
+                    None => snapshot_report_context_from_db(
+                        &state.pool,
+                        &state.config,
+                        &id.version_tag,
+                        &room_id,
+                        &message_id,
+                    )
+                    .await
+                    .ok()
+                    .flatten(),
+                };
+                let Some((target_msg, context)) = snapshot else {
                     let _ = send_error(
                         &out_tx,
                         "not_found",

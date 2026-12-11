@@ -286,6 +286,8 @@ pub struct ReportContextLine {
 pub struct AdminReportView {
     pub id: String,
     pub room_id: String,
+    #[serde(default)]
+    pub message_id: String,
     pub target_user_id: String,
     pub target_username: String,
     pub target_external_user_id: Option<String>,

@@ -4,11 +4,11 @@ use chatoverlay_shared::{
     sanitize_custom_tag, sanitize_display_name, validate_badge_id, validate_nick_color,
     validate_username, AdminCustomTagsRequest, AdminDeviceRecord, AdminPlayerDiagnosticView,
     AdminReportView, AdminSecurityAlertView, AdminUserDetailView, AdminUserLookupItem,
-    AdminUsersPage, ChatMessage, ReportContextLine, UserSummary,
+    AdminUsersPage, ChatMessage, MessageKind, ReportContextLine, UserSummary,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use uuid::Uuid;
@@ -1083,7 +1083,7 @@ pub async fn create_report(
 pub async fn list_open_reports(pool: &SqlitePool) -> Result<Vec<AdminReportView>, AppError> {
     let rows = sqlx::query(
         r#"
-        SELECT id, room_id, target_user_id, target_username,
+        SELECT id, room_id, message_id, target_user_id, target_username,
                target_external_user_id, target_external_username,
                reporter_username, reason, message_text, context_json, status, created_at
         FROM reports
@@ -1103,6 +1103,7 @@ pub async fn list_open_reports(pool: &SqlitePool) -> Result<Vec<AdminReportView>
         out.push(AdminReportView {
             id: r.try_get("id")?,
             room_id: r.try_get("room_id")?,
+            message_id: r.try_get("message_id")?,
             target_user_id: r.try_get("target_user_id")?,
             target_username: r.try_get("target_username")?,
             target_external_user_id: r.try_get("target_external_user_id")?,
@@ -1116,6 +1117,357 @@ pub async fn list_open_reports(pool: &SqlitePool) -> Result<Vec<AdminReportView>
         });
     }
     Ok(out)
+}
+
+fn message_kind_to_str(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Normal => "normal",
+        MessageKind::RpAction => "rp_action",
+        MessageKind::Ooc => "ooc",
+        MessageKind::System => "system",
+    }
+}
+
+fn str_to_message_kind(raw: &str) -> MessageKind {
+    match raw {
+        "rp_action" => MessageKind::RpAction,
+        "ooc" => MessageKind::Ooc,
+        "system" => MessageKind::System,
+        _ => MessageKind::Normal,
+    }
+}
+
+fn fallback_user_summary(user_id: &str, username: &str, display_name: &str, ext_id: Option<String>) -> UserSummary {
+    UserSummary {
+        id: user_id.to_string(),
+        username: username.to_string(),
+        display_name: display_name.to_string(),
+        verified: false,
+        hide_verification: false,
+        active_badge: None,
+        badges: Vec::new(),
+        role_color: None,
+        role_name: None,
+        external_user_id: ext_id,
+        external_username: None,
+        custom_prefix: None,
+        custom_prefix_color: None,
+        custom_nick: None,
+        custom_suffix: None,
+        custom_suffix_color: None,
+    }
+}
+
+async fn hydrate_message_rows(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    rows: Vec<sqlx::sqlite::SqliteRow>,
+    channel_server_id: Option<&str>,
+) -> Result<Vec<ChatMessage>, AppError> {
+    let mut user_ids = Vec::new();
+    let mut seen_uids = HashSet::new();
+    for r in &rows {
+        let uid: String = r.try_get("user_id")?;
+        if seen_uids.insert(uid.clone()) {
+            user_ids.push(uid);
+        }
+    }
+    let summaries = fetch_public_user_summaries(pool, config, &user_ids, channel_server_id).await?;
+    let summary_map: HashMap<String, UserSummary> =
+        summaries.into_iter().map(|u| (u.id.clone(), u)).collect();
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id: String = r.try_get("id")?;
+        let room_id: String = r.try_get("room_id")?;
+        let user_id: String = r.try_get("user_id")?;
+        let kind_str: String = r.try_get("kind")?;
+        let text: String = r.try_get("text")?;
+        let created_at: i64 = r.try_get("created_at")?;
+        let author_json: String = r.try_get("author_json").unwrap_or_default();
+
+        let author = if let Some(u) = summary_map.get(&user_id) {
+            u.clone()
+        } else if let Ok(parsed) = serde_json::from_str::<UserSummary>(&author_json) {
+            parsed
+        } else {
+            fallback_user_summary(&user_id, "unknown", "Unknown", None)
+        };
+
+        out.push(ChatMessage {
+            id,
+            room_id,
+            author,
+            text,
+            kind: str_to_message_kind(&kind_str),
+            created_at,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn insert_chat_message(
+    pool: &SqlitePool,
+    version_tag: &str,
+    msg: &ChatMessage,
+) -> Result<(), AppError> {
+    let author_json =
+        serde_json::to_string(&msg.author).map_err(|e| AppError::Internal(e.to_string()))?;
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO messages (id, room_id, user_id, kind, text, created_at, version_tag, author_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "#,
+    )
+    .bind(&msg.id)
+    .bind(&msg.room_id)
+    .bind(&msg.author.id)
+    .bind(message_kind_to_str(msg.kind))
+    .bind(&msg.text)
+    .bind(msg.created_at)
+    .bind(version_tag)
+    .bind(&author_json)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn load_recent_room_messages(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    version_tag: &str,
+    room_id: &str,
+    limit: usize,
+) -> Result<Vec<ChatMessage>, AppError> {
+    let mut rows = sqlx::query(
+        r#"
+        SELECT id, room_id, user_id, kind, text, created_at, author_json
+        FROM messages
+        WHERE version_tag = ?1 AND room_id = ?2
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT ?3
+        "#,
+    )
+    .bind(version_tag)
+    .bind(room_id)
+    .bind(limit.max(1) as i64)
+    .fetch_all(pool)
+    .await?;
+
+    rows.reverse();
+    hydrate_message_rows(pool, config, rows, None).await
+}
+
+pub async fn snapshot_report_context_from_db(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    version_tag: &str,
+    room_id: &str,
+    message_id: &str,
+) -> Result<Option<(ChatMessage, Vec<ChatMessage>)>, AppError> {
+    let Some(target_row) = sqlx::query(
+        r#"
+        SELECT rowid AS rid, created_at
+        FROM messages
+        WHERE id = ?1 AND room_id = ?2 AND version_tag = ?3
+        "#,
+    )
+    .bind(message_id)
+    .bind(room_id)
+    .bind(version_tag)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let target_created: i64 = target_row.try_get("created_at")?;
+    let target_rid: i64 = target_row.try_get("rid")?;
+
+    let mut before_rows = sqlx::query(
+        r#"
+        SELECT id, room_id, user_id, kind, text, created_at, author_json
+        FROM messages
+        WHERE version_tag = ?1 AND room_id = ?2
+          AND (created_at < ?3 OR (created_at = ?3 AND rowid <= ?4))
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 6
+        "#,
+    )
+    .bind(version_tag)
+    .bind(room_id)
+    .bind(target_created)
+    .bind(target_rid)
+    .fetch_all(pool)
+    .await?;
+    before_rows.reverse();
+
+    let after_rows = sqlx::query(
+        r#"
+        SELECT id, room_id, user_id, kind, text, created_at, author_json
+        FROM messages
+        WHERE version_tag = ?1 AND room_id = ?2
+          AND (created_at > ?3 OR (created_at = ?3 AND rowid > ?4))
+        ORDER BY created_at ASC, rowid ASC
+        LIMIT 5
+        "#,
+    )
+    .bind(version_tag)
+    .bind(room_id)
+    .bind(target_created)
+    .bind(target_rid)
+    .fetch_all(pool)
+    .await?;
+
+    before_rows.extend(after_rows);
+    let hydrated = hydrate_message_rows(pool, config, before_rows, None).await?;
+    let Some(target) = hydrated.iter().find(|m| m.id == message_id).cloned() else {
+        return Ok(None);
+    };
+    Ok(Some((target, hydrated)))
+}
+
+pub async fn cleanup_expired_messages(
+    pool: &SqlitePool,
+    retention_ms: i64,
+) -> Result<u64, AppError> {
+    let cutoff = chrono::Utc::now().timestamp_millis().saturating_sub(retention_ms);
+    let res = sqlx::query(
+        r#"
+        DELETE FROM messages
+        WHERE created_at < ?1
+          AND room_id NOT IN (
+              SELECT DISTINCT room_id FROM reports WHERE status = 'open'
+          )
+        "#,
+    )
+    .bind(cutoff)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn purge_user_messages_from_db(
+    pool: &SqlitePool,
+    user_ids: &[String],
+    external_user_id: Option<&str>,
+) -> Result<u64, AppError> {
+    let mut target_ids: HashSet<String> = user_ids.iter().cloned().collect();
+    if let Some(ext) = external_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(extra) = list_user_ids_for_target(pool, None, Some(ext)).await {
+            target_ids.extend(extra);
+        }
+    }
+    let mut deleted = 0u64;
+    for uid in target_ids {
+        let res = sqlx::query(
+            r#"
+            DELETE FROM messages
+            WHERE user_id = ?1
+              AND room_id NOT IN (
+                  SELECT DISTINCT room_id FROM reports WHERE status = 'open'
+              )
+            "#,
+        )
+        .bind(&uid)
+        .execute(pool)
+        .await?;
+        deleted = deleted.saturating_add(res.rows_affected());
+    }
+    Ok(deleted)
+}
+
+pub struct ReportChatTranscript {
+    pub room_id: String,
+    pub message_id: String,
+    pub target_user_id: String,
+    pub target_username: String,
+    pub target_external_user_id: Option<String>,
+    pub reporter_username: String,
+    pub reason: String,
+    pub status: String,
+    pub created_at: i64,
+    pub messages: Vec<ChatMessage>,
+}
+
+pub async fn load_report_chat_transcript(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    report_id: &str,
+) -> Result<Option<ReportChatTranscript>, AppError> {
+    let Some(r) = sqlx::query(
+        r#"
+        SELECT id, room_id, message_id, target_user_id, target_username,
+               target_external_user_id, target_external_username,
+               reporter_username, reason, message_text, context_json, status, created_at
+        FROM reports
+        WHERE id = ?1
+        "#,
+    )
+    .bind(report_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let room_id: String = r.try_get("room_id")?;
+    let message_id: String = r.try_get("message_id")?;
+    let target_user_id: String = r.try_get("target_user_id")?;
+    let target_username: String = r.try_get("target_username")?;
+    let target_external_user_id: Option<String> = r.try_get("target_external_user_id")?;
+    let reporter_username: String = r.try_get("reporter_username")?;
+    let reason: String = r.try_get("reason")?;
+    let status: String = r.try_get("status")?;
+    let created_at: i64 = r.try_get("created_at")?;
+    let context_json: String = r.try_get("context_json")?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT id, room_id, user_id, kind, text, created_at, author_json
+        FROM messages
+        WHERE room_id = ?1
+        ORDER BY created_at ASC, rowid ASC
+        LIMIT 5000
+        "#,
+    )
+    .bind(&room_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut messages = hydrate_message_rows(pool, config, rows, None).await?;
+    if messages.is_empty() {
+        let context: Vec<ReportContextLine> =
+            serde_json::from_str(&context_json).unwrap_or_default();
+        for c in context {
+            messages.push(ChatMessage {
+                id: c.id,
+                room_id: room_id.clone(),
+                author: fallback_user_summary(
+                    &c.author_username,
+                    &c.author_username,
+                    &c.author_display_name,
+                    c.external_user_id,
+                ),
+                text: c.text,
+                kind: MessageKind::Normal,
+                created_at: c.created_at,
+            });
+        }
+    }
+
+    Ok(Some(ReportChatTranscript {
+        room_id,
+        message_id,
+        target_user_id,
+        target_username,
+        target_external_user_id,
+        reporter_username,
+        reason,
+        status,
+        created_at,
+        messages,
+    }))
 }
 
 pub struct AppliedBanInfo {
@@ -3232,5 +3584,109 @@ mod tests {
         let diags = list_player_diagnostics(&pool, 10).await.unwrap();
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].reason, "test_player_fallback");
+    }
+
+    #[tokio::test]
+    async fn message_logging_retention_and_report_pinning() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+        let now = chrono::Utc::now().timestamp_millis();
+        let eight_days_ms = 8 * 24 * 60 * 60 * 1000;
+        let seven_days_ms = 7 * 24 * 60 * 60 * 1000;
+
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES ('u_a', 'Alice', 'Alice', 'hash', ?1)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES ('u_b', 'Bob', 'Bob', 'hash', ?1)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (summary_a, _) = fetch_user_summary_with_admin(&pool, &cfg, "u_a", None)
+            .await
+            .unwrap()
+            .unwrap();
+        let (summary_b, _) = fetch_user_summary_with_admin(&pool, &cfg, "u_b", None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Insert 45 messages in room_1 (older than 7d for first 5, recent for last 40)
+        for i in 0..45 {
+            let ts = if i < 5 {
+                now - eight_days_ms + (i as i64) * 1000
+            } else {
+                now - 60_000 + (i as i64) * 1000
+            };
+            let msg = ChatMessage {
+                id: format!("m-{i}"),
+                room_id: "inst:1:room_1".to_string(),
+                author: if i % 2 == 0 { summary_a.clone() } else { summary_b.clone() },
+                text: format!("msg {i}"),
+                kind: MessageKind::Normal,
+                created_at: ts,
+            };
+            insert_chat_message(&pool, "ver1", &msg).await.unwrap();
+        }
+
+        // Old message in room_2 (with open report) and room_3 (no open report)
+        let reported_msg = ChatMessage {
+            id: "rep-msg-1".to_string(),
+            room_id: "inst:1:room_reported".to_string(),
+            author: summary_a.clone(),
+            text: "bad spam".to_string(),
+            kind: MessageKind::Normal,
+            created_at: now - eight_days_ms,
+        };
+        insert_chat_message(&pool, "ver1", &reported_msg).await.unwrap();
+        let unpinned_old = ChatMessage {
+            id: "old-msg-1".to_string(),
+            room_id: "inst:1:room_old".to_string(),
+            author: summary_b.clone(),
+            text: "old normal chat".to_string(),
+            kind: MessageKind::Normal,
+            created_at: now - eight_days_ms,
+        };
+        insert_chat_message(&pool, "ver1", &unpinned_old).await.unwrap();
+
+        // Last 40 restore in chronological order
+        let restored = load_recent_room_messages(&pool, &cfg, "ver1", "inst:1:room_1", 40)
+            .await
+            .unwrap();
+        assert_eq!(restored.len(), 40);
+        assert_eq!(restored.first().unwrap().id, "m-5");
+        assert_eq!(restored.last().unwrap().id, "m-44");
+
+        // File an open report on `inst:1:room_reported`
+        let rep_id = create_report(
+            &pool,
+            "inst:1:room_reported",
+            &reported_msg,
+            std::slice::from_ref(&reported_msg),
+            "u_b",
+            "Bob",
+            "Spam",
+        )
+        .await
+        .unwrap();
+
+        // Cleanup >7d removes `room_old` and old 5 from `room_1`, but KEEPS `room_reported`!
+        let deleted = cleanup_expired_messages(&pool, seven_days_ms).await.unwrap();
+        assert_eq!(deleted, 6);
+
+        let transcript = load_report_chat_transcript(&pool, &cfg, &rep_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transcript.messages.len(), 1);
+        assert_eq!(transcript.messages[0].id, "rep-msg-1");
+
+        // Once the report is dismissed, cleanup removes the >7d message
+        dismiss_report(&pool, &rep_id).await.unwrap();
+        let deleted_after = cleanup_expired_messages(&pool, seven_days_ms).await.unwrap();
+        assert_eq!(deleted_after, 1);
     }
 }

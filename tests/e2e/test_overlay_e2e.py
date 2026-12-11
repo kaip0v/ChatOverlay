@@ -214,11 +214,11 @@ def test_overlay_lifecycle_and_visual_stages(tmp_path):
             desc="ChatOverlay visible and anchored to mock game",
         )
 
-        # Wait for all 6 E2E visual stage captures (passive, input, settings, collapsed, emoji_large, emoji_shrunk)
+        # Wait for all 7 E2E visual stage captures (passive, input, settings, collapsed, emoji_large, emoji_shrunk, blur_tabs_typing)
         wait_until(
-            lambda: all((e2e_shot_dir / f"stage_{i}.rgba").exists() for i in range(6)),
+            lambda: all((e2e_shot_dir / f"stage_{i}.rgba").exists() for i in range(7)),
             timeout=15.0,
-            desc="all 6 rendered RGBA frames captured",
+            desc="all 7 rendered RGBA frames captured",
         )
 
         ov_hwnd, _, ov_vis, ov_rect, ov_ex = find_main_overlay_window(overlay_proc.pid)
@@ -234,6 +234,7 @@ def test_overlay_lifecycle_and_visual_stages(tmp_path):
             "04_collapsed_pill.png",
             "05_emoji_large.png",
             "06_emoji_shrunk.png",
+            "07_blur_tabs_typing.png",
         ]
         for idx, name in enumerate(names):
             composite_rgba_over_mock_game(e2e_shot_dir / f"stage_{idx}.rgba", ARTIFACT_DIR / name)
