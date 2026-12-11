@@ -22,6 +22,13 @@ pub fn api_router() -> Router<AppState> {
         .route("/favicon.ico", get(admin_routes::favicon_ico))
         .route("/logo.svg", get(admin_routes::logo_svg))
         .route("/apple-touch-icon.png", get(admin_routes::apple_touch_icon))
+        .route("/", get(admin_routes::home_page))
+        .route("/web-common.css", get(admin_routes::web_common_css))
+        .route("/home.css", get(admin_routes::home_css))
+        .route("/home.js", get(admin_routes::home_js))
+        .route("/sessions", get(admin_routes::sessions_page))
+        .route("/sessions.css", get(admin_routes::sessions_css))
+        .route("/sessions.js", get(admin_routes::sessions_js))
         .route("/admin", get(admin_routes::admin_page))
         .route("/admin/styles.css", get(admin_routes::admin_css))
         .route("/admin/app.js", get(admin_routes::admin_js))
@@ -33,8 +40,21 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/auth/refresh", post(auth_routes::refresh))
         .route("/api/auth/logout-all", post(auth_routes::logout_all))
         .route("/api/me", get(auth_routes::me))
-        .route("/api/admin/session", post(admin_routes::create_admin_session))
+        .route(
+            "/api/admin/session",
+            get(admin_routes::get_admin_session).post(admin_routes::create_admin_session),
+        )
         .route("/api/admin/logout", post(admin_routes::logout_admin_session))
+        .route("/api/admin/overview", get(admin_routes::admin_overview_handler))
+        .route("/api/admin/sessions", get(admin_routes::admin_sessions_handler))
+        .route(
+            "/api/admin/sessions/messages",
+            get(admin_routes::admin_session_messages_handler),
+        )
+        .route(
+            "/api/admin/sessions/send",
+            post(admin_routes::admin_session_send_handler),
+        )
         .route("/api/admin/events", get(admin_routes::admin_events_sse))
         .route("/api/admin/reports", get(admin_routes::get_reports))
         .route("/api/admin/bans", get(admin_routes::get_bans))

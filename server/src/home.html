@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ChatOverlay — Игровой чат-оверлей</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/web-common.css" />
+  <link rel="stylesheet" href="/home.css" />
+</head>
+<body>
+<div class="site-shell">
+  <header class="topbar">
+    <div class="brand">
+      <img src="/logo.svg" class="brand-logo" alt="ChatOverlay" width="28" height="28" />
+      <span class="brand-title">ChatOverlay</span>
+      <span class="brand-pill">Admin Preview</span>
+    </div>
+
+    <div class="topbar-right">
+      <nav id="topNav" class="top-nav hidden" aria-label="Разделы">
+        <a href="/" class="nav-link active">Главная</a>
+        <a href="/sessions" class="nav-link">Сессии и чат</a>
+        <a href="/admin" class="nav-link">Админка</a>
+      </nav>
+      <span id="status" class="status-badge">Проверка доступа…</span>
+      <button id="btnLogout" class="btn btn-sm hidden" type="button">Выйти</button>
+    </div>
+  </header>
+
+  <section id="loginBox" class="card login-card hidden">
+    <h2>Закрытый предпросмотр</h2>
+    <p class="login-desc">Главная страница и просмотр сессий временно доступны только администратору. Приложите файл ключа доступа.</p>
+    <div id="keyDropZone" class="drop-zone" tabindex="0">
+      <input id="keyFileInput" type="file" accept=".key,.txt,text/plain" class="hidden" />
+      <span>Перетащите файл <strong>.admin.key</strong> или <strong>.txt</strong> сюда, либо <u>выберите файл</u></span>
+    </div>
+  </section>
+
+  <main id="homeBody" class="hidden">
+    <section class="hero-grid">
+      <div class="hero-copy card">
+        <h1 class="hero-title">Чат поверх игры, который не мешает играть</h1>
+        <p class="hero-lead">
+          Портативный Windows-оверлей <strong>ChatOverlay.exe</strong> автоматически определяет текущий игровой сервер по локальным логам, синхронизирует общий чат лобби и личные сообщения, и полностью пропускает клики в игру.
+        </p>
+
+        <div class="hero-actions">
+          <a id="btnDownloadExe" class="btn btn-primary" href="/releases/ChatOverlay.exe">
+            Скачать ChatOverlay.exe
+          </a>
+          <a id="btnGithubReleases" class="btn" href="https://github.com/kaip0v/ChatOverlay/releases/latest" target="_blank" rel="noopener noreferrer">
+            GitHub Releases
+          </a>
+        </div>
+
+        <div class="release-meta">
+          <span>Версия: <strong id="relVersion">—</strong></span>
+          <span>Размер: <strong id="relSize">—</strong></span>
+          <span id="relNotes" class="release-notes"></span>
+        </div>
+      </div>
+
+      <aside class="card telemetry-card">
+        <div class="telemetry-head">
+          <span class="telemetry-label">Сейчас онлайн</span>
+          <span class="telemetry-live-pill">
+            <span class="dot-live"></span>
+            Live
+          </span>
+        </div>
+
+        <div class="telemetry-main">
+          <div id="liveInGameCount" class="telemetry-number">0</div>
+          <div class="telemetry-sub">игроков в активных игровых сессиях</div>
+        </div>
+
+        <div class="telemetry-stats">
+          <div class="stat-cell">
+            <span class="stat-label">Активных серверов</span>
+            <strong id="liveRoomsCount" class="stat-val">0</strong>
+          </div>
+          <div class="stat-cell">
+            <span class="stat-label">Подключено клиентов</span>
+            <strong id="liveTotalOnline" class="stat-val">0</strong>
+          </div>
+        </div>
+
+        <a class="btn telemetry-cta" href="/sessions">Открыть сессии и веб-чат</a>
+      </aside>
+    </section>
+
+    <section class="pillars-grid">
+      <article class="card pillar-card">
+        <h2>Один файл без установки</h2>
+        <p>Никаких инсталляторов, Electron и WebView2. Нативный бинарник на Rust запускается мгновенно и занимает ~20–30 МБ памяти.</p>
+      </article>
+      <article class="card pillar-card">
+        <h2>Без инжекта и чтения памяти</h2>
+        <p>Адаптер бережно читает только локальные логи игры, чтобы подключить вас к комнате именно того сервера, на котором вы находитесь.</p>
+      </article>
+      <article class="card pillar-card">
+        <h2>По-элементный Click-Through</h2>
+        <p>В пассивном режиме фон плавно затухает, а клики мыши проходят сквозь текст чата прямо в игру.</p>
+      </article>
+    </section>
+  </main>
+</div>
+
+<script src="/home.js"></script>
+</body>
+</html>

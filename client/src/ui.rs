@@ -1327,6 +1327,7 @@ impl ChatOverlayApp {
                     text: "Всем привет! Проверяю чат поверх игры".into(),
                     kind: MessageKind::Normal,
                     created_at: now,
+                    from_web: false,
                 });
                 self.messages.push_back(ChatMessage {
                     id: "e2e-2".into(),
@@ -1352,6 +1353,7 @@ impl ChatOverlayApp {
                     text: "*достаёт ключи от Bayro и заводит двигатель*".into(),
                     kind: MessageKind::RpAction,
                     created_at: now + 1,
+                    from_web: false,
                 });
                 self.messages.push_back(ChatMessage {
                     id: "e2e-3".into(),
@@ -1377,6 +1379,7 @@ impl ChatOverlayApp {
                     text: "// @Tester1 всё ровно работает".into(),
                     kind: MessageKind::Ooc,
                     created_at: now + 2,
+                    from_web: false,
                 });
             }
             if drv.stage == 2 {
@@ -1450,6 +1453,7 @@ impl ChatOverlayApp {
                 text: "Всем привет! Проверяю чат поверх игры".into(),
                 kind: MessageKind::Normal,
                 created_at: now,
+                from_web: false,
             });
             self.messages.push_back(ChatMessage {
                 id: "e2e-2".into(),
@@ -1475,6 +1479,7 @@ impl ChatOverlayApp {
                 text: "*достаёт ключи от Bayro и заводит двигатель*".into(),
                 kind: MessageKind::RpAction,
                 created_at: now + 1,
+                from_web: false,
             });
             self.messages.push_back(ChatMessage {
                 id: "e2e-3".into(),
@@ -1500,6 +1505,7 @@ impl ChatOverlayApp {
                 text: "// @Tester1 всё ровно работает".into(),
                 kind: MessageKind::Ooc,
                 created_at: now + 2,
+                from_web: false,
             });
             self.dm_threads.push(DmThread {
                 room_id: "dm:u1:u2".into(),
@@ -1607,6 +1613,7 @@ impl ChatOverlayApp {
                         text: format!("Строка чата #{idx} для проверки плавного затухания и размытия под кнопками и строкой печати"),
                         kind: MessageKind::Normal,
                         created_at: now,
+                        from_web: false,
                     });
                 }
                 if let Some(ref rid) = self.active_room_id {
@@ -2242,6 +2249,7 @@ impl ChatOverlayApp {
                                         &[self_username, self_ext_username, self_display, self_custom_nick],
                                     );
                                     let author_offline = !is_dm_tab
+                                        && !msg.from_web
                                         && self.room_members_synced
                                         && msg.kind != MessageKind::System
                                         && !self.room_online_users.contains(&msg.author.id);
@@ -2496,6 +2504,7 @@ impl ChatOverlayApp {
                                         EdgeBlurParams {
                                             band_rect,
                                             feed_rect,
+                                            pill_rect: band_rect,
                                             corner_radius_pt: 6.0 * scale,
                                             edge: BlurEdge::Top,
                                             max_radius_pt: 9.0 * scale,
@@ -2511,7 +2520,8 @@ impl ChatOverlayApp {
                                 }
                             }
 
-                            // Typing indicator: single-line frosted glass pill with progressive blur & fade behind it
+                            // Typing indicator: crisp text floating directly over localized feathered blur
+                            // (only blurred when chat backdrop is active; passive mode sits below feed_rect with zero blur).
                             let typing_names = if self.config.show_typing_indicator {
                                 self.active_typing_names_for_tab()
                             } else {
@@ -2525,63 +2535,74 @@ impl ChatOverlayApp {
                                     &typ_font,
                                     (chat_width - 36.0 * scale).max(80.0),
                                 );
-                                let typ_y_off = egui::lerp((22.0 * scale)..=(-7.0 * scale), fade);
+                                let typ_y_off = egui::lerp((22.0 * scale)..=(-6.0 * scale), fade);
                                 let typ_origin =
-                                    feed_rect.left_bottom() + Vec2::new(10.0 * scale, typ_y_off);
-                                let pill_alpha = if fade <= 0.02 { 165 } else { 180 };
+                                    feed_rect.left_bottom() + Vec2::new(12.0 * scale, typ_y_off);
+                                let typ_galley = ctx.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        typ_label.clone(),
+                                        typ_font.clone(),
+                                        Color32::from_rgb(0xF2, 0xF5, 0xFA),
+                                    )
+                                });
+                                let typ_shadow_galley = ctx.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        typ_label.clone(),
+                                        typ_font.clone(),
+                                        Color32::from_rgba_unmultiplied(
+                                            0,
+                                            0,
+                                            0,
+                                            if fade > 0.03 { 150 } else { 215 },
+                                        ),
+                                    )
+                                });
                                 let typ_area = egui::Area::new(egui::Id::new("overlay_typing_indicator"))
                                     .pivot(egui::Align2::LEFT_BOTTOM)
                                     .fixed_pos(typ_origin)
                                     .order(egui::Order::Foreground)
                                     .interactable(false)
                                     .show(ctx, |ui| {
-                                        egui::Frame::NONE
-                                            .fill(Color32::from_rgba_unmultiplied(16, 18, 26, pill_alpha))
-                                            .stroke(Stroke::new(
-                                                1.0_f32,
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-                                            ))
-                                            .corner_radius(btn_rounding)
-                                            .inner_margin(Margin::symmetric(
-                                                (8.0 * scale).round() as i8,
-                                                (3.0 * scale).round() as i8,
-                                            ))
-                                            .show(ui, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(typ_label)
-                                                            .font(typ_font)
-                                                            .color(Color32::from_rgb(0xE8, 0xEC, 0xF5)),
-                                                    )
-                                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                                );
-                                            });
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            typ_galley.size() + Vec2::new(0.0, 2.0 * scale),
+                                            egui::Sense::hover(),
+                                        );
+                                        let p = ui.painter();
+                                        p.galley(
+                                            rect.min + Vec2::new(0.8 * scale, 1.0 * scale),
+                                            typ_shadow_galley,
+                                            Color32::TRANSPARENT,
+                                        );
+                                        p.galley(rect.min, typ_galley, Color32::TRANSPARENT);
                                     });
                                 let typ_rect = typ_area.response.rect;
-                                let band_top = (typ_rect.top() - 24.0 * scale)
-                                    .min(feed_rect.bottom() - 26.0 * scale)
-                                    .max(feed_rect.top());
-                                if feed_rect.bottom() > band_top + 2.0 {
-                                    let band_rect = Rect::from_min_max(
-                                        Pos2::new(feed_rect.left(), band_top),
-                                        feed_rect.right_bottom(),
-                                    );
-                                    let mid_painter = ctx.layer_painter(egui::LayerId::new(
-                                        egui::Order::Middle,
-                                        egui::Id::new("typing_ind_grad"),
-                                    ));
-                                    self.edge_blur.paint_edge_blur(
-                                        &mid_painter,
-                                        EdgeBlurParams {
-                                            band_rect,
-                                            feed_rect,
-                                            corner_radius_pt: 6.0 * scale,
-                                            edge: BlurEdge::Bottom,
-                                            max_radius_pt: 8.5 * scale,
-                                            bg_fade: fade,
-                                            intensity: if fade > 0.02 { 1.0 } else { 0.85 },
-                                        },
-                                    );
+                                if fade > 0.03 {
+                                    let pill_rect = typ_rect
+                                        .expand2(Vec2::new(10.0 * scale, 4.0 * scale))
+                                        .intersect(feed_rect);
+                                    let band_rect = pill_rect
+                                        .expand2(Vec2::new(16.0 * scale, 13.0 * scale))
+                                        .intersect(feed_rect);
+                                    if band_rect.width() > 4.0 && band_rect.height() > 4.0 {
+                                        let blur_intensity = ((fade - 0.03) / 0.97).clamp(0.0, 1.0);
+                                        let mid_painter = ctx.layer_painter(egui::LayerId::new(
+                                            egui::Order::Middle,
+                                            egui::Id::new("typing_ind_grad"),
+                                        ));
+                                        self.edge_blur.paint_edge_blur(
+                                            &mid_painter,
+                                            EdgeBlurParams {
+                                                band_rect,
+                                                feed_rect,
+                                                pill_rect,
+                                                corner_radius_pt: 6.0 * scale,
+                                                edge: BlurEdge::Pill,
+                                                max_radius_pt: 12.0 * scale,
+                                                bg_fade: fade,
+                                                intensity: blur_intensity,
+                                            },
+                                        );
+                                    }
                                 }
                             }
 
@@ -5207,8 +5228,14 @@ fn render_message_row(
     let badge_sz = (font_px * 0.92).max(11.0 * scale);
     let emoji_sz = (font_px * 1.12).max(13.0 * scale);
     let offline_icon_sz = (font_px * 0.54).max(7.5 * scale);
+    let web_icon_sz = (font_px * 0.88).max(11.0 * scale);
     let (offline_spacer_str, offline_spacer_w) = if author_offline {
         badge_spacer_text(ui, &regular_font, offline_icon_sz + 4.0 * scale)
+    } else {
+        (String::new(), 0.0)
+    };
+    let (web_spacer_str, web_spacer_w) = if msg.from_web {
+        badge_spacer_text(ui, &regular_font, web_icon_sz + 4.0 * scale)
     } else {
         (String::new(), 0.0)
     };
@@ -5304,7 +5331,7 @@ fn render_message_row(
                 char_cursor += tag.chars().count();
             }
 
-            // Offline indicator layer right BEFORE prefix / badge
+            // Offline indicator layer right BEFORE web/prefix/badge
             if !offline_spacer_str.is_empty() {
                 job.append(
                     &offline_spacer_str,
@@ -5316,6 +5343,20 @@ fn render_message_row(
                     },
                 );
                 char_cursor += offline_spacer_str.chars().count();
+            }
+
+            // Grey globe icon when sent from web
+            if !web_spacer_str.is_empty() {
+                job.append(
+                    &web_spacer_str,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: regular_font.clone(),
+                        color: Color32::TRANSPARENT,
+                        ..Default::default()
+                    },
+                );
+                char_cursor += web_spacer_str.chars().count();
             }
 
             // Custom prefix OR badge slot BEFORE nickname
@@ -5521,11 +5562,21 @@ fn render_message_row(
                 Stroke::new(off_sw, OFFLINE_TEXT_COLOR),
             );
         }
+        if msg.from_web {
+            let globe_center = Pos2::new(
+                rect.left() + dm_w + offline_spacer_w + web_icon_sz * 0.5,
+                line_cy,
+            );
+            draw_web_globe_icon_at(p, globe_center, web_icon_sz, scale, shadow_color);
+        }
         if let Some(badge_id) = effective_badge {
-            let badge_center = Pos2::new(rect.left() + dm_w + offline_spacer_w + badge_sz * 0.5, line_cy);
+            let badge_center = Pos2::new(
+                rect.left() + dm_w + offline_spacer_w + web_spacer_w + badge_sz * 0.5,
+                line_cy,
+            );
             draw_badge_icon_at(p, badge_center, badge_sz, badge_id);
         }
-        let nick_x_off = dm_w + offline_spacer_w + custom_prefix_w + badge_spacer_w;
+        let nick_x_off = dm_w + offline_spacer_w + web_spacer_w + custom_prefix_w + badge_spacer_w;
         if show_verified {
             let verif_center = Pos2::new(
                 rect.left() + nick_x_off + nick_w + space_w + verif_spacer_w * 0.5,
@@ -5650,6 +5701,63 @@ fn badge_label(badge_id: &str) -> &str {
         "vip" => "VIP",
         other => other,
     }
+}
+
+/// Monochrome grey globe vector icon indicating a message sent from the web interface.
+fn draw_web_globe_icon_at(
+    p: &egui::Painter,
+    c: Pos2,
+    size: f32,
+    scale: f32,
+    shadow_color: Color32,
+) {
+    let r = size * 0.45;
+    let sw = (1.35 * scale).max(1.1);
+    let inner_sw = (1.1 * scale).max(0.95);
+    let col = Color32::from_rgb(0x9A, 0xA3, 0xB2);
+    let sh_off = Vec2::new(0.8 * scale, 0.8 * scale);
+
+    let paint_pass = |center: Pos2, c_stroke: Color32, outer_w: f32, in_w: f32| {
+        p.circle_stroke(center, r, Stroke::new(outer_w, c_stroke));
+        // Equator
+        p.line_segment(
+            [Pos2::new(center.x - r, center.y), Pos2::new(center.x + r, center.y)],
+            Stroke::new(in_w, c_stroke),
+        );
+        // Subtle latitude chords
+        let lat_y = r * 0.48;
+        let lat_x = (r * r - lat_y * lat_y).max(0.0).sqrt();
+        p.line_segment(
+            [Pos2::new(center.x - lat_x, center.y - lat_y), Pos2::new(center.x + lat_x, center.y - lat_y)],
+            Stroke::new(in_w * 0.9, c_stroke),
+        );
+        p.line_segment(
+            [Pos2::new(center.x - lat_x, center.y + lat_y), Pos2::new(center.x + lat_x, center.y + lat_y)],
+            Stroke::new(in_w * 0.9, c_stroke),
+        );
+        // Vertical meridian ellipse (left + right arcs)
+        let mx = r * 0.46;
+        let my = r * 0.56;
+        let left_arc = vec![
+            Pos2::new(center.x, center.y - r),
+            Pos2::new(center.x - mx * 0.78, center.y - my),
+            Pos2::new(center.x - mx, center.y),
+            Pos2::new(center.x - mx * 0.78, center.y + my),
+            Pos2::new(center.x, center.y + r),
+        ];
+        let right_arc = vec![
+            Pos2::new(center.x, center.y - r),
+            Pos2::new(center.x + mx * 0.78, center.y - my),
+            Pos2::new(center.x + mx, center.y),
+            Pos2::new(center.x + mx * 0.78, center.y + my),
+            Pos2::new(center.x, center.y + r),
+        ];
+        p.add(egui::Shape::line(left_arc, Stroke::new(in_w, c_stroke)));
+        p.add(egui::Shape::line(right_arc, Stroke::new(in_w, c_stroke)));
+    };
+
+    paint_pass(c + sh_off, shadow_color, sw, inner_sw);
+    paint_pass(c, col, sw, inner_sw);
 }
 
 /// Client-side badge icon registry mapped from short server string IDs.
@@ -6625,6 +6733,7 @@ mod tests {
             text: "Hello!".into(),
             kind: MessageKind::Normal,
             created_at: 1,
+            from_web: false,
         };
         app.messages.push_back(msg.clone());
         step_frames(&ctx, &mut app, &mut t, 2, vec![]);
@@ -6734,6 +6843,7 @@ mod tests {
             text: "Всем привет".into(),
             kind: MessageKind::Normal,
             created_at: 10,
+            from_web: false,
         });
 
         let _ = evt_tx.send(NetEvent::RoomMembers {
@@ -6938,6 +7048,7 @@ mod tests {
             text: "Test message".into(),
             kind: MessageKind::Normal,
             created_at: 1,
+            from_web: false,
         };
         app.context_menu = Some(MessageContextMenu {
             pos: Pos2::new(60.0, 100.0),
@@ -7002,6 +7113,7 @@ mod tests {
             text: "old".into(),
             kind: MessageKind::Normal,
             created_at: now - 5_000,
+            from_web: false,
         });
         app.clear_chat_visually();
         assert!(app.messages.is_empty());
@@ -7017,6 +7129,7 @@ mod tests {
                 text: "old".into(),
                 kind: MessageKind::Normal,
                 created_at: cutoff - 10,
+                from_web: false,
             },
             ChatMessage {
                 id: "m2".into(),
@@ -7025,6 +7138,7 @@ mod tests {
                 text: "fresh".into(),
                 kind: MessageKind::Normal,
                 created_at: cutoff + 50,
+                from_web: true,
             },
         ];
         let kept: Vec<_> = incoming
@@ -7033,5 +7147,34 @@ mod tests {
             .collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].id, "m2");
+    }
+
+    #[test]
+    fn web_message_renders_cleanly_without_offline_dimming() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = make_test_app(&ctx);
+        app.room_members_synced = true;
+        app.active_room_id = Some("inst:1:1".into());
+        let mut t = 1.0_f64;
+
+        let mut web_author = test_user();
+        web_author.id = "u_kaip".into();
+        web_author.username = "kaip0v".into();
+        web_author.display_name = "kaip0v".into();
+        web_author.verified = true;
+        web_author.active_badge = Some("developer".into());
+
+        app.messages.push_back(ChatMessage {
+            id: "m_web_1".into(),
+            room_id: "inst:1:1".into(),
+            author: web_author,
+            text: "Сообщение с сайта".into(),
+            kind: MessageKind::Normal,
+            created_at: 100,
+            from_web: true,
+        });
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert_eq!(app.messages.len(), 1);
+        assert!(app.messages[0].from_web);
     }
 }

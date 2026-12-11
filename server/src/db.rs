@@ -1185,6 +1185,7 @@ async fn hydrate_message_rows(
         let text: String = r.try_get("text")?;
         let created_at: i64 = r.try_get("created_at")?;
         let author_json: String = r.try_get("author_json").unwrap_or_default();
+        let from_web_flag: i64 = r.try_get("from_web").unwrap_or(0);
 
         let author = if let Some(u) = summary_map.get(&user_id) {
             u.clone()
@@ -1201,6 +1202,7 @@ async fn hydrate_message_rows(
             text,
             kind: str_to_message_kind(&kind_str),
             created_at,
+            from_web: from_web_flag != 0,
         });
     }
     Ok(out)
@@ -1215,8 +1217,8 @@ pub async fn insert_chat_message(
         serde_json::to_string(&msg.author).map_err(|e| AppError::Internal(e.to_string()))?;
     sqlx::query(
         r#"
-        INSERT OR IGNORE INTO messages (id, room_id, user_id, kind, text, created_at, version_tag, author_json)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        INSERT OR IGNORE INTO messages (id, room_id, user_id, kind, text, created_at, version_tag, author_json, from_web)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         "#,
     )
     .bind(&msg.id)
@@ -1227,9 +1229,141 @@ pub async fn insert_chat_message(
     .bind(msg.created_at)
     .bind(version_tag)
     .bind(&author_json)
+    .bind(if msg.from_web { 1_i64 } else { 0_i64 })
     .execute(pool)
     .await?;
     Ok(())
+}
+
+pub async fn insert_chat_messages_batch(
+    pool: &SqlitePool,
+    batch: &[(String, ChatMessage)],
+) -> Result<(), AppError> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    for (version_tag, msg) in batch {
+        let author_json =
+            serde_json::to_string(&msg.author).map_err(|e| AppError::Internal(e.to_string()))?;
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO messages (id, room_id, user_id, kind, text, created_at, version_tag, author_json, from_web)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "#,
+        )
+        .bind(&msg.id)
+        .bind(&msg.room_id)
+        .bind(&msg.author.id)
+        .bind(message_kind_to_str(msg.kind))
+        .bind(&msg.text)
+        .bind(msg.created_at)
+        .bind(version_tag)
+        .bind(&author_json)
+        .bind(if msg.from_web { 1_i64 } else { 0_i64 })
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LoggedRoomSummary {
+    pub version_tag: String,
+    pub room_id: String,
+    pub last_message_at: i64,
+    pub message_count: i64,
+}
+
+pub async fn list_recent_logged_rooms(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<LoggedRoomSummary>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT version_tag, room_id, MAX(created_at) AS last_at, COUNT(*) AS cnt
+        FROM messages
+        GROUP BY version_tag, room_id
+        ORDER BY last_at DESC
+        LIMIT ?1
+        "#,
+    )
+    .bind(limit.clamp(1, 200))
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(LoggedRoomSummary {
+            version_tag: r.try_get("version_tag")?,
+            room_id: r.try_get("room_id")?,
+            last_message_at: r.try_get("last_at")?,
+            message_count: r.try_get("cnt")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn fetch_web_admin_sender(
+    pool: &SqlitePool,
+    config: &AppConfig,
+) -> Result<UserSummary, AppError> {
+    let row = sqlx::query(
+        r#"
+        SELECT u.id
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE LOWER(u.username) = 'kaip0v'
+           OR LOWER(el.external_username) = 'kaip0v'
+           OR LOWER(u.log_external_username) = 'kaip0v'
+           OR LOWER(u.display_name) = 'kaip0v'
+        ORDER BY u.is_admin DESC, u.last_seen_at DESC
+        LIMIT 1
+        "#,
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(r) = row {
+        let uid: String = r.try_get("id")?;
+        if let Some((mut summary, _)) = fetch_user_summary_with_admin(pool, config, &uid, None).await? {
+            summary.badges.clear();
+            return Ok(summary);
+        }
+    }
+
+    if let Some(admin_row) = sqlx::query(
+        "SELECT id FROM users WHERE is_admin != 0 ORDER BY last_seen_at DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?
+    {
+        let uid: String = admin_row.try_get("id")?;
+        if let Some((mut summary, _)) = fetch_user_summary_with_admin(pool, config, &uid, None).await? {
+            summary.badges.clear();
+            return Ok(summary);
+        }
+    }
+
+    Ok(UserSummary {
+        id: "web-kaip0v".to_string(),
+        username: "kaip0v".to_string(),
+        display_name: "kaip0v".to_string(),
+        verified: true,
+        hide_verification: false,
+        active_badge: Some("developer".to_string()),
+        badges: Vec::new(),
+        role_color: None,
+        role_name: Some("Admin".to_string()),
+        external_user_id: None,
+        external_username: Some("kaip0v".to_string()),
+        custom_prefix: None,
+        custom_prefix_color: None,
+        custom_nick: None,
+        custom_suffix: None,
+        custom_suffix_color: None,
+    })
 }
 
 pub async fn load_recent_room_messages(
@@ -1241,7 +1375,7 @@ pub async fn load_recent_room_messages(
 ) -> Result<Vec<ChatMessage>, AppError> {
     let mut rows = sqlx::query(
         r#"
-        SELECT id, room_id, user_id, kind, text, created_at, author_json
+        SELECT id, room_id, user_id, kind, text, created_at, author_json, from_web
         FROM messages
         WHERE version_tag = ?1 AND room_id = ?2
         ORDER BY created_at DESC, rowid DESC
@@ -1286,7 +1420,7 @@ pub async fn snapshot_report_context_from_db(
 
     let mut before_rows = sqlx::query(
         r#"
-        SELECT id, room_id, user_id, kind, text, created_at, author_json
+        SELECT id, room_id, user_id, kind, text, created_at, author_json, from_web
         FROM messages
         WHERE version_tag = ?1 AND room_id = ?2
           AND (created_at < ?3 OR (created_at = ?3 AND rowid <= ?4))
@@ -1304,7 +1438,7 @@ pub async fn snapshot_report_context_from_db(
 
     let after_rows = sqlx::query(
         r#"
-        SELECT id, room_id, user_id, kind, text, created_at, author_json
+        SELECT id, room_id, user_id, kind, text, created_at, author_json, from_web
         FROM messages
         WHERE version_tag = ?1 AND room_id = ?2
           AND (created_at > ?3 OR (created_at = ?3 AND rowid > ?4))
@@ -1332,19 +1466,32 @@ pub async fn cleanup_expired_messages(
     retention_ms: i64,
 ) -> Result<u64, AppError> {
     let cutoff = chrono::Utc::now().timestamp_millis().saturating_sub(retention_ms);
-    let res = sqlx::query(
-        r#"
-        DELETE FROM messages
-        WHERE created_at < ?1
-          AND room_id NOT IN (
-              SELECT DISTINCT room_id FROM reports WHERE status = 'open'
-          )
-        "#,
-    )
-    .bind(cutoff)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected())
+    let mut total_deleted = 0_u64;
+    loop {
+        let res = sqlx::query(
+            r#"
+            DELETE FROM messages
+            WHERE rowid IN (
+                SELECT rowid FROM messages
+                WHERE created_at < ?1
+                  AND room_id NOT IN (
+                      SELECT DISTINCT room_id FROM reports WHERE status = 'open'
+                  )
+                LIMIT 1000
+            )
+            "#,
+        )
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+        let affected = res.rows_affected();
+        total_deleted += affected;
+        if affected < 1000 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(total_deleted)
 }
 
 pub async fn purge_user_messages_from_db(
@@ -1424,7 +1571,7 @@ pub async fn load_report_chat_transcript(
 
     let rows = sqlx::query(
         r#"
-        SELECT id, room_id, user_id, kind, text, created_at, author_json
+        SELECT id, room_id, user_id, kind, text, created_at, author_json, from_web
         FROM messages
         WHERE room_id = ?1
         ORDER BY created_at ASC, rowid ASC
@@ -1452,6 +1599,7 @@ pub async fn load_report_chat_transcript(
                 text: c.text,
                 kind: MessageKind::Normal,
                 created_at: c.created_at,
+                from_web: false,
             });
         }
     }
@@ -3103,6 +3251,7 @@ mod tests {
             text: "bad words".to_string(),
             kind: MessageKind::Normal,
             created_at: now,
+            from_web: false,
         };
         let rid = create_report(
             &pool,
@@ -3628,6 +3777,7 @@ mod tests {
                 text: format!("msg {i}"),
                 kind: MessageKind::Normal,
                 created_at: ts,
+                from_web: false,
             };
             insert_chat_message(&pool, "ver1", &msg).await.unwrap();
         }
@@ -3640,6 +3790,7 @@ mod tests {
             text: "bad spam".to_string(),
             kind: MessageKind::Normal,
             created_at: now - eight_days_ms,
+            from_web: false,
         };
         insert_chat_message(&pool, "ver1", &reported_msg).await.unwrap();
         let unpinned_old = ChatMessage {
@@ -3649,6 +3800,7 @@ mod tests {
             text: "old normal chat".to_string(),
             kind: MessageKind::Normal,
             created_at: now - eight_days_ms,
+            from_web: false,
         };
         insert_chat_message(&pool, "ver1", &unpinned_old).await.unwrap();
 
@@ -3688,5 +3840,36 @@ mod tests {
         dismiss_report(&pool, &rep_id).await.unwrap();
         let deleted_after = cleanup_expired_messages(&pool, seven_days_ms).await.unwrap();
         assert_eq!(deleted_after, 1);
+
+        // Batch insert preserves `from_web` flag and `fetch_web_admin_sender` finds `kaip0v`
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, is_admin, created_at) VALUES ('u_kaip', 'kaip0v', 'kaip0v', '!hash', 1, ?1)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sender = fetch_web_admin_sender(&pool, &cfg).await.unwrap();
+        assert_eq!(sender.username, "kaip0v");
+
+        let web_msg = ChatMessage {
+            id: "web-m-1".to_string(),
+            room_id: "inst:1:room_web".to_string(),
+            author: sender,
+            text: "Hello from web!".to_string(),
+            kind: MessageKind::Normal,
+            created_at: now,
+            from_web: true,
+        };
+        insert_chat_messages_batch(&pool, &[("ver1".to_string(), web_msg)])
+            .await
+            .unwrap();
+        let web_restored = load_recent_room_messages(&pool, &cfg, "ver1", "inst:1:room_web", 10)
+            .await
+            .unwrap();
+        assert_eq!(web_restored.len(), 1);
+        assert!(web_restored[0].from_web);
+        assert_eq!(web_restored[0].author.username, "kaip0v");
+
+        let logged_rooms = list_recent_logged_rooms(&pool, 20).await.unwrap();
+        assert!(logged_rooms.iter().any(|r| r.room_id == "inst:1:room_web"));
     }
 }

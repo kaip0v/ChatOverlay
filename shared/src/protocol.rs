@@ -69,6 +69,8 @@ pub struct ChatMessage {
     pub text: String,
     pub kind: MessageKind,
     pub created_at: i64,
+    #[serde(default)]
+    pub from_web: bool,
 }
 
 /// Packets sent from Client -> Server over WSS (encoded as MessagePack).
@@ -582,6 +584,7 @@ mod tests {
                 text: "Hello world".to_string(),
                 kind: MessageKind::Normal,
                 created_at: 1_700_000_000_000,
+                from_web: true,
             },
             client_nonce: Some("n1".to_string()),
         };
@@ -649,5 +652,53 @@ mod tests {
     fn dm_room_id_is_canonical() {
         assert_eq!(dm_room_id("user_b", "user_a"), "dm:user_a:user_b");
         assert_eq!(dm_room_id("user_a", "user_b"), "dm:user_a:user_b");
+    }
+
+    #[test]
+    fn chat_message_from_web_is_backwards_compatible() {
+        #[derive(Debug, Serialize, Deserialize)]
+        struct LegacyChatMessage {
+            id: String,
+            room_id: String,
+            author: UserSummary,
+            text: String,
+            kind: MessageKind,
+            created_at: i64,
+        }
+        let author = UserSummary {
+            id: "u1".to_string(),
+            username: "kaip0v".to_string(),
+            display_name: "kaip0v".to_string(),
+            verified: true,
+            hide_verification: false,
+            active_badge: Some("developer".to_string()),
+            badges: vec![],
+            role_color: None,
+            role_name: None,
+            external_user_id: None,
+            external_username: None,
+            custom_prefix: None,
+            custom_prefix_color: None,
+            custom_nick: None,
+            custom_suffix: None,
+            custom_suffix_color: None,
+        };
+        let msg = ChatMessage {
+            id: "m-web".to_string(),
+            room_id: "inst:1:2".to_string(),
+            author: author.clone(),
+            text: "hi from web".to_string(),
+            kind: MessageKind::Normal,
+            created_at: 1_700_000_000_123,
+            from_web: true,
+        };
+        let encoded = rmp_serde::to_vec_named(&msg).unwrap();
+        let legacy: LegacyChatMessage = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(legacy.id, "m-web");
+        assert_eq!(legacy.text, "hi from web");
+
+        let legacy_bytes = rmp_serde::to_vec_named(&legacy).unwrap();
+        let modern: ChatMessage = rmp_serde::from_slice(&legacy_bytes).unwrap();
+        assert!(!modern.from_web);
     }
 }

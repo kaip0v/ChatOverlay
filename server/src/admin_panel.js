@@ -41,6 +41,8 @@
   function showAuthed(authed) {
     loginBox.classList.toggle('hidden', authed);
     appBody.classList.toggle('hidden', !authed);
+    const topNav = el('topNav');
+    if (topNav) topNav.classList.toggle('hidden', !authed);
     if (authed) {
       connectAdminEvents();
     } else {
@@ -1272,5 +1274,13 @@
 
   if (csrfToken) {
     loadAll();
+  } else {
+    api('/api/admin/session').then((sess) => {
+      if (sess && sess.authenticated) {
+        csrfToken = sess.csrf_token || '';
+        if (csrfToken) sessionStorage.setItem('co_csrf', csrfToken);
+        loadAll();
+      }
+    }).catch(() => {});
   }
 })();

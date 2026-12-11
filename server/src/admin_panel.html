@@ -16,7 +16,14 @@
       <img src="/logo.svg" class="brand-logo" alt="ChatOverlay" width="28" height="28" />
       <h1>ChatOverlay — Админ-панель</h1>
     </div>
-    <span id="status" class="status muted">Не авторизовано</span>
+    <div class="row">
+      <nav id="topNav" class="top-nav hidden" aria-label="Разделы">
+        <a href="/" class="nav-link">Главная</a>
+        <a href="/sessions" class="nav-link">Сессии и чат</a>
+        <a href="/admin" class="nav-link active">Админка</a>
+      </nav>
+      <span id="status" class="status muted">Не авторизовано</span>
+    </div>
   </header>
 
   <section id="loginBox" class="card login-card">

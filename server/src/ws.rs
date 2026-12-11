@@ -4,8 +4,8 @@ use crate::auth::{
 };
 use crate::db::{
     authorize_room_access, check_global_ban, create_report, fetch_public_user_summaries,
-    fetch_user_summary, fetch_user_summary_with_admin, insert_chat_message,
-    insert_player_diagnostic, load_recent_room_messages, record_telemetry_and_check_anomalies,
+    fetch_user_summary, fetch_user_summary_with_admin, insert_player_diagnostic,
+    load_recent_room_messages, record_telemetry_and_check_anomalies,
     sanitize_unverified_display_name, set_user_active_badge, set_user_hide_verification,
     snapshot_report_context_from_db, touch_user_last_seen, update_auto_display_name,
     PlayerDiagnosticInput, TelemetryInput,
@@ -293,6 +293,7 @@ async fn handle_socket(
                                 "WS Hello authenticated user with player placeholder name"
                             );
                         }
+                        state.hub.set_cached_user_summary(&user).await;
                         identity = Some(ConnIdentity {
                             conn_id,
                             user_id: uid,
@@ -438,6 +439,7 @@ async fn handle_socket(
                     fetch_user_summary_with_admin(&state.pool, &state.config, &id.user_id, None)
                         .await
                 {
+                    state.hub.set_cached_user_summary(&user).await;
                     let _ = send_packet(
                         &out_tx,
                         &ServerPacket::Welcome {
@@ -652,6 +654,7 @@ async fn handle_socket(
                                 is_online: true,
                             });
                         }
+                        state.emit_admin_event(AdminLiveEvent::RoomsChanged);
                     }
                 }
             }
@@ -681,6 +684,7 @@ async fn handle_socket(
                                 }
                             }
                         }
+                        state.emit_admin_event(AdminLiveEvent::RoomsChanged);
                     } else {
                         state.hub.cleanup_empty(&hub_key).await;
                     }
@@ -725,17 +729,39 @@ async fn handle_socket(
 
                 let (kind, formatted_text) = classify_and_format_message(&sanitized);
 
-                // Zero Trust: load author identity, role & verification from SQLite!
-                let Ok(Some((mut author, _))) = fetch_user_summary_with_admin(
-                    &state.pool,
-                    &state.config,
-                    &id.user_id,
-                    server_id.as_deref(),
-                )
-                .await
-                else {
-                    let _ = send_error(&out_tx, "unauthorized", "Account unavailable").await;
-                    break;
+                // Zero Trust: use server-cached UserSummary (invalidated on profile/admin edits)
+                // or load from SQLite when channel-specific / uncached.
+                let mut author = if server_id.is_none() {
+                    if let Some(cached) = state.hub.get_cached_user_summary(&id.user_id).await {
+                        cached
+                    } else {
+                        let Ok(Some((loaded, _))) = fetch_user_summary_with_admin(
+                            &state.pool,
+                            &state.config,
+                            &id.user_id,
+                            None,
+                        )
+                        .await
+                        else {
+                            let _ = send_error(&out_tx, "unauthorized", "Account unavailable").await;
+                            break;
+                        };
+                        state.hub.set_cached_user_summary(&loaded).await;
+                        loaded
+                    }
+                } else {
+                    let Ok(Some((loaded, _))) = fetch_user_summary_with_admin(
+                        &state.pool,
+                        &state.config,
+                        &id.user_id,
+                        server_id.as_deref(),
+                    )
+                    .await
+                    else {
+                        let _ = send_error(&out_tx, "unauthorized", "Account unavailable").await;
+                        break;
+                    };
+                    loaded
                 };
                 // Save RAM in the room ring buffer by omitting the full owned-badges list on messages
                 author.badges.clear();
@@ -750,12 +776,10 @@ async fn handle_socket(
                     text: formatted_text,
                     kind,
                     created_at: now_ms,
+                    from_web: false,
                 };
 
-                if let Err(err) = insert_chat_message(&state.pool, &id.version_tag, &chat_msg).await {
-                    tracing::warn!(error = %err, room_id = %room_id, "Failed to persist chat message");
-                }
-
+                // Broadcast immediately in RAM (zero SQLite lock latency), then persist asynchronously in batches!
                 let hub_key = scoped_room_key(&id.version_tag, &room_id);
                 if let Ok(encoded) = encode_server_packet(&ServerPacket::MessageCreate {
                     message: chat_msg.clone(),
@@ -777,7 +801,7 @@ async fn handle_socket(
                             if let Ok(dm_pkt) = encode_server_packet(&ServerPacket::DmIncoming {
                                 room_id: room_id.clone(),
                                 peer: author,
-                                message: chat_msg,
+                                message: chat_msg.clone(),
                             }) {
                                 state
                                     .hub
@@ -791,6 +815,12 @@ async fn handle_socket(
                         }
                     }
                 }
+
+                state.emit_admin_event(AdminLiveEvent::RoomMessage {
+                    scoped_key: hub_key,
+                    message: chat_msg.clone(),
+                });
+                state.enqueue_message_log(id.version_tag.clone(), chat_msg);
             }
             ClientPacket::ReportMessage {
                 room_id,
@@ -884,10 +914,18 @@ async fn handle_socket(
                 {
                     continue;
                 }
-                if let Ok(Some((user, _))) =
+                let cached_user = if let Some(u) = state.hub.get_cached_user_summary(&id.user_id).await {
+                    Some(u)
+                } else if let Ok(Some((u, _))) =
                     fetch_user_summary_with_admin(&state.pool, &state.config, &id.user_id, None)
                         .await
                 {
+                    state.hub.set_cached_user_summary(&u).await;
+                    Some(u)
+                } else {
+                    None
+                };
+                if let Some(user) = cached_user {
                     let hub_key = scoped_room_key(&id.version_tag, &room_id);
                     if let Ok(bytes) = encode_server_packet(&ServerPacket::TypingState {
                         room_id,
@@ -957,6 +995,7 @@ async fn handle_socket(
         }
         touch_user_last_seen(&state.pool, &id.user_id).await;
     }
+    let had_rooms = !room_tasks.is_empty();
     for (room_id, (hub_key, handle)) in room_tasks {
         handle.abort();
         if let Some(conn_id) = conn_id_opt {
@@ -979,6 +1018,9 @@ async fn handle_socket(
         } else {
             state.hub.cleanup_empty(&hub_key).await;
         }
+    }
+    if had_rooms {
+        state.emit_admin_event(AdminLiveEvent::RoomsChanged);
     }
     drop(out_tx);
     let _ = writer_task.await;
@@ -1007,8 +1049,10 @@ pub async fn broadcast_user_profile_refresh(state: &AppState, user_id: &str) {
     let Ok(Some((user, is_admin))) =
         fetch_user_summary_with_admin(&state.pool, &state.config, user_id, None).await
     else {
+        state.hub.invalidate_cached_user(user_id).await;
         return;
     };
+    state.hub.set_cached_user_summary(&user).await;
 
     if let Ok(welcome_bytes) = encode_server_packet(&ServerPacket::Welcome {
         protocol_version: PROTOCOL_VERSION,

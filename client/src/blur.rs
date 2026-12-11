@@ -2,18 +2,20 @@ use egui::{Pos2, Rect};
 use glow::HasContext;
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlurEdge {
     /// Blur & fade intensifies toward the top edge of `band_rect`.
     Top,
-    /// Blur & fade intensifies toward the bottom edge of `band_rect`.
-    Bottom,
+    /// Localized soft-feathered frosted pill blur (e.g. behind typing text), without dark scrim.
+    Pill,
 }
 
 #[derive(Clone, Debug)]
 pub struct EdgeBlurParams {
     pub band_rect: Rect,
     pub feed_rect: Rect,
+    /// Inner target rect for `BlurEdge::Pill` (defaults to `band_rect` for Top/Bottom).
+    pub pill_rect: Rect,
     pub corner_radius_pt: f32,
     pub edge: BlurEdge,
     pub max_radius_pt: f32,
@@ -35,11 +37,13 @@ struct GlBlurState {
     u_copy_origin: Option<glow::UniformLocation>,
     u_band_rect: Option<glow::UniformLocation>,
     u_feed_rect: Option<glow::UniformLocation>,
+    u_pill_rect: Option<glow::UniformLocation>,
     u_corner_px: Option<glow::UniformLocation>,
     u_direction: Option<glow::UniformLocation>,
     u_max_radius: Option<glow::UniformLocation>,
     u_bg_fade: Option<glow::UniformLocation>,
     u_intensity: Option<glow::UniformLocation>,
+    u_ppp: Option<glow::UniformLocation>,
 }
 
 #[derive(Clone)]
@@ -65,11 +69,13 @@ uniform vec2 u_tex_size;
 uniform vec2 u_copy_origin;
 uniform vec4 u_band_rect;
 uniform vec4 u_feed_rect;
+uniform vec4 u_pill_rect;
 uniform float u_corner_px;
 uniform float u_direction;
 uniform float u_max_radius;
 uniform float u_bg_fade;
 uniform float u_intensity;
+uniform float u_ppp;
 out vec4 frag_color;
 
 float rounded_box_sdf(vec2 p, vec2 half_size, float r) {
@@ -83,23 +89,7 @@ vec4 sample_fb(vec2 fb_px) {
     return texture(u_tex, uv);
 }
 
-void main() {
-    float raw_t = (u_direction > 0.0)
-        ? (v_fb_px.y - u_band_rect.y) / max(u_band_rect.w, 1.0)
-        : 1.0 - (v_fb_px.y - u_band_rect.y) / max(u_band_rect.w, 1.0);
-    float t = clamp(raw_t, 0.0, 1.0);
-
-    // Smooth ramp so blur intensifies smoothly across the fade zone and stays frosted behind buttons
-    float ramp = smoothstep(0.0, 0.62, t);
-    float radius = ramp * u_max_radius * u_intensity;
-
-    vec4 orig = sample_fb(v_fb_px);
-    if (radius <= 0.15) {
-        frag_color = orig;
-        return;
-    }
-
-    // 13-tap multi-ring Gaussian/Vogel blur in premultiplied RGBA
+vec4 blur_fb(vec2 fb_px, vec4 orig, float radius) {
     vec2 offsets[12] = vec2[12](
         vec2( 1.000,  0.000),
         vec2( 0.500,  0.866),
@@ -115,21 +105,72 @@ void main() {
         vec2( 0.000, -1.250)
     );
 
-    vec4 acc = orig * 0.14;
-    float wsum = 0.14;
+    vec4 acc = orig * 0.10;
+    float wsum = 0.10;
     for (int i = 0; i < 6; ++i) {
-        acc += sample_fb(v_fb_px + offsets[i] * radius) * 0.068;
-        wsum += 0.068;
+        acc += sample_fb(fb_px + offsets[i] * radius) * 0.075;
+        wsum += 0.075;
     }
     for (int i = 6; i < 10; ++i) {
-        acc += sample_fb(v_fb_px + offsets[i] * (radius * 0.55)) * 0.088;
-        wsum += 0.088;
+        acc += sample_fb(fb_px + offsets[i] * (radius * 0.55)) * 0.085;
+        wsum += 0.085;
     }
     for (int i = 10; i < 12; ++i) {
-        acc += sample_fb(v_fb_px + offsets[i] * (radius * 0.90)) * 0.050;
-        wsum += 0.050;
+        acc += sample_fb(fb_px + offsets[i] * (radius * 0.90)) * 0.055;
+        wsum += 0.055;
     }
-    vec4 blurred = acc / wsum;
+    return acc / wsum;
+}
+
+void main() {
+    vec4 orig = sample_fb(v_fb_px);
+
+    // Localized soft-feathered pill blur (pure frosted blur, no dark box or border)
+    if (abs(u_direction) < 0.25) {
+        vec2 pill_center = u_pill_rect.xy + u_pill_rect.zw * 0.5;
+        vec2 pill_half = max(u_pill_rect.zw * 0.5, vec2(1.0));
+        float pill_r = min(pill_half.x, pill_half.y);
+        float pdist = rounded_box_sdf(v_fb_px - pill_center, pill_half, pill_r);
+
+        float feather = max(11.0 * u_ppp, 7.0);
+        float pill_mask = 1.0 - smoothstep(-feather * 0.45, feather, pdist);
+
+        vec2 feed_center = u_feed_rect.xy + u_feed_rect.zw * 0.5;
+        float fdist = rounded_box_sdf(v_fb_px - feed_center, u_feed_rect.zw * 0.5, u_corner_px);
+        float feed_mask = 1.0 - smoothstep(-0.75, 0.75, fdist);
+
+        float mask = clamp(pill_mask * u_intensity, 0.0, 1.0) * feed_mask;
+        float radius = mask * u_max_radius;
+        if (radius <= 0.15) {
+            frag_color = orig;
+            return;
+        }
+        vec4 b1 = blur_fb(v_fb_px, orig, radius * 0.65);
+        vec4 b2 = blur_fb(v_fb_px, b1, radius);
+        vec4 blurred = mix(b1, b2, 0.65);
+        // Gently soften bright message glyphs beneath the typing text toward the chat's own surface tint
+        vec3 chat_rgb = vec3(15.0 / 255.0, 16.0 / 255.0, 20.0 / 255.0);
+        vec4 chat_premul = vec4(chat_rgb * blurred.a, blurred.a);
+        vec4 frosted = mix(blurred, chat_premul, 0.34 * mask);
+        frag_color = mix(orig, frosted, mask);
+        return;
+    }
+
+    float raw_t = (u_direction > 0.0)
+        ? (v_fb_px.y - u_band_rect.y) / max(u_band_rect.w, 1.0)
+        : 1.0 - (v_fb_px.y - u_band_rect.y) / max(u_band_rect.w, 1.0);
+    float t = clamp(raw_t, 0.0, 1.0);
+
+    // Smooth ramp so blur intensifies smoothly across the fade zone and stays frosted behind buttons
+    float ramp = smoothstep(0.0, 0.62, t);
+    float radius = ramp * u_max_radius * u_intensity;
+
+    if (radius <= 0.15) {
+        frag_color = orig;
+        return;
+    }
+
+    vec4 blurred = blur_fb(v_fb_px, orig, radius);
 
     // Gradual text fade & frosted liquid-glass scrim
     float dissolve = smoothstep(0.0, 0.72, t) * u_intensity;
@@ -244,11 +285,13 @@ impl EdgeBlurRenderer {
                 u_copy_origin: gl.get_uniform_location(program, "u_copy_origin"),
                 u_band_rect: gl.get_uniform_location(program, "u_band_rect"),
                 u_feed_rect: gl.get_uniform_location(program, "u_feed_rect"),
+                u_pill_rect: gl.get_uniform_location(program, "u_pill_rect"),
                 u_corner_px: gl.get_uniform_location(program, "u_corner_px"),
                 u_direction: gl.get_uniform_location(program, "u_direction"),
                 u_max_radius: gl.get_uniform_location(program, "u_max_radius"),
                 u_bg_fade: gl.get_uniform_location(program, "u_bg_fade"),
                 u_intensity: gl.get_uniform_location(program, "u_intensity"),
+                u_ppp: gl.get_uniform_location(program, "u_ppp"),
                 program,
                 vao,
                 _vbo: vbo,
@@ -308,6 +351,7 @@ impl EdgeBlurRenderer {
                 return;
             }
             let (fx, fy, fw, fh) = to_gl_rect(params.feed_rect);
+            let (px, py, pw, ph) = to_gl_rect(params.pill_rect);
 
             let pad = ((params.max_radius_pt * 1.6 * ppp).ceil() as i32).max(10);
             let cx0 = (bx - pad).clamp(0, sw);
@@ -358,13 +402,16 @@ impl EdgeBlurRenderer {
                 if let Some(ref loc) = st.u_feed_rect {
                     gl.uniform_4_f32(Some(loc), fx as f32, fy as f32, fw as f32, fh as f32);
                 }
+                if let Some(ref loc) = st.u_pill_rect {
+                    gl.uniform_4_f32(Some(loc), px as f32, py as f32, pw as f32, ph as f32);
+                }
                 if let Some(ref loc) = st.u_corner_px {
                     gl.uniform_1_f32(Some(loc), params.corner_radius_pt * ppp);
                 }
                 if let Some(ref loc) = st.u_direction {
                     let dir = match params.edge {
                         BlurEdge::Top => 1.0,
-                        BlurEdge::Bottom => -1.0,
+                        BlurEdge::Pill => 0.0,
                     };
                     gl.uniform_1_f32(Some(loc), dir);
                 }
@@ -376,6 +423,9 @@ impl EdgeBlurRenderer {
                 }
                 if let Some(ref loc) = st.u_intensity {
                     gl.uniform_1_f32(Some(loc), params.intensity);
+                }
+                if let Some(ref loc) = st.u_ppp {
+                    gl.uniform_1_f32(Some(loc), ppp);
                 }
 
                 gl.bind_vertex_array(Some(st.vao));
@@ -402,7 +452,7 @@ impl EdgeBlurRenderer {
 
 /// Multi-stop cubic gradient fallback when GL context isn't present (e.g., headless tests).
 fn paint_fallback_gradient(painter: &egui::Painter, params: &EdgeBlurParams) {
-    if params.bg_fade <= 0.02 || params.intensity <= 0.01 {
+    if params.bg_fade <= 0.02 || params.intensity <= 0.01 || params.edge == BlurEdge::Pill {
         return;
     }
     let steps = 12;
@@ -412,7 +462,7 @@ fn paint_fallback_gradient(painter: &egui::Painter, params: &EdgeBlurParams) {
         let frac = i as f32 / steps as f32;
         let t = match params.edge {
             BlurEdge::Top => 1.0 - frac,
-            BlurEdge::Bottom => frac,
+            BlurEdge::Pill => 0.0,
         };
         let ease = t * t * (3.0 - 2.0 * t);
         let alpha = (238.0 * ease * params.bg_fade * params.intensity).round() as u8;

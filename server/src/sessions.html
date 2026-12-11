@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ChatOverlay — Сессии и веб-чат</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/web-common.css" />
+  <link rel="stylesheet" href="/sessions.css" />
+</head>
+<body>
+<div class="site-shell">
+  <header class="topbar">
+    <div class="brand">
+      <img src="/logo.svg" class="brand-logo" alt="ChatOverlay" width="28" height="28" />
+      <span class="brand-title">ChatOverlay</span>
+      <span class="brand-pill">Сессии и веб-чат</span>
+    </div>
+
+    <div class="topbar-right">
+      <nav id="topNav" class="top-nav hidden" aria-label="Разделы">
+        <a href="/" class="nav-link">Главная</a>
+        <a href="/sessions" class="nav-link active">Сессии и чат</a>
+        <a href="/admin" class="nav-link">Админка</a>
+      </nav>
+      <span id="status" class="status-badge">Проверка доступа…</span>
+      <button id="btnLogout" class="btn btn-sm hidden" type="button">Выйти</button>
+    </div>
+  </header>
+
+  <section id="loginBox" class="card login-card hidden">
+    <h2>Доступ к сессиям</h2>
+    <p class="login-desc">Просмотр активных серверов и отправка сообщений с сайта доступны только администратору.</p>
+    <div id="keyDropZone" class="drop-zone" tabindex="0">
+      <input id="keyFileInput" type="file" accept=".key,.txt,text/plain" class="hidden" />
+      <span>Перетащите файл <strong>.admin.key</strong> или <strong>.txt</strong> сюда, либо <u>выберите файл</u></span>
+    </div>
+  </section>
+
+  <main id="sessionsBody" class="sessions-layout hidden">
+    <aside class="card sidebar-pane">
+      <div class="sidebar-head">
+        <div class="sidebar-title-row">
+          <h2>Сессии</h2>
+          <span id="sessionsSummary" class="count-pill">0 онлайн</span>
+        </div>
+        <div class="sidebar-controls">
+          <input id="roomFilterInput" class="input-field" placeholder="Фильтр по ID или нику…" />
+          <button id="btnRefreshRooms" class="btn btn-sm" type="button">Обновить</button>
+        </div>
+      </div>
+      <div id="roomsList" class="rooms-list"></div>
+    </aside>
+
+    <section class="card chat-pane">
+      <div id="chatEmptyState" class="chat-empty">
+        <div class="chat-empty-title">Выберите игровую сессию слева</div>
+        <p class="chat-empty-sub">Здесь отображаются сообщения комнаты в реальном времени и участники сервера. Вы сможете отправлять сообщения прямо с сайта от имени <strong>kaip0v</strong>.</p>
+      </div>
+
+      <div id="chatWorkspace" class="chat-workspace hidden">
+        <header class="chat-header">
+          <div class="chat-header-info">
+            <div class="chat-room-title-row">
+              <span id="chatRoomKind" class="room-kind-tag">Сервер</span>
+              <h2 id="chatRoomTitle" class="chat-room-title">—</h2>
+              <span id="chatRoomVer" class="ver-pill">—</span>
+            </div>
+            <div id="chatMembersRow" class="members-row"></div>
+          </div>
+          <div class="chat-header-actions">
+            <span id="chatOnlineCount" class="online-pill">0 онлайн</span>
+            <button id="btnReloadMessages" class="btn btn-sm" type="button">Обновить</button>
+          </div>
+        </header>
+
+        <div id="chatFeed" class="chat-feed"></div>
+
+        <form id="composerForm" class="composer-bar">
+          <div class="composer-identity" title="Отправка от имени kaip0v с иконкой веб-версии">
+            <span id="composerIdentitySlot" class="composer-identity-slot"></span>
+          </div>
+          <input id="msgInput" class="composer-input" maxlength="256" placeholder="Написать в комнату от имени kaip0v…" autocomplete="off" />
+          <span id="charCounter" class="char-counter">0/256</span>
+          <button id="btnSendMsg" class="btn btn-primary btn-sm" type="submit">Отправить</button>
+        </form>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script src="/sessions.js"></script>
+</body>
+</html>

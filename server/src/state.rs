@@ -26,6 +26,23 @@ pub enum AdminLiveEvent {
     ReportsChanged,
     AlertsChanged,
     BansChanged,
+    RoomsChanged,
+    RoomMessage {
+        scoped_key: String,
+        message: ChatMessage,
+    },
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LiveRoomSnapshot {
+    pub scoped_key: String,
+    pub version_tag: String,
+    pub room_id: String,
+    pub online_count: u32,
+    pub member_ids: Vec<String>,
+    pub last_message_at: Option<i64>,
+    pub last_preview: Option<String>,
+    pub recent_count: usize,
 }
 
 #[derive(Clone)]
@@ -42,12 +59,40 @@ pub struct AppState {
     pub latest_manifest: Arc<RwLock<Option<UpdateManifest>>>,
     pub kick_tx: broadcast::Sender<KickSignal>,
     pub admin_tx: broadcast::Sender<AdminLiveEvent>,
+    pub log_tx: mpsc::UnboundedSender<(String, ChatMessage)>,
+}
+
+async fn run_message_log_writer(
+    pool: SqlitePool,
+    mut rx: mpsc::UnboundedReceiver<(String, ChatMessage)>,
+) {
+    let mut batch: Vec<(String, ChatMessage)> = Vec::with_capacity(64);
+    while let Some(first) = rx.recv().await {
+        batch.push(first);
+        while batch.len() < 64 {
+            match rx.try_recv() {
+                Ok(item) => batch.push(item),
+                Err(_) => break,
+            }
+        }
+        if let Err(err) = crate::db::insert_chat_messages_batch(&pool, &batch).await {
+            tracing::warn!(error = %err, count = batch.len(), "Failed to persist chat message batch");
+        }
+        batch.clear();
+    }
 }
 
 impl AppState {
     pub fn new(pool: SqlitePool, config: AppConfig) -> Self {
         let (kick_tx, _) = broadcast::channel(64);
         let (admin_tx, _) = broadcast::channel(256);
+        let (log_tx, log_rx) = mpsc::unbounded_channel();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let log_pool = pool.clone();
+            handle.spawn(async move {
+                run_message_log_writer(log_pool, log_rx).await;
+            });
+        }
         Self {
             pool,
             config: Arc::new(config),
@@ -62,11 +107,23 @@ impl AppState {
             latest_manifest: Arc::new(RwLock::new(None)),
             kick_tx,
             admin_tx,
+            log_tx,
         }
     }
 
     pub fn emit_admin_event(&self, event: AdminLiveEvent) {
         let _ = self.admin_tx.send(event);
+    }
+
+    pub fn enqueue_message_log(&self, version_tag: String, msg: ChatMessage) {
+        if let Err(mpsc::error::SendError((ver, m))) = self.log_tx.send((version_tag, msg)) {
+            let pool = self.pool.clone();
+            tokio::spawn(async move {
+                if let Err(err) = crate::db::insert_chat_message(&pool, &ver, &m).await {
+                    tracing::warn!(error = %err, "Fallback message persistence failed");
+                }
+            });
+        }
     }
 }
 
@@ -97,6 +154,7 @@ pub fn scoped_room_key(version_tag: &str, room_id: &str) -> String {
 pub struct RoomHub {
     rooms: RwLock<HashMap<String, RoomChannel>>,
     online_users: RwLock<HashMap<String, Vec<(u64, String, mpsc::Sender<Arc<Vec<u8>>>)>>>,
+    user_cache: RwLock<HashMap<String, UserSummary>>,
 }
 
 impl RoomHub {
@@ -104,7 +162,25 @@ impl RoomHub {
         Self {
             rooms: RwLock::new(HashMap::new()),
             online_users: RwLock::new(HashMap::new()),
+            user_cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub async fn get_cached_user_summary(&self, user_id: &str) -> Option<UserSummary> {
+        let guard = self.user_cache.read().await;
+        guard.get(user_id).cloned()
+    }
+
+    pub async fn set_cached_user_summary(&self, user: &UserSummary) {
+        let mut guard = self.user_cache.write().await;
+        let mut stripped = user.clone();
+        stripped.badges.clear();
+        guard.insert(stripped.id.clone(), stripped);
+    }
+
+    pub async fn invalidate_cached_user(&self, user_id: &str) {
+        let mut guard = self.user_cache.write().await;
+        guard.remove(user_id);
     }
 
     pub async fn register_online_user(
@@ -122,15 +198,23 @@ impl RoomHub {
     }
 
     pub async fn unregister_online_user(&self, user_id: &str, conn_id: u64) -> bool {
-        let mut guard = self.online_users.write().await;
-        if let Some(list) = guard.get_mut(user_id) {
-            list.retain(|(id, _, _)| *id != conn_id);
-            if list.is_empty() {
-                guard.remove(user_id);
-                return true;
+        let became_offline = {
+            let mut guard = self.online_users.write().await;
+            let mut offline = false;
+            if let Some(list) = guard.get_mut(user_id) {
+                list.retain(|(id, _, _)| *id != conn_id);
+                if list.is_empty() {
+                    guard.remove(user_id);
+                    offline = true;
+                }
             }
+            offline
+        };
+        if became_offline {
+            let mut cache = self.user_cache.write().await;
+            cache.remove(user_id);
         }
-        false
+        became_offline
     }
 
     pub async fn online_user_ids(&self) -> HashSet<String> {
@@ -155,6 +239,63 @@ impl RoomHub {
             }
         }
         (online_ids, in_game_ids)
+    }
+
+    /// Returns `(total_online_users, in_game_users, active_inst_rooms)`.
+    pub async fn presence_counts(&self) -> (usize, usize, usize) {
+        let online_ids = self.online_user_ids().await;
+        let mut in_game_ids = HashSet::new();
+        let mut active_inst_rooms = 0usize;
+        let rooms = self.rooms.read().await;
+        for (scoped_key, ch) in rooms.iter() {
+            let raw_room = scoped_key.split_once('|').map(|(_, r)| r).unwrap_or(scoped_key);
+            if raw_room.starts_with("inst:") && !ch.members.is_empty() {
+                active_inst_rooms += 1;
+                for uid in ch.members.values() {
+                    if online_ids.contains(uid) {
+                        in_game_ids.insert(uid.clone());
+                    }
+                }
+            }
+        }
+        (online_ids.len(), in_game_ids.len(), active_inst_rooms)
+    }
+
+    pub async fn list_active_rooms(&self) -> Vec<LiveRoomSnapshot> {
+        let rooms = self.rooms.read().await;
+        let mut out = Vec::with_capacity(rooms.len());
+        for (scoped_key, ch) in rooms.iter() {
+            let (version_tag, room_id) = scoped_key
+                .strip_prefix("ver:")
+                .and_then(|rest| rest.split_once('|'))
+                .map(|(v, r)| (v.to_string(), r.to_string()))
+                .unwrap_or_else(|| (String::new(), scoped_key.clone()));
+            let last_msg = ch.recent.back();
+            out.push(LiveRoomSnapshot {
+                scoped_key: scoped_key.clone(),
+                version_tag,
+                room_id,
+                online_count: ch.unique_user_count(),
+                member_ids: ch.unique_user_ids(),
+                last_message_at: last_msg.map(|m| m.created_at),
+                last_preview: last_msg.map(|m| format!("{}: {}", m.author.display_name, m.text)),
+                recent_count: ch.recent.len(),
+            });
+        }
+        out.sort_by(|a, b| {
+            b.online_count
+                .cmp(&a.online_count)
+                .then_with(|| b.last_message_at.cmp(&a.last_message_at))
+                .then_with(|| a.room_id.cmp(&b.room_id))
+        });
+        out
+    }
+
+    pub async fn get_room_recent_messages(&self, scoped_key: &str) -> Option<Vec<ChatMessage>> {
+        let rooms = self.rooms.read().await;
+        rooms
+            .get(scoped_key)
+            .map(|ch| ch.recent.iter().cloned().collect())
     }
 
     pub async fn broadcast_to_all_online(&self, payload: Arc<Vec<u8>>) {

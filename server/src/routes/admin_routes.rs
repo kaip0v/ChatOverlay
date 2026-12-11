@@ -1,14 +1,15 @@
 use crate::auth::{
-    constant_time_eq, hash_client_ip, is_admin_ip_allowed, issue_admin_session_token, AdminUser,
-    ADMIN_COOKIE_NAME,
+    constant_time_eq, extract_cookie, hash_client_ip, is_admin_ip_allowed,
+    issue_admin_session_token, verify_admin_session_token, AdminUser, ADMIN_COOKIE_NAME,
 };
 use crate::db::{
     apply_global_ban, approve_security_alert, block_device_from_alert, dismiss_report,
-    fetch_user_detail, grant_badge, grant_verification, ignore_security_alert, list_active_bans,
-    list_open_reports, list_open_security_alerts, list_player_diagnostics,
-    list_user_ids_for_target, list_users_paginated, load_report_chat_transcript,
-    purge_user_messages_from_db, revoke_badge, revoke_global_ban, revoke_verification,
-    set_user_custom_tags, set_user_role_color, ActiveBanRow,
+    fetch_public_user_summaries, fetch_user_detail, fetch_web_admin_sender, grant_badge,
+    grant_verification, ignore_security_alert, list_active_bans, list_open_reports,
+    list_open_security_alerts, list_player_diagnostics, list_recent_logged_rooms,
+    list_user_ids_for_target, list_users_paginated, load_recent_room_messages,
+    load_report_chat_transcript, purge_user_messages_from_db, revoke_badge, revoke_global_ban,
+    revoke_verification, set_user_custom_tags, set_user_role_color, ActiveBanRow,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState, KickSignal};
@@ -20,16 +21,19 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chatoverlay_shared::{
-    encode_server_packet, AdminBadgeRequest, AdminBanRequest, AdminColorRequest,
-    AdminCustomTagsRequest, AdminPlayerDiagnosticView, AdminReportView, AdminSecurityAlertView,
-    AdminUserDetailView, AdminUsersPage, AdminVerifyRequest, ServerPacket,
+    classify_and_format_message, encode_server_packet, sanitize_message_text, validate_room_id,
+    AdminBadgeRequest, AdminBanRequest, AdminColorRequest, AdminCustomTagsRequest,
+    AdminPlayerDiagnosticView, AdminReportView, AdminSecurityAlertView, AdminUserDetailView,
+    AdminUsersPage, AdminVerifyRequest, ChatMessage, ServerPacket, UpdateManifest, UserSummary,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
+use uuid::Uuid;
 
 fn admin_csp_headers() -> [(&'static str, &'static str); 6] {
     [
@@ -92,6 +96,67 @@ pub async fn admin_js() -> Response {
 
 pub async fn report_chat_css() -> Response {
     static_asset("text/css; charset=utf-8", include_str!("../report_chat.css"))
+}
+
+pub async fn web_common_css() -> Response {
+    static_asset("text/css; charset=utf-8", include_str!("../web_common.css"))
+}
+
+pub async fn home_page() -> Response {
+    static_asset("text/html; charset=utf-8", include_str!("../home.html"))
+}
+
+pub async fn home_css() -> Response {
+    static_asset("text/css; charset=utf-8", include_str!("../home.css"))
+}
+
+pub async fn home_js() -> Response {
+    static_asset("application/javascript; charset=utf-8", include_str!("../home.js"))
+}
+
+pub async fn sessions_page() -> Response {
+    static_asset("text/html; charset=utf-8", include_str!("../sessions.html"))
+}
+
+pub async fn sessions_css() -> Response {
+    static_asset("text/css; charset=utf-8", include_str!("../sessions.css"))
+}
+
+pub async fn sessions_js() -> Response {
+    static_asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../sessions.js"),
+    )
+}
+
+pub async fn get_admin_session(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_admin_ip_allowed(&headers, Some(peer), &state.config.admin_allowed_ips) {
+        return Json(serde_json::json!({ "authenticated": false })).into_response();
+    }
+    let ip_key = hash_client_ip(&headers, peer, &state.config.ip_hash_salt);
+    if state.admin_lockout.is_blocked(&ip_key).await {
+        return Json(serde_json::json!({ "authenticated": false })).into_response();
+    }
+    if let Some(cookie_tok) = extract_cookie(&headers, ADMIN_COOKIE_NAME) {
+        if let Some(claims) = verify_admin_session_token(&cookie_tok, &state.config.jwt_secret) {
+            let mut resp = Json(serde_json::json!({
+                "authenticated": true,
+                "csrf_token": claims.csrf,
+            }))
+            .into_response();
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return resp;
+        }
+    }
+    let mut resp = Json(serde_json::json!({ "authenticated": false })).into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 pub async fn robots_txt() -> Response {
@@ -698,6 +763,9 @@ pub async fn report_chat_html_handler(
             let avatar_cls = avatar_palette_class(&msg.author.username);
 
             let mut tags_html = String::new();
+            if msg.from_web {
+                tags_html.push_str("<span class=\"tg-tag\" title=\"Отправлено с сайта\">🌐 Web</span>");
+            }
             if is_reported {
                 tags_html.push_str("<span class=\"tg-tag report-flag\">⚠ Жалоба</span>");
             }
@@ -810,4 +878,377 @@ pub async fn report_chat_html_handler(
         headers.insert(k, HeaderValue::from_static(v));
     }
     Ok(resp)
+}
+
+#[derive(Serialize)]
+pub struct AdminOverviewResponse {
+    pub in_game_online: usize,
+    pub total_online: usize,
+    pub active_rooms: usize,
+    pub latest_release: Option<UpdateManifest>,
+    pub github_releases_url: &'static str,
+}
+
+pub async fn admin_overview_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> Result<Json<AdminOverviewResponse>, AppError> {
+    let (total_online, in_game_online, active_rooms) = state.hub.presence_counts().await;
+    let latest_release = state.latest_manifest.read().await.clone();
+    Ok(Json(AdminOverviewResponse {
+        in_game_online,
+        total_online,
+        active_rooms,
+        latest_release,
+        github_releases_url: "https://github.com/kaip0v/ChatOverlay/releases/latest",
+    }))
+}
+
+#[derive(Serialize)]
+pub struct AdminSessionRoomView {
+    pub scoped_key: String,
+    pub version_tag: String,
+    pub room_id: String,
+    pub online_count: u32,
+    pub members: Vec<UserSummary>,
+    pub last_message_at: Option<i64>,
+    pub last_preview: Option<String>,
+    pub recent_count: usize,
+    pub message_count: i64,
+}
+
+#[derive(Serialize)]
+pub struct AdminSessionsResponse {
+    pub active_rooms: Vec<AdminSessionRoomView>,
+    pub recent_rooms: Vec<AdminSessionRoomView>,
+    pub web_sender: UserSummary,
+}
+
+pub async fn admin_sessions_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> Result<Json<AdminSessionsResponse>, AppError> {
+    let snapshots = state.hub.list_active_rooms().await;
+    let mut all_member_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for s in &snapshots {
+        for uid in &s.member_ids {
+            if seen.insert(uid.clone()) {
+                all_member_ids.push(uid.clone());
+            }
+        }
+    }
+    let member_summaries =
+        fetch_public_user_summaries(&state.pool, &state.config, &all_member_ids, None)
+            .await
+            .unwrap_or_default();
+    let member_map: HashMap<String, UserSummary> = member_summaries
+        .into_iter()
+        .map(|u| (u.id.clone(), u))
+        .collect();
+
+    let mut active_rooms = Vec::with_capacity(snapshots.len());
+    for s in snapshots {
+        let members = s
+            .member_ids
+            .iter()
+            .filter_map(|uid| member_map.get(uid).cloned())
+            .collect();
+        active_rooms.push(AdminSessionRoomView {
+            scoped_key: s.scoped_key,
+            version_tag: s.version_tag,
+            room_id: s.room_id,
+            online_count: s.online_count,
+            members,
+            last_message_at: s.last_message_at,
+            last_preview: s.last_preview,
+            recent_count: s.recent_count,
+            message_count: s.recent_count as i64,
+        });
+    }
+
+    let logged = list_recent_logged_rooms(&state.pool, 60).await?;
+    let mut recent_rooms = Vec::with_capacity(logged.len());
+    for r in logged {
+        let scoped_key = crate::state::scoped_room_key(&r.version_tag, &r.room_id);
+        recent_rooms.push(AdminSessionRoomView {
+            scoped_key,
+            version_tag: r.version_tag,
+            room_id: r.room_id,
+            online_count: 0,
+            members: Vec::new(),
+            last_message_at: Some(r.last_message_at),
+            last_preview: None,
+            recent_count: 0,
+            message_count: r.message_count,
+        });
+    }
+
+    let web_sender = fetch_web_admin_sender(&state.pool, &state.config).await?;
+    Ok(Json(AdminSessionsResponse {
+        active_rooms,
+        recent_rooms,
+        web_sender,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct SessionMessagesQuery {
+    pub scoped_key: String,
+}
+
+#[derive(Serialize)]
+pub struct AdminSessionMessagesResponse {
+    pub scoped_key: String,
+    pub room_id: String,
+    pub version_tag: String,
+    pub messages: Vec<ChatMessage>,
+    pub online_members: Vec<UserSummary>,
+}
+
+fn parse_scoped_key(scoped_key: &str) -> Result<(String, String), AppError> {
+    let trimmed = scoped_key.trim();
+    let Some(rest) = trimmed.strip_prefix("ver:") else {
+        return Err(AppError::BadRequest("Invalid scoped_key".to_string()));
+    };
+    let Some((ver, room_id)) = rest.split_once('|') else {
+        return Err(AppError::BadRequest("Invalid scoped_key".to_string()));
+    };
+    if !validate_room_id(room_id) {
+        return Err(AppError::BadRequest("Invalid room identifier".to_string()));
+    }
+    Ok((ver.to_string(), room_id.to_string()))
+}
+
+pub async fn admin_session_messages_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Query(query): Query<SessionMessagesQuery>,
+) -> Result<Json<AdminSessionMessagesResponse>, AppError> {
+    let (version_tag, room_id) = parse_scoped_key(&query.scoped_key)?;
+    let mut messages =
+        load_recent_room_messages(&state.pool, &state.config, &version_tag, &room_id, 120).await?;
+
+    if let Some(ram_msgs) = state.hub.get_room_recent_messages(&query.scoped_key).await {
+        let mut seen: HashSet<String> = messages.iter().map(|m| m.id.clone()).collect();
+        for m in ram_msgs {
+            if seen.insert(m.id.clone()) {
+                messages.push(m);
+            }
+        }
+        messages.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    }
+
+    let snapshots = state.hub.list_active_rooms().await;
+    let member_ids = snapshots
+        .into_iter()
+        .find(|s| s.scoped_key == query.scoped_key)
+        .map(|s| s.member_ids)
+        .unwrap_or_default();
+    let online_members = if member_ids.is_empty() {
+        Vec::new()
+    } else {
+        fetch_public_user_summaries(&state.pool, &state.config, &member_ids, None)
+            .await
+            .unwrap_or_default()
+    };
+
+    Ok(Json(AdminSessionMessagesResponse {
+        scoped_key: query.scoped_key,
+        room_id,
+        version_tag,
+        messages,
+        online_members,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct AdminWebSendRequest {
+    pub scoped_key: String,
+    pub text: String,
+}
+
+pub async fn admin_session_send_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Json(req): Json<AdminWebSendRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (version_tag, room_id) = parse_scoped_key(&req.scoped_key)?;
+    let sanitized = sanitize_message_text(&req.text)
+        .ok_or_else(|| AppError::BadRequest("Сообщение не может быть пустым".to_string()))?;
+    let (kind, formatted_text) = classify_and_format_message(&sanitized);
+    let author = fetch_web_admin_sender(&state.pool, &state.config).await?;
+
+    let chat_msg = ChatMessage {
+        id: Uuid::new_v4().to_string(),
+        room_id: room_id.clone(),
+        author: author.clone(),
+        text: formatted_text,
+        kind,
+        created_at: chrono::Utc::now().timestamp_millis(),
+        from_web: true,
+    };
+
+    if let Ok(encoded) = encode_server_packet(&ServerPacket::MessageCreate {
+        message: chat_msg.clone(),
+        client_nonce: None,
+    }) {
+        state
+            .hub
+            .push_and_broadcast(&req.scoped_key, chat_msg.clone(), Arc::new(encoded))
+            .await;
+    }
+
+    if let Some(rest) = room_id.strip_prefix("dm:") {
+        let mut parts = rest.split(':');
+        if let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) {
+            for target_uid in [a, b] {
+                if target_uid != author.id {
+                    if let Ok(dm_pkt) = encode_server_packet(&ServerPacket::DmIncoming {
+                        room_id: room_id.clone(),
+                        peer: author.clone(),
+                        message: chat_msg.clone(),
+                    }) {
+                        state
+                            .hub
+                            .notify_user_in_version(target_uid, &version_tag, Arc::new(dm_pkt))
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    state.emit_admin_event(AdminLiveEvent::RoomMessage {
+        scoped_key: req.scoped_key.clone(),
+        message: chat_msg.clone(),
+    });
+    state.enqueue_message_log(version_tag, chat_msg.clone());
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": chat_msg,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::db::init_pool;
+    use tokio::sync::mpsc;
+
+    fn test_config() -> AppConfig {
+        AppConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            database_url: "sqlite::memory:".to_string(),
+            jwt_secret: "test-jwt-secret-key-at-least-32-bytes!".to_string(),
+            ip_hash_salt: "test-salt".to_string(),
+            admin_api_key: "admin-key-at-least-32-characters-long!".to_string(),
+            admin_allowed_ips: Vec::new(),
+            admin_usernames: vec!["kaip0v".to_string()],
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_days: 30,
+            allowed_build_codes: Vec::new(),
+            allow_opensource_build: true,
+            releases_dir: std::path::PathBuf::from("releases"),
+        }
+    }
+
+    #[test]
+    fn parse_scoped_key_validates_format() {
+        assert_eq!(
+            parse_scoped_key("ver:abc123|inst:100:200").unwrap(),
+            ("abc123".to_string(), "inst:100:200".to_string())
+        );
+        assert!(parse_scoped_key("bad-key").is_err());
+        assert!(parse_scoped_key("ver:abc|bad room").is_err());
+    }
+
+    #[tokio::test]
+    async fn overview_sessions_and_web_send_work_together() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+        let state = AppState::new(pool.clone(), cfg);
+
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, password_hash, is_admin, active_badge, created_at) VALUES ('u_kaip', 'kaip0v', 'kaip0v', '!hash', 1, 'developer', ?1)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, password_hash, is_admin, created_at) VALUES ('u_p1', 'player1', 'PlayerOne', '!auto', 0, ?1)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (tx, _rx) = mpsc::channel(8);
+        state
+            .hub
+            .register_online_user("u_p1", 1, "ver1".to_string(), tx)
+            .await;
+        let scoped = crate::state::scoped_room_key("ver1", "inst:555:abc");
+        let (mut room_rx, _, _, _, _) = state
+            .hub
+            .subscribe(&scoped, 1, "u_p1", Vec::new())
+            .await;
+
+        let admin = AdminUser {
+            username: "admin-web".to_string(),
+        };
+        let Json(ov) = admin_overview_handler(State(state.clone()), admin.clone())
+            .await
+            .unwrap();
+        assert_eq!(ov.in_game_online, 1);
+        assert_eq!(ov.total_online, 1);
+        assert_eq!(ov.active_rooms, 1);
+
+        let Json(sess) = admin_sessions_handler(State(state.clone()), admin.clone())
+            .await
+            .unwrap();
+        assert_eq!(sess.active_rooms.len(), 1);
+        assert_eq!(sess.active_rooms[0].room_id, "inst:555:abc");
+        assert_eq!(sess.web_sender.username, "kaip0v");
+
+        let Json(sent) = admin_session_send_handler(
+            State(state.clone()),
+            admin.clone(),
+            Json(AdminWebSendRequest {
+                scoped_key: scoped.clone(),
+                text: "Привет из веб-админки!".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent["ok"], true);
+        assert_eq!(sent["message"]["from_web"], true);
+        assert_eq!(sent["message"]["author"]["username"], "kaip0v");
+
+        // Connected WS subscriber should receive MessageCreate immediately
+        let pkt_bytes = room_rx.recv().await.unwrap();
+        let pkt = chatoverlay_shared::decode_server_packet(&pkt_bytes).unwrap();
+        match pkt {
+            ServerPacket::MessageCreate { message, .. } => {
+                assert!(message.from_web);
+                assert_eq!(message.author.username, "kaip0v");
+                assert_eq!(message.text, "Привет из веб-админки!");
+            }
+            other => panic!("Unexpected packet: {other:?}"),
+        }
+
+        let Json(msgs_resp) = admin_session_messages_handler(
+            State(state.clone()),
+            admin,
+            Query(SessionMessagesQuery { scoped_key: scoped }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(msgs_resp.messages.len(), 1);
+        assert!(msgs_resp.messages[0].from_web);
+    }
 }

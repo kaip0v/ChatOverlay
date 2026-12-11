@@ -16,7 +16,37 @@ main {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
   margin-bottom: 14px;
+}
+.top-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  background: #141720;
+  border: 1px solid #242938;
+  border-radius: 10px;
+}
+.nav-link {
+  padding: 5px 11px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #9aa3b2;
+  text-decoration: none;
+  border-radius: 7px;
+  transition-property: background-color, color;
+  transition-duration: 140ms;
+  transition-timing-function: ease-out;
+}
+.nav-link:hover {
+  color: #f0f3f8;
+  background: rgba(255, 255, 255, 0.05);
+}
+.nav-link.active {
+  color: #ffffff;
+  background: #0066ff;
 }
 .brand-logo {
   width: 28px;
