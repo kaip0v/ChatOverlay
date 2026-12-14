@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-label="Стилизованная игровая сцена">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#19162e"/>
+      <stop offset="42%" stop-color="#3c2d5e"/>
+      <stop offset="76%" stop-color="#7c4f78"/>
+      <stop offset="100%" stop-color="#b97a7e"/>
+    </linearGradient>
+    <radialGradient id="sunGlow" cx="68%" cy="46%" r="42%">
+      <stop offset="0%" stop-color="#f7c8a6" stop-opacity="0.72"/>
+      <stop offset="55%" stop-color="#a76bd8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#19162e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hillFar" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#27213e"/>
+      <stop offset="100%" stop-color="#161426"/>
+    </linearGradient>
+    <linearGradient id="hillNear" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#141826"/>
+      <stop offset="100%" stop-color="#090a12"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="720" fill="url(#sky)"/>
+  <rect width="1200" height="720" fill="url(#sunGlow)"/>
+
+  <!-- Distant voxel skyline -->
+  <g fill="#2b2345" opacity="0.82">
+    <rect x="40" y="290" width="90" height="260" rx="6"/>
+    <rect x="145" y="230" width="110" height="320" rx="6"/>
+    <rect x="270" y="310" width="84" height="240" rx="6"/>
+    <rect x="370" y="260" width="120" height="290" rx="6"/>
+    <rect x="510" y="330" width="96" height="220" rx="6"/>
+  </g>
+
+  <!-- Midground pastel voxel towers -->
+  <g fill="#453568">
+    <rect x="82" y="340" width="86" height="230" rx="6"/>
+    <rect x="190" y="285" width="98" height="285" rx="6"/>
+    <rect x="315" y="355" width="92" height="215" rx="6"/>
+  </g>
+
+  <!-- Glowing teal & warm windows -->
+  <g fill="#39d8b0" opacity="0.88">
+    <rect x="102" y="368" width="14" height="14" rx="2"/>
+    <rect x="132" y="368" width="14" height="14" rx="2"/>
+    <rect x="102" y="402" width="14" height="14" rx="2"/>
+    <rect x="210" y="315" width="16" height="16" rx="2"/>
+    <rect x="246" y="315" width="16" height="16" rx="2"/>
+    <rect x="210" y="352" width="16" height="16" rx="2"/>
+    <rect x="246" y="390" width="16" height="16" rx="2"/>
+    <rect x="336" y="382" width="14" height="14" rx="2"/>
+  </g>
+  <g fill="#f6c18b" opacity="0.72">
+    <rect x="132" y="402" width="14" height="14" rx="2"/>
+    <rect x="246" y="352" width="16" height="16" rx="2"/>
+    <rect x="366" y="382" width="14" height="14" rx="2"/>
+    <rect x="336" y="416" width="14" height="14" rx="2"/>
+  </g>
+
+  <!-- Right hillside & blocky trees -->
+  <path d="M520 560 Q790 360 1200 410 L1200 720 L520 720 Z" fill="url(#hillFar)"/>
+  <path d="M0 530 Q360 465 720 530 T1200 495 L1200 720 L0 720 Z" fill="url(#hillNear)"/>
+
+  <!-- Blocky trees on right -->
+  <g fill="#1c2735">
+    <rect x="860" y="355" width="56" height="56" rx="8"/>
+    <rect x="881" y="408" width="14" height="36" fill="#2c2238"/>
+    <rect x="955" y="325" width="74" height="70" rx="10"/>
+    <rect x="984" y="392" width="16" height="46" fill="#2c2238"/>
+    <rect x="1065" y="362" width="60" height="58" rx="8"/>
+    <rect x="1088" y="418" width="14" height="34" fill="#2c2238"/>
+  </g>
+  <g fill="#34d3a8" opacity="0.24">
+    <rect x="866" y="360" width="22" height="18" rx="4"/>
+    <rect x="963" y="332" width="28" height="22" rx="4"/>
+  </g>
+</svg>

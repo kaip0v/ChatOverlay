@@ -8,8 +8,8 @@ use crate::updater::{
 };
 use chatoverlay_shared::{
     decode_server_packet, encode_client_packet, AdminBanRequest, AdminReportView, ApiErrorResponse,
-    AuthResponse, AutoAuthRequest, ChatMessage, ClientPacket, RefreshRequest, ServerPacket,
-    UpdateManifest, UserSummary, PROTOCOL_VERSION,
+    AuthResponse, AutoAuthRequest, ChatAnnouncement, ChatMessage, ClientPacket, RefreshRequest,
+    ServerPacket, UpdateManifest, UserSummary, PROTOCOL_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::sync::mpsc as std_mpsc;
@@ -75,6 +75,10 @@ pub enum NetCommand {
     DismissReport(String),
     CheckForUpdate,
     InstallUpdate(UpdateManifest),
+    CreateWebLinkTicket,
+    RedeemWebLinkCode {
+        code: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +136,10 @@ pub enum NetEvent {
     },
     AdminReports(Vec<AdminReportView>),
     UpdateAvailable(UpdateManifest),
+    ChatAnnouncement {
+        room_id: Option<String>,
+        announcement: ChatAnnouncement,
+    },
     UpdateUpToDate,
     UpdateProgress(String),
     UpdateReadyToRelaunch,
@@ -148,6 +156,13 @@ pub enum NetEvent {
     VersionUnsupported,
     Notice(String),
     Error(String),
+    WebLinkTicketCreated {
+        confirm_code: String,
+        open_url: String,
+    },
+    WebLinkCodeRedeemed {
+        roblox_username: String,
+    },
 }
 
 pub struct NetHandle {
@@ -222,6 +237,17 @@ async fn parse_http_error(resp: reqwest::Response) -> String {
     format!("HTTP {status}")
 }
 
+#[derive(Clone)]
+enum PendingAuthRetry {
+    Refresh(String),
+    Auto {
+        device_key: String,
+        game_user_id: Option<String>,
+        game_username: Option<String>,
+        display_name: Option<String>,
+    },
+}
+
 struct NetSessionState {
     access_token: Option<String>,
     refresh_token: Option<String>,
@@ -232,6 +258,7 @@ struct NetSessionState {
     game_display_name: Option<String>,
     hwid_hash: String,
     ws_needs_reconnect: bool,
+    pending_auth_retry: Option<PendingAuthRetry>,
 }
 
 async fn network_loop(
@@ -258,6 +285,7 @@ async fn network_loop(
         game_display_name: None,
         hwid_hash,
         ws_needs_reconnect: false,
+        pending_auth_retry: None,
     };
     let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
@@ -441,6 +469,9 @@ async fn network_loop(
                                                         emit(&evt_tx, &ctx, NetEvent::UpdateAvailable(manifest));
                                                     }
                                                 }
+                                                ServerPacket::ChatAnnouncement { room_id, announcement } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::ChatAnnouncement { room_id, announcement });
+                                                }
                                                 ServerPacket::Error { code, message } => {
                                                     if code == "unauthorized" {
                                                         break;
@@ -555,11 +586,33 @@ async fn network_loop(
             }
         }
 
-        match cmd_rx.recv().await {
-            Some(cmd) => {
-                handle_cmd(cmd, &http, &api_base, &mut st, &ws_out_tx, &evt_tx, &ctx).await;
+        if st.pending_auth_retry.is_some() {
+            tokio::select! {
+                Some(cmd) = cmd_rx.recv() => {
+                    handle_cmd(cmd, &http, &api_base, &mut st, &ws_out_tx, &evt_tx, &ctx).await;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                    if let Some(retry) = st.pending_auth_retry.clone() {
+                        let cmd = match retry {
+                            PendingAuthRetry::Refresh(refresh_token) => NetCommand::RefreshSession { refresh_token },
+                            PendingAuthRetry::Auto { device_key, game_user_id, game_username, display_name } => NetCommand::AutoAuth {
+                                device_key,
+                                game_user_id,
+                                game_username,
+                                display_name,
+                            },
+                        };
+                        handle_cmd(cmd, &http, &api_base, &mut st, &ws_out_tx, &evt_tx, &ctx).await;
+                    }
+                }
             }
-            None => break,
+        } else {
+            match cmd_rx.recv().await {
+                Some(cmd) => {
+                    handle_cmd(cmd, &http, &api_base, &mut st, &ws_out_tx, &evt_tx, &ctx).await;
+                }
+                None => break,
+            }
         }
     }
 }
@@ -581,39 +634,70 @@ async fn handle_cmd(
                 .post(format!("{api_base}/api/auth/refresh"))
                 .header("X-ChatOverlay-Build", &build_code)
                 .json(&RefreshRequest {
-                    refresh_token,
+                    refresh_token: refresh_token.clone(),
                     hwid_hash: Some(st.hwid_hash.clone()),
                 })
                 .send()
                 .await;
-            let ok = match &res {
-                Ok(r) => r.status().is_success(),
-                Err(_) => false,
-            };
-            if ok {
-                handle_auth_response(res, st, evt_tx, ctx, had_session).await;
-            } else {
-                // If refresh token expired/invalidated, seamlessly re-auth with device key (unless 403 banned)
-                let status = res.as_ref().ok().map(|r| r.status().as_u16()).unwrap_or(0);
-                if status == 403 {
+            match &res {
+                Ok(r) if r.status().is_success() => {
+                    st.pending_auth_retry = None;
+                    handle_auth_response(res, st, evt_tx, ctx, had_session).await;
+                }
+                Ok(r) if r.status().as_u16() == 403 => {
+                    st.pending_auth_retry = None;
                     handle_auth_response(res, st, evt_tx, ctx, false).await;
-                } else if let Some(ref dk) = st.device_key {
-                    clear_session_credentials_for(st.game_user_id.as_deref());
-                    let auto_res = http
-                        .post(format!("{api_base}/api/auth/auto"))
-                        .header("X-ChatOverlay-Build", &build_code)
-                        .json(&AutoAuthRequest {
-                            device_key: dk.clone(),
-                            hwid_hash: Some(st.hwid_hash.clone()),
-                            game_user_id: st.game_user_id.clone(),
-                            game_username: st.game_username.clone(),
-                            display_name: st.game_display_name.clone(),
-                        })
-                        .send()
-                        .await;
-                    handle_auth_response(auto_res, st, evt_tx, ctx, true).await;
-                } else {
-                    handle_auth_response(res, st, evt_tx, ctx, false).await;
+                }
+                Ok(r) if r.status().as_u16() >= 500 => {
+                    st.pending_auth_retry = Some(PendingAuthRetry::Refresh(refresh_token));
+                    handle_auth_response(res, st, evt_tx, ctx, had_session).await;
+                }
+                Err(_) => {
+                    st.pending_auth_retry = Some(PendingAuthRetry::Refresh(refresh_token));
+                    handle_auth_response(res, st, evt_tx, ctx, had_session).await;
+                }
+                Ok(_) => {
+                    // 401/400: refresh token expired/invalidated -> fall back to device_key auto auth
+                    if let Some(ref dk) = st.device_key {
+                        clear_session_credentials_for(st.game_user_id.as_deref());
+                        let auto_res = http
+                            .post(format!("{api_base}/api/auth/auto"))
+                            .header("X-ChatOverlay-Build", &build_code)
+                            .json(&AutoAuthRequest {
+                                device_key: dk.clone(),
+                                hwid_hash: Some(st.hwid_hash.clone()),
+                                game_user_id: st.game_user_id.clone(),
+                                game_username: st.game_username.clone(),
+                                display_name: st.game_display_name.clone(),
+                            })
+                            .send()
+                            .await;
+                        match &auto_res {
+                            Err(_) => {
+                                st.pending_auth_retry = Some(PendingAuthRetry::Auto {
+                                    device_key: dk.clone(),
+                                    game_user_id: st.game_user_id.clone(),
+                                    game_username: st.game_username.clone(),
+                                    display_name: st.game_display_name.clone(),
+                                });
+                            }
+                            Ok(ar) if ar.status().as_u16() >= 500 => {
+                                st.pending_auth_retry = Some(PendingAuthRetry::Auto {
+                                    device_key: dk.clone(),
+                                    game_user_id: st.game_user_id.clone(),
+                                    game_username: st.game_username.clone(),
+                                    display_name: st.game_display_name.clone(),
+                                });
+                            }
+                            _ => {
+                                st.pending_auth_retry = None;
+                            }
+                        }
+                        handle_auth_response(auto_res, st, evt_tx, ctx, true).await;
+                    } else {
+                        st.pending_auth_retry = None;
+                        handle_auth_response(res, st, evt_tx, ctx, false).await;
+                    }
                 }
             }
         }
@@ -638,7 +722,7 @@ async fn handle_cmd(
                 .post(format!("{api_base}/api/auth/auto"))
                 .header("X-ChatOverlay-Build", client_build_code())
                 .json(&AutoAuthRequest {
-                    device_key,
+                    device_key: device_key.clone(),
                     hwid_hash: Some(st.hwid_hash.clone()),
                     game_user_id: st.game_user_id.clone(),
                     game_username: st.game_username.clone(),
@@ -646,6 +730,27 @@ async fn handle_cmd(
                 })
                 .send()
                 .await;
+            match &res {
+                Err(_) => {
+                    st.pending_auth_retry = Some(PendingAuthRetry::Auto {
+                        device_key,
+                        game_user_id: st.game_user_id.clone(),
+                        game_username: st.game_username.clone(),
+                        display_name: st.game_display_name.clone(),
+                    });
+                }
+                Ok(r) if r.status().as_u16() >= 500 => {
+                    st.pending_auth_retry = Some(PendingAuthRetry::Auto {
+                        device_key,
+                        game_user_id: st.game_user_id.clone(),
+                        game_username: st.game_username.clone(),
+                        display_name: st.game_display_name.clone(),
+                    });
+                }
+                _ => {
+                    st.pending_auth_retry = None;
+                }
+            }
             handle_auth_response(res, st, evt_tx, ctx, had_session).await;
         }
         NetCommand::UpdateGameIdentity {
@@ -670,8 +775,10 @@ async fn handle_cmd(
             if !st.subscribed_rooms.contains(&room_id) {
                 st.subscribed_rooms.push(room_id.clone());
             }
-            if let Ok(bytes) = encode_client_packet(&ClientPacket::SubscribeRoom { room_id }) {
-                let _ = ws_out_tx.send(bytes);
+            if st.access_token.is_some() {
+                if let Ok(bytes) = encode_client_packet(&ClientPacket::SubscribeRoom { room_id }) {
+                    let _ = ws_out_tx.send(bytes);
+                }
             }
         }
         NetCommand::UnsubscribeRoom { room_id } => {
@@ -786,6 +893,70 @@ async fn handle_cmd(
             {
                 Ok(resp) if resp.status().is_success() => {
                     emit(evt_tx, ctx, NetEvent::Notice("Жалоба отклонена".to_string()));
+                }
+                Ok(resp) => emit(evt_tx, ctx, NetEvent::Error(parse_http_error(resp).await)),
+                Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),
+            }
+        }
+        NetCommand::CreateWebLinkTicket => {
+            let Some(tok) = st.access_token.as_ref() else {
+                emit(evt_tx, ctx, NetEvent::Error("Дождитесь подключения к серверу".to_string()));
+                return;
+            };
+            match http
+                .post(format!("{api_base}/api/client/link-ticket"))
+                .bearer_auth(tok)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        let code = val["confirm_code"].as_str().unwrap_or("").to_string();
+                        let url = val["open_url"].as_str().unwrap_or("").to_string();
+                        if !code.is_empty() && !url.is_empty() {
+                            emit(
+                                evt_tx,
+                                ctx,
+                                NetEvent::WebLinkTicketCreated {
+                                    confirm_code: code,
+                                    open_url: url,
+                                },
+                            );
+                        } else {
+                            emit(evt_tx, ctx, NetEvent::Error("Некорректный ответ сервера".to_string()));
+                        }
+                    }
+                }
+                Ok(resp) => emit(evt_tx, ctx, NetEvent::Error(parse_http_error(resp).await)),
+                Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),
+            }
+        }
+        NetCommand::RedeemWebLinkCode { code } => {
+            let Some(tok) = st.access_token.as_ref() else {
+                emit(evt_tx, ctx, NetEvent::Error("Дождитесь подключения к серверу".to_string()));
+                return;
+            };
+            match http
+                .post(format!("{api_base}/api/client/redeem-link-code"))
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "code": code }))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let rbx = resp
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v["roblox_username"].as_str().map(str::to_string))
+                        .unwrap_or_else(|| "профиль".to_string());
+                    emit(
+                        evt_tx,
+                        ctx,
+                        NetEvent::WebLinkCodeRedeemed {
+                            roblox_username: rbx,
+                        },
+                    );
                 }
                 Ok(resp) => emit(evt_tx, ctx, NetEvent::Error(parse_http_error(resp).await)),
                 Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),

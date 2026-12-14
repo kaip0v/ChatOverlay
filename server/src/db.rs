@@ -2,9 +2,10 @@ use crate::config::AppConfig;
 use crate::error::AppError;
 use chatoverlay_shared::{
     sanitize_custom_tag, sanitize_display_name, validate_badge_id, validate_nick_color,
-    validate_username, AdminCustomTagsRequest, AdminDeviceRecord, AdminPlayerDiagnosticView,
-    AdminReportView, AdminSecurityAlertView, AdminUserDetailView, AdminUserLookupItem,
-    AdminUsersPage, ChatMessage, MessageKind, ReportContextLine, UserSummary,
+    validate_username, AdminAnnouncementRequest, AdminAnnouncementView, AdminCustomTagsRequest,
+    AdminDeviceRecord, AdminPlayerDiagnosticView, AdminReportView, AdminSecurityAlertView,
+    AdminUserDetailView, AdminUserLookupItem, AdminUsersPage, AnnouncementKind, ChatMessage,
+    MessageKind, ReportContextLine, UserSummary,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -197,6 +198,175 @@ pub async fn fetch_public_user_summaries(
         }
     }
     Ok(out)
+}
+
+fn announcement_kind_to_str(kind: AnnouncementKind) -> &'static str {
+    match kind {
+        AnnouncementKind::Ad => "ad",
+        AnnouncementKind::AdminNotice => "admin_notice",
+    }
+}
+
+fn str_to_announcement_kind(raw: &str) -> AnnouncementKind {
+    match raw {
+        "admin_notice" => AnnouncementKind::AdminNotice,
+        _ => AnnouncementKind::Ad,
+    }
+}
+
+pub async fn create_chat_announcement(
+    pool: &SqlitePool,
+    req: &AdminAnnouncementRequest,
+    created_by: &str,
+) -> Result<AdminAnnouncementView, AppError> {
+    let title: String = req.title.trim().chars().take(120).collect();
+    if title.is_empty() {
+        return Err(AppError::BadRequest("Заголовок не может быть пустым".to_string()));
+    }
+    let subtitle: String = req.subtitle.trim().chars().take(240).collect();
+    let url = req
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| -> Result<String, AppError> {
+            if !(s.starts_with("https://") || s.starts_with("http://")) || s.len() > 256 {
+                return Err(AppError::BadRequest(
+                    "Ссылка должна начинаться с https:// или http://".to_string(),
+                ));
+            }
+            Ok(s.to_string())
+        })
+        .transpose()?;
+    let every_n = req.every_n_messages.unwrap_or(45).clamp(0, 5000);
+    let id = Uuid::new_v4().to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    sqlx::query(
+        r#"
+        INSERT INTO chat_announcements (
+            id, kind, title, subtitle, url, every_n_messages, enabled, created_at, created_by
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)
+        "#,
+    )
+    .bind(&id)
+    .bind(announcement_kind_to_str(req.kind))
+    .bind(&title)
+    .bind(&subtitle)
+    .bind(url.as_deref())
+    .bind(every_n)
+    .bind(now_ms)
+    .bind(created_by)
+    .execute(pool)
+    .await?;
+
+    Ok(AdminAnnouncementView {
+        id,
+        kind: req.kind,
+        title,
+        subtitle,
+        url,
+        every_n_messages: every_n,
+        enabled: true,
+        created_at: now_ms,
+        created_by: created_by.to_string(),
+    })
+}
+
+pub async fn list_chat_announcements(
+    pool: &SqlitePool,
+) -> Result<Vec<AdminAnnouncementView>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, kind, title, subtitle, url, every_n_messages, enabled, created_at, created_by
+        FROM chat_announcements
+        ORDER BY created_at DESC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let kind_str: String = r.try_get("kind")?;
+        let enabled_i: i64 = r.try_get("enabled")?;
+        out.push(AdminAnnouncementView {
+            id: r.try_get("id")?,
+            kind: str_to_announcement_kind(&kind_str),
+            title: r.try_get("title")?,
+            subtitle: r.try_get("subtitle")?,
+            url: r.try_get("url")?,
+            every_n_messages: r.try_get("every_n_messages")?,
+            enabled: enabled_i != 0,
+            created_at: r.try_get("created_at")?,
+            created_by: r.try_get("created_by")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn get_chat_announcement_by_id(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<AdminAnnouncementView>, AppError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, kind, title, subtitle, url, every_n_messages, enabled, created_at, created_by
+        FROM chat_announcements
+        WHERE id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let kind_str: String = r.try_get("kind")?;
+    let enabled_i: i64 = r.try_get("enabled")?;
+    Ok(Some(AdminAnnouncementView {
+        id: r.try_get("id")?,
+        kind: str_to_announcement_kind(&kind_str),
+        title: r.try_get("title")?,
+        subtitle: r.try_get("subtitle")?,
+        url: r.try_get("url")?,
+        every_n_messages: r.try_get("every_n_messages")?,
+        enabled: enabled_i != 0,
+        created_at: r.try_get("created_at")?,
+        created_by: r.try_get("created_by")?,
+    }))
+}
+
+pub async fn toggle_chat_announcement(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<bool, AppError> {
+    let row = sqlx::query("SELECT enabled FROM chat_announcements WHERE id = ?1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Объявление не найдено".to_string()))?;
+    let prev: i64 = row.try_get("enabled")?;
+    let next = if prev == 0 { 1_i64 } else { 0_i64 };
+    sqlx::query("UPDATE chat_announcements SET enabled = ?2 WHERE id = ?1")
+        .bind(id)
+        .bind(next)
+        .execute(pool)
+        .await?;
+    Ok(next != 0)
+}
+
+pub async fn delete_chat_announcement(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
+    let res = sqlx::query("DELETE FROM chat_announcements WHERE id = ?1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Объявление не найдено".to_string()));
+    }
+    Ok(())
 }
 
 pub struct TelemetryInput<'a> {
@@ -814,6 +984,76 @@ pub async fn resolve_verified_external_claim(
     Ok(VerifiedExtResolution::Blocked { alerts_changed })
 }
 
+/// Recovers an existing unverified `!auto` account bound to `ext_id` when the user
+/// returns from the same hardware (`hwid_hash`) or the same client IP (`ip_hash`) after
+/// losing their local `device.key` or reinstalling Windows, avoiding duplicate `_xxxx` profiles.
+pub async fn recover_unverified_auto_account(
+    pool: &SqlitePool,
+    ext_id: &str,
+    hwid_hash: Option<&str>,
+    ip_hash: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    if let Some(hw) = hwid_hash {
+        if let Some(row) = sqlx::query(
+            r#"
+            SELECT u.id
+            FROM users u
+            LEFT JOIN external_links el ON el.user_id = u.id
+            WHERE u.password_hash = '!auto'
+              AND el.external_user_id IS NULL
+              AND u.log_external_user_id = ?1
+              AND (
+                  u.last_hwid_hash = ?2
+                  OR EXISTS (
+                      SELECT 1 FROM approved_devices ad
+                      WHERE ad.user_id = u.id AND ad.kind = 'hwid' AND ad.value_hash = ?2
+                  )
+              )
+            ORDER BY u.created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(ext_id)
+        .bind(hw)
+        .fetch_optional(pool)
+        .await?
+        {
+            return Ok(Some(row.try_get("id")?));
+        }
+    }
+
+    if let Some(ip) = ip_hash {
+        if let Some(row) = sqlx::query(
+            r#"
+            SELECT u.id
+            FROM users u
+            LEFT JOIN external_links el ON el.user_id = u.id
+            WHERE u.password_hash = '!auto'
+              AND el.external_user_id IS NULL
+              AND u.log_external_user_id = ?1
+              AND (
+                  u.last_ip_hash = ?2
+                  OR EXISTS (
+                      SELECT 1 FROM approved_devices ad
+                      WHERE ad.user_id = u.id AND ad.kind = 'ip' AND ad.value_hash = ?2
+                  )
+              )
+            ORDER BY u.created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(ext_id)
+        .bind(ip)
+        .fetch_optional(pool)
+        .await?
+        {
+            return Ok(Some(row.try_get("id")?));
+        }
+    }
+
+    Ok(None)
+}
+
 /// Prevents unverified auto-accounts from impersonating admins or verified Roblox accounts.
 pub async fn sanitize_unverified_display_name(
     pool: &SqlitePool,
@@ -1276,6 +1516,7 @@ pub struct LoggedRoomSummary {
     pub message_count: i64,
 }
 
+#[allow(dead_code)]
 pub async fn list_recent_logged_rooms(
     pool: &SqlitePool,
     limit: i64,
@@ -3191,6 +3432,791 @@ pub async fn list_player_diagnostics(
     Ok(out)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WebAccountRow {
+    pub id: String,
+    pub email: Option<String>,
+    pub has_google: bool,
+    pub has_password: bool,
+    pub display_name: String,
+    pub created_at: i64,
+    pub last_login_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LinkedProfileView {
+    pub roblox_user_id: String,
+    pub user_id: String,
+    pub roblox_username: String,
+    pub roblox_display_name: String,
+    pub link_method: String,
+    pub linked_at: i64,
+    pub summary: UserSummary,
+}
+
+#[derive(Debug, Clone)]
+pub struct BioChallengeRow {
+    pub id: String,
+    pub roblox_user_id: String,
+    pub roblox_username: String,
+    pub phrase: String,
+    pub expires_at: i64,
+    pub consumed: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OverlayTicketInfo {
+    pub roblox_user_id: String,
+    pub roblox_username: String,
+    pub roblox_display_name: String,
+    pub confirm_code: String,
+    pub expires_at: i64,
+}
+
+pub async fn get_web_account_by_id(
+    pool: &SqlitePool,
+    account_id: &str,
+) -> Result<Option<WebAccountRow>, AppError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, email, google_sub, password_hash, display_name, created_at, last_login_at
+        FROM web_accounts
+        WHERE id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let google_sub: Option<String> = r.try_get("google_sub")?;
+    let pw_hash: Option<String> = r.try_get("password_hash")?;
+    Ok(Some(WebAccountRow {
+        id: r.try_get("id")?,
+        email: r.try_get("email")?,
+        has_google: google_sub.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        has_password: pw_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        display_name: r.try_get("display_name")?,
+        created_at: r.try_get("created_at")?,
+        last_login_at: r.try_get("last_login_at")?,
+    }))
+}
+
+pub async fn create_email_web_account(
+    pool: &SqlitePool,
+    email: &str,
+    password_hash: &str,
+    display_name: &str,
+) -> Result<WebAccountRow, AppError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let id = Uuid::new_v4().to_string();
+    let res = sqlx::query(
+        r#"
+        INSERT INTO web_accounts (id, email, google_sub, password_hash, display_name, created_at, last_login_at)
+        VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5)
+        "#,
+    )
+    .bind(&id)
+    .bind(email)
+    .bind(password_hash)
+    .bind(display_name)
+    .bind(now_ms)
+    .execute(pool)
+    .await;
+
+    if let Err(e) = res {
+        let msg = e.to_string();
+        if msg.contains("UNIQUE") {
+            return Err(AppError::Conflict(
+                "Аккаунт с такой почтой уже зарегистрирован".to_string(),
+            ));
+        }
+        return Err(e.into());
+    }
+
+    Ok(WebAccountRow {
+        id,
+        email: Some(email.to_string()),
+        has_google: false,
+        has_password: true,
+        display_name: display_name.to_string(),
+        created_at: now_ms,
+        last_login_at: now_ms,
+    })
+}
+
+pub async fn authenticate_email_web_account(
+    pool: &SqlitePool,
+    email: &str,
+) -> Result<Option<(WebAccountRow, String)>, AppError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, email, google_sub, password_hash, display_name, created_at, last_login_at
+        FROM web_accounts
+        WHERE LOWER(email) = LOWER(?1)
+        LIMIT 1
+        "#,
+    )
+    .bind(email)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let pw_hash: Option<String> = r.try_get("password_hash")?;
+    let Some(pw_hash) = pw_hash.filter(|s| !s.is_empty()) else {
+        return Err(AppError::BadRequest(
+            "Этот аккаунт зарегистрирован через Google. Нажмите «Войти через Google».".to_string(),
+        ));
+    };
+    let google_sub: Option<String> = r.try_get("google_sub")?;
+    let id: String = r.try_get("id")?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let _ = sqlx::query("UPDATE web_accounts SET last_login_at = ?2 WHERE id = ?1")
+        .bind(&id)
+        .bind(now_ms)
+        .execute(pool)
+        .await;
+
+    Ok(Some((
+        WebAccountRow {
+            id,
+            email: r.try_get("email")?,
+            has_google: google_sub.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            has_password: true,
+            display_name: r.try_get("display_name")?,
+            created_at: r.try_get("created_at")?,
+            last_login_at: now_ms,
+        },
+        pw_hash,
+    )))
+}
+
+pub async fn upsert_google_web_account(
+    pool: &SqlitePool,
+    google_sub: &str,
+    email: Option<&str>,
+    display_name: &str,
+) -> Result<WebAccountRow, AppError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Some(row) = sqlx::query(
+        "SELECT id, password_hash, created_at FROM web_accounts WHERE google_sub = ?1 LIMIT 1",
+    )
+    .bind(google_sub)
+    .fetch_optional(pool)
+    .await?
+    {
+        let id: String = row.try_get("id")?;
+        let pw_hash: Option<String> = row.try_get("password_hash")?;
+        let created_at: i64 = row.try_get("created_at")?;
+        sqlx::query(
+            "UPDATE web_accounts SET email = COALESCE(?2, email), display_name = ?3, last_login_at = ?4 WHERE id = ?1",
+        )
+        .bind(&id)
+        .bind(email)
+        .bind(display_name)
+        .bind(now_ms)
+        .execute(pool)
+        .await?;
+        return Ok(WebAccountRow {
+            id,
+            email: email.map(str::to_string),
+            has_google: true,
+            has_password: pw_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            display_name: display_name.to_string(),
+            created_at,
+            last_login_at: now_ms,
+        });
+    }
+
+    if let Some(em) = email {
+        if let Some(row) = sqlx::query(
+            "SELECT id, password_hash, created_at FROM web_accounts WHERE LOWER(email) = LOWER(?1) LIMIT 1",
+        )
+        .bind(em)
+        .fetch_optional(pool)
+        .await?
+        {
+            let id: String = row.try_get("id")?;
+            let pw_hash: Option<String> = row.try_get("password_hash")?;
+            let created_at: i64 = row.try_get("created_at")?;
+            sqlx::query(
+                "UPDATE web_accounts SET google_sub = ?2, display_name = ?3, last_login_at = ?4 WHERE id = ?1",
+            )
+            .bind(&id)
+            .bind(google_sub)
+            .bind(display_name)
+            .bind(now_ms)
+            .execute(pool)
+            .await?;
+            return Ok(WebAccountRow {
+                id,
+                email: Some(em.to_string()),
+                has_google: true,
+                has_password: pw_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                display_name: display_name.to_string(),
+                created_at,
+                last_login_at: now_ms,
+            });
+        }
+    }
+
+    let id = Uuid::new_v4().to_string();
+    sqlx::query(
+        r#"
+        INSERT INTO web_accounts (id, email, google_sub, password_hash, display_name, created_at, last_login_at)
+        VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?5)
+        "#,
+    )
+    .bind(&id)
+    .bind(email)
+    .bind(google_sub)
+    .bind(display_name)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    Ok(WebAccountRow {
+        id,
+        email: email.map(str::to_string),
+        has_google: true,
+        has_password: false,
+        display_name: display_name.to_string(),
+        created_at: now_ms,
+        last_login_at: now_ms,
+    })
+}
+
+pub async fn resolve_or_create_user_for_roblox(
+    pool: &SqlitePool,
+    roblox_user_id: &str,
+    roblox_username: &str,
+    roblox_display_name: &str,
+) -> Result<String, AppError> {
+    if let Some(existing) = sqlx::query(
+        r#"
+        SELECT u.id
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE el.external_user_id = ?1 OR u.log_external_user_id = ?1
+        ORDER BY
+            CASE
+                WHEN el.external_user_id = ?1 THEN 0
+                WHEN u.username NOT LIKE 'player\_%' ESCAPE '\' THEN 1
+                ELSE 2
+            END,
+            u.created_at ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(roblox_user_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        let uid: String = existing.try_get("id")?;
+        let _ = sqlx::query(
+            "UPDATE users SET log_external_user_id = COALESCE(log_external_user_id, ?2), log_external_username = COALESCE(log_external_username, ?3) WHERE id = ?1",
+        )
+        .bind(&uid)
+        .bind(roblox_user_id)
+        .bind(roblox_username)
+        .execute(pool)
+        .await;
+        return Ok(uid);
+    }
+
+    let uid = Uuid::new_v4().to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let short_uid = &uid[..8];
+    let clean_name = sanitize_display_name(roblox_username)
+        .unwrap_or_else(|| format!("rbx_{short_uid}"));
+    let clean_dn = sanitize_display_name(roblox_display_name)
+        .unwrap_or_else(|| clean_name.clone());
+
+    let taken: Option<String> =
+        sqlx::query_scalar("SELECT id FROM users WHERE LOWER(username) = LOWER(?1) LIMIT 1")
+            .bind(&clean_name)
+            .fetch_optional(pool)
+            .await?;
+    let final_username = if taken.is_some() {
+        format!("{clean_name}_{}", &uid[..4])
+    } else {
+        clean_name
+    };
+
+    sqlx::query(
+        r#"
+        INSERT INTO users (id, username, display_name, password_hash, log_external_user_id, log_external_username, created_at)
+        VALUES (?1, ?2, ?3, '!auto', ?4, ?5, ?6)
+        "#,
+    )
+    .bind(&uid)
+    .bind(&final_username)
+    .bind(&clean_dn)
+    .bind(roblox_user_id)
+    .bind(roblox_username)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    Ok(uid)
+}
+
+pub async fn bind_roblox_profile_to_web_account(
+    pool: &SqlitePool,
+    web_account_id: &str,
+    roblox_user_id: &str,
+    roblox_username: &str,
+    roblox_display_name: &str,
+    link_method: &str,
+    preferred_user_id: Option<&str>,
+) -> Result<String, AppError> {
+    if let Some(existing_owner) = sqlx::query_scalar::<_, String>(
+        "SELECT web_account_id FROM web_account_links WHERE roblox_user_id = ?1 LIMIT 1",
+    )
+    .bind(roblox_user_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        if existing_owner != web_account_id {
+            return Err(AppError::Conflict(
+                "Этот профиль Roblox уже привязан к другому веб-кабинету".to_string(),
+            ));
+        }
+    }
+
+    let user_id = match preferred_user_id {
+        Some(uid) => {
+            let _ = sqlx::query(
+                "UPDATE users SET log_external_user_id = COALESCE(log_external_user_id, ?2), log_external_username = COALESCE(log_external_username, ?3) WHERE id = ?1",
+            )
+            .bind(uid)
+            .bind(roblox_user_id)
+            .bind(roblox_username)
+            .execute(pool)
+            .await;
+            uid.to_string()
+        }
+        None => {
+            resolve_or_create_user_for_roblox(
+                pool,
+                roblox_user_id,
+                roblox_username,
+                roblox_display_name,
+            )
+            .await?
+        }
+    };
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        r#"
+        INSERT INTO web_account_links (roblox_user_id, web_account_id, user_id, roblox_username, roblox_display_name, link_method, linked_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(roblox_user_id) DO UPDATE SET
+            user_id = excluded.user_id,
+            roblox_username = excluded.roblox_username,
+            roblox_display_name = excluded.roblox_display_name,
+            link_method = excluded.link_method,
+            linked_at = excluded.linked_at
+        "#,
+    )
+    .bind(roblox_user_id)
+    .bind(web_account_id)
+    .bind(&user_id)
+    .bind(roblox_username)
+    .bind(roblox_display_name)
+    .bind(link_method)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    Ok(user_id)
+}
+
+pub async fn list_web_account_profiles(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    web_account_id: &str,
+) -> Result<Vec<LinkedProfileView>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT roblox_user_id, user_id, roblox_username, roblox_display_name, link_method, linked_at
+        FROM web_account_links
+        WHERE web_account_id = ?1
+        ORDER BY linked_at ASC
+        "#,
+    )
+    .bind(web_account_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let uid: String = r.try_get("user_id")?;
+        if let Some((summary, _)) = fetch_user_summary_with_admin(pool, config, &uid, None).await? {
+            out.push(LinkedProfileView {
+                roblox_user_id: r.try_get("roblox_user_id")?,
+                user_id: uid,
+                roblox_username: r.try_get("roblox_username")?,
+                roblox_display_name: r.try_get("roblox_display_name")?,
+                link_method: r.try_get("link_method")?,
+                linked_at: r.try_get("linked_at")?,
+                summary,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub async fn get_linked_profile_for_web_send(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    web_account_id: &str,
+    user_id: &str,
+) -> Result<Option<UserSummary>, AppError> {
+    let row = sqlx::query_scalar::<_, String>(
+        "SELECT user_id FROM web_account_links WHERE web_account_id = ?1 AND user_id = ?2 LIMIT 1",
+    )
+    .bind(web_account_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(uid) = row else {
+        return Ok(None);
+    };
+    Ok(fetch_user_summary_with_admin(pool, config, &uid, None)
+        .await?
+        .map(|(s, _)| s))
+}
+
+pub async fn unlink_web_account_profile(
+    pool: &SqlitePool,
+    web_account_id: &str,
+    roblox_user_id: &str,
+) -> Result<(), AppError> {
+    let res = sqlx::query(
+        "DELETE FROM web_account_links WHERE web_account_id = ?1 AND roblox_user_id = ?2",
+    )
+    .bind(web_account_id)
+    .bind(roblox_user_id)
+    .execute(pool)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Привязанный профиль не найден".to_string()));
+    }
+    Ok(())
+}
+
+pub async fn create_bio_challenge(
+    pool: &SqlitePool,
+    web_account_id: &str,
+    roblox_user_id: &str,
+    roblox_username: &str,
+    phrase: &str,
+    ttl_ms: i64,
+) -> Result<BioChallengeRow, AppError> {
+    let id = Uuid::new_v4().to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let expires_at = now_ms + ttl_ms;
+    sqlx::query(
+        r#"
+        INSERT INTO web_bio_challenges (id, web_account_id, roblox_user_id, roblox_username, phrase, expires_at, consumed, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+        "#,
+    )
+    .bind(&id)
+    .bind(web_account_id)
+    .bind(roblox_user_id)
+    .bind(roblox_username)
+    .bind(phrase)
+    .bind(expires_at)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    Ok(BioChallengeRow {
+        id,
+        roblox_user_id: roblox_user_id.to_string(),
+        roblox_username: roblox_username.to_string(),
+        phrase: phrase.to_string(),
+        expires_at,
+        consumed: false,
+    })
+}
+
+pub async fn get_bio_challenge(
+    pool: &SqlitePool,
+    web_account_id: &str,
+    challenge_id: &str,
+) -> Result<Option<BioChallengeRow>, AppError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, roblox_user_id, roblox_username, phrase, expires_at, consumed
+        FROM web_bio_challenges
+        WHERE id = ?1 AND web_account_id = ?2
+        LIMIT 1
+        "#,
+    )
+    .bind(challenge_id)
+    .bind(web_account_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let consumed_i: i64 = r.try_get("consumed")?;
+    Ok(Some(BioChallengeRow {
+        id: r.try_get("id")?,
+        roblox_user_id: r.try_get("roblox_user_id")?,
+        roblox_username: r.try_get("roblox_username")?,
+        phrase: r.try_get("phrase")?,
+        expires_at: r.try_get("expires_at")?,
+        consumed: consumed_i != 0,
+    }))
+}
+
+pub async fn mark_bio_challenge_consumed(pool: &SqlitePool, challenge_id: &str) -> Result<bool, AppError> {
+    let res = sqlx::query(
+        "UPDATE web_bio_challenges SET consumed = 1 WHERE id = ?1 AND consumed = 0",
+    )
+    .bind(challenge_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+pub async fn create_overlay_to_web_ticket(
+    pool: &SqlitePool,
+    user_id: &str,
+    roblox_user_id: &str,
+    roblox_username: &str,
+    roblox_display_name: &str,
+    secret_hash: &str,
+    confirm_code: &str,
+    ttl_ms: i64,
+) -> Result<i64, AppError> {
+    let id = Uuid::new_v4().to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let expires_at = now_ms + ttl_ms;
+    let _ = sqlx::query("DELETE FROM web_link_tickets WHERE expires_at < ?1")
+        .bind(now_ms)
+        .execute(pool)
+        .await;
+    sqlx::query(
+        r#"
+        INSERT INTO web_link_tickets (
+            id, flow, secret_hash, confirm_code, user_id, roblox_user_id, roblox_username,
+            roblox_display_name, web_account_id, attempts, expires_at, consumed, created_at
+        ) VALUES (?1, 'overlay_to_web', ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, 0, ?9)
+        "#,
+    )
+    .bind(&id)
+    .bind(secret_hash)
+    .bind(confirm_code)
+    .bind(user_id)
+    .bind(roblox_user_id)
+    .bind(roblox_username)
+    .bind(roblox_display_name)
+    .bind(expires_at)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+    Ok(expires_at)
+}
+
+pub async fn peek_overlay_to_web_ticket(
+    pool: &SqlitePool,
+    secret_hash: &str,
+) -> Result<Option<OverlayTicketInfo>, AppError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let row = sqlx::query(
+        r#"
+        SELECT roblox_user_id, roblox_username, roblox_display_name, confirm_code, expires_at, consumed
+        FROM web_link_tickets
+        WHERE secret_hash = ?1 AND flow = 'overlay_to_web'
+        LIMIT 1
+        "#,
+    )
+    .bind(secret_hash)
+    .fetch_optional(pool)
+    .await?;
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let consumed_i: i64 = r.try_get("consumed")?;
+    let expires_at: i64 = r.try_get("expires_at")?;
+    if consumed_i != 0 || expires_at < now_ms {
+        return Ok(None);
+    }
+    Ok(Some(OverlayTicketInfo {
+        roblox_user_id: r.try_get::<Option<String>, _>("roblox_user_id")?.unwrap_or_default(),
+        roblox_username: r.try_get::<Option<String>, _>("roblox_username")?.unwrap_or_default(),
+        roblox_display_name: r.try_get::<Option<String>, _>("roblox_display_name")?.unwrap_or_default(),
+        confirm_code: r.try_get::<Option<String>, _>("confirm_code")?.unwrap_or_default(),
+        expires_at,
+    }))
+}
+
+pub async fn consume_overlay_to_web_ticket(
+    pool: &SqlitePool,
+    secret_hash: &str,
+    web_account_id: &str,
+) -> Result<String, AppError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let row = sqlx::query(
+        r#"
+        SELECT id, user_id, roblox_user_id, roblox_username, roblox_display_name, expires_at, consumed
+        FROM web_link_tickets
+        WHERE secret_hash = ?1 AND flow = 'overlay_to_web'
+        LIMIT 1
+        "#,
+    )
+    .bind(secret_hash)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::BadRequest("Ссылка привязки недействительна".to_string()))?;
+
+    let id: String = row.try_get("id")?;
+    let consumed_i: i64 = row.try_get("consumed")?;
+    let expires_at: i64 = row.try_get("expires_at")?;
+    if consumed_i != 0 || expires_at < now_ms {
+        return Err(AppError::BadRequest(
+            "Срок действия ссылки истёк — нажмите кнопку в настройках оверлея снова".to_string(),
+        ));
+    }
+
+    let user_id = row
+        .try_get::<Option<String>, _>("user_id")?
+        .ok_or_else(|| AppError::BadRequest("Тикет не содержит user_id".to_string()))?;
+    let rbx_id = row
+        .try_get::<Option<String>, _>("roblox_user_id")?
+        .ok_or_else(|| AppError::BadRequest("Тикет не содержит Roblox ID".to_string()))?;
+    let rbx_name = row
+        .try_get::<Option<String>, _>("roblox_username")?
+        .unwrap_or_else(|| "Player".to_string());
+    let rbx_dn = row
+        .try_get::<Option<String>, _>("roblox_display_name")?
+        .unwrap_or_else(|| rbx_name.clone());
+
+    let bound_uid = bind_roblox_profile_to_web_account(
+        pool,
+        web_account_id,
+        &rbx_id,
+        &rbx_name,
+        &rbx_dn,
+        "overlay_ticket",
+        Some(&user_id),
+    )
+    .await?;
+
+    let upd = sqlx::query("UPDATE web_link_tickets SET consumed = 1 WHERE id = ?1 AND consumed = 0")
+        .bind(&id)
+        .execute(pool)
+        .await?;
+    if upd.rows_affected() == 0 {
+        return Err(AppError::BadRequest("Тикет уже использован".to_string()));
+    }
+
+    Ok(bound_uid)
+}
+
+pub async fn create_web_to_overlay_code(
+    pool: &SqlitePool,
+    web_account_id: &str,
+    secret_hash: &str,
+    ttl_ms: i64,
+) -> Result<i64, AppError> {
+    let id = Uuid::new_v4().to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let expires_at = now_ms + ttl_ms;
+    let _ = sqlx::query(
+        "UPDATE web_link_tickets SET consumed = 1 WHERE flow = 'web_to_overlay' AND web_account_id = ?1 AND consumed = 0",
+    )
+    .bind(web_account_id)
+    .execute(pool)
+    .await;
+
+    sqlx::query(
+        r#"
+        INSERT INTO web_link_tickets (
+            id, flow, secret_hash, confirm_code, user_id, roblox_user_id, roblox_username,
+            roblox_display_name, web_account_id, attempts, expires_at, consumed, created_at
+        ) VALUES (?1, 'web_to_overlay', ?2, NULL, NULL, NULL, NULL, NULL, ?3, 0, ?4, 0, ?5)
+        "#,
+    )
+    .bind(&id)
+    .bind(secret_hash)
+    .bind(web_account_id)
+    .bind(expires_at)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    Ok(expires_at)
+}
+
+pub async fn redeem_web_to_overlay_code(
+    pool: &SqlitePool,
+    secret_hash: &str,
+    user_id: &str,
+    roblox_user_id: &str,
+    roblox_username: &str,
+    roblox_display_name: &str,
+) -> Result<String, AppError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let row = sqlx::query(
+        r#"
+        SELECT id, web_account_id, expires_at, consumed
+        FROM web_link_tickets
+        WHERE secret_hash = ?1 AND flow = 'web_to_overlay'
+        LIMIT 1
+        "#,
+    )
+    .bind(secret_hash)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::BadRequest("Неверный или устаревший код привязки".to_string()))?;
+
+    let id: String = row.try_get("id")?;
+    let consumed_i: i64 = row.try_get("consumed")?;
+    let expires_at: i64 = row.try_get("expires_at")?;
+    if consumed_i != 0 || expires_at < now_ms {
+        return Err(AppError::BadRequest(
+            "Код привязки истёк или уже использован".to_string(),
+        ));
+    }
+
+    let web_account_id = row
+        .try_get::<Option<String>, _>("web_account_id")?
+        .ok_or_else(|| AppError::BadRequest("Код не привязан к кабинету".to_string()))?;
+
+    bind_roblox_profile_to_web_account(
+        pool,
+        &web_account_id,
+        roblox_user_id,
+        roblox_username,
+        roblox_display_name,
+        "overlay_code",
+        Some(user_id),
+    )
+    .await?;
+
+    let upd = sqlx::query("UPDATE web_link_tickets SET consumed = 1 WHERE id = ?1 AND consumed = 0")
+        .bind(&id)
+        .execute(pool)
+        .await?;
+    if upd.rows_affected() == 0 {
+        return Err(AppError::BadRequest("Код уже использован".to_string()));
+    }
+
+    Ok(web_account_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3210,6 +4236,9 @@ mod tests {
             allowed_build_codes: Vec::new(),
             allow_opensource_build: true,
             releases_dir: std::path::PathBuf::from("releases"),
+            public_base_url: "https://chatoverlay.online".to_string(),
+            google_client_id: None,
+            google_client_secret: None,
         }
     }
 
@@ -3871,5 +4900,161 @@ mod tests {
 
         let logged_rooms = list_recent_logged_rooms(&pool, 20).await.unwrap();
         assert!(logged_rooms.iter().any(|r| r.room_id == "inst:1:room_web"));
+    }
+
+    #[tokio::test]
+    async fn recover_unverified_auto_account_and_chat_announcements() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, password_hash, last_ip_hash, last_hwid_hash, device_key_hash, log_external_user_id, created_at)
+             VALUES ('u_orig', 'FSTWING', 'FST', '!auto', 'ip:same', 'hwid:old', 'dev:old', '3695446023', ?1)",
+        )
+        .bind(now - 10_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Different HWID + device_key on same IP and same external Roblox user ID should recover u_orig!
+        let rec_ip = recover_unverified_auto_account(
+            &pool,
+            "3695446023",
+            None,
+            Some("ip:same"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec_ip.as_deref(), Some("u_orig"));
+
+        // Different IP + same HWID should also recover u_orig
+        let rec_hwid = recover_unverified_auto_account(
+            &pool,
+            "3695446023",
+            Some("hwid:old"),
+            Some("ip:other"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec_hwid.as_deref(), Some("u_orig"));
+
+        // Different IP + different HWID should not recover blindly
+        let rec_none = recover_unverified_auto_account(
+            &pool,
+            "3695446023",
+            Some("hwid:other"),
+            Some("ip:other"),
+        )
+        .await
+        .unwrap();
+        assert!(rec_none.is_none());
+
+        // Announcements CRUD
+        let created = create_chat_announcement(
+            &pool,
+            &AdminAnnouncementRequest {
+                kind: chatoverlay_shared::AnnouncementKind::Ad,
+                title: "Partner".to_string(),
+                subtitle: "Sub".to_string(),
+                url: Some("https://example.com".to_string()),
+                every_n_messages: Some(5),
+                send_now: false,
+            },
+            "u_admin",
+        )
+        .await
+        .unwrap();
+        assert!(created.enabled);
+        assert_eq!(created.every_n_messages, 5);
+        assert_eq!(list_chat_announcements(&pool).await.unwrap().len(), 1);
+        let toggled = toggle_chat_announcement(&pool, &created.id).await.unwrap();
+        assert!(!toggled);
+        assert!(!get_chat_announcement_by_id(&pool, &created.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled);
+        delete_chat_announcement(&pool, &created.id).await.unwrap();
+        assert!(list_chat_announcements(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn web_accounts_and_multi_profile_linking() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, role_color, password_hash, log_external_user_id, log_external_username, created_at)
+             VALUES ('u_fst', 'FSTWING', 'FST', '#FF00BB', '!auto', '3695446023', 'FSTWING', ?1)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let acc = create_email_web_account(&pool, "player@example.com", "pw_hash_1", "Player")
+            .await
+            .unwrap();
+        assert_eq!(acc.email.as_deref(), Some("player@example.com"));
+
+        // Google login with matching verified email links google_sub to the same account
+        let acc_g = upsert_google_web_account(&pool, "g-sub-99", Some("player@example.com"), "Player")
+            .await
+            .unwrap();
+        assert_eq!(acc_g.id, acc.id);
+        assert!(acc_g.has_google && acc_g.has_password);
+
+        // Link via overlay_to_web ticket preserves existing u_fst profile (#FF00BB)
+        create_overlay_to_web_ticket(
+            &pool,
+            "u_fst",
+            "3695446023",
+            "FSTWING",
+            "FST",
+            "ticket_hash_1",
+            "123-456",
+            60_000,
+        )
+        .await
+        .unwrap();
+        let info = peek_overlay_to_web_ticket(&pool, "ticket_hash_1").await.unwrap().unwrap();
+        assert_eq!(info.confirm_code, "123-456");
+        let bound_uid = consume_overlay_to_web_ticket(&pool, "ticket_hash_1", &acc.id).await.unwrap();
+        assert_eq!(bound_uid, "u_fst");
+
+        // Second profile linked via Bio (creates a new users row transparently)
+        bind_roblox_profile_to_web_account(
+            &pool,
+            &acc.id,
+            "999888777",
+            "AltProfile",
+            "Alt Display",
+            "bio",
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Multi-profile list has 2 profiles
+        let profiles = list_web_account_profiles(&pool, &cfg, &acc.id).await.unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].summary.role_color.as_deref(), Some("#FF00BB"));
+
+        // Unrelated web account cannot hijack an already-linked Roblox profile
+        let other = create_email_web_account(&pool, "other@example.com", "pw_hash_2", "Other")
+            .await
+            .unwrap();
+        let conflict = bind_roblox_profile_to_web_account(
+            &pool,
+            &other.id,
+            "3695446023",
+            "FSTWING",
+            "FST",
+            "bio",
+            None,
+        )
+        .await;
+        assert!(matches!(conflict, Err(AppError::Conflict(_))));
     }
 }

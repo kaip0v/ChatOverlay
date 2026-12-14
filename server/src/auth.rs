@@ -14,6 +14,8 @@ use sqlx::Row;
 use std::net::SocketAddr;
 
 pub const ADMIN_COOKIE_NAME: &str = "co_admin_session";
+pub const WEB_COOKIE_NAME: &str = "co_web_session";
+pub const OAUTH_STATE_COOKIE_NAME: &str = "co_oauth_state";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AccessClaims {
@@ -38,6 +40,35 @@ pub struct AuthUser {
 #[derive(Debug, Clone)]
 pub struct AdminUser {
     pub username: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WebSessionClaims {
+    pub sub: String,
+    pub csrf: String,
+    pub exp: usize,
+    pub iat: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OAuthStateClaims {
+    pub nonce: String,
+    pub next: String,
+    pub exp: usize,
+    pub iat: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebUser {
+    pub account_id: String,
+    #[allow(dead_code)]
+    pub csrf: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum WebOrAdminViewer {
+    Web(WebUser),
+    Admin(#[allow(dead_code)] AdminUser),
 }
 
 pub fn hash_password(password: &str) -> Result<String, AppError> {
@@ -231,6 +262,62 @@ pub fn verify_admin_session_token(token: &str, secret: &str) -> Option<AdminSess
     .map(|d| d.claims)
 }
 
+pub fn issue_web_session_token(account_id: &str, secret: &str) -> Result<(String, String), AppError> {
+    let csrf = generate_refresh_token();
+    let now = chrono::Utc::now().timestamp() as usize;
+    let claims = WebSessionClaims {
+        sub: account_id.to_string(),
+        csrf: csrf.clone(),
+        iat: now,
+        exp: now + 7 * 24 * 3600,
+    };
+    let jwt = encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(format!("web-cookie:{secret}").as_bytes()),
+    )
+    .map_err(|e| AppError::Internal(format!("Web session encode failed: {e}")))?;
+    Ok((jwt, csrf))
+}
+
+pub fn verify_web_session_token(token: &str, secret: &str) -> Option<WebSessionClaims> {
+    let validation = Validation::default();
+    decode::<WebSessionClaims>(
+        token,
+        &DecodingKey::from_secret(format!("web-cookie:{secret}").as_bytes()),
+        &validation,
+    )
+    .ok()
+    .map(|d| d.claims)
+}
+
+pub fn issue_oauth_state_token(nonce: &str, next: &str, secret: &str) -> Result<String, AppError> {
+    let now = chrono::Utc::now().timestamp() as usize;
+    let claims = OAuthStateClaims {
+        nonce: nonce.to_string(),
+        next: next.to_string(),
+        iat: now,
+        exp: now + 600,
+    };
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(format!("oauth-state:{secret}").as_bytes()),
+    )
+    .map_err(|e| AppError::Internal(format!("OAuth state encode failed: {e}")))
+}
+
+pub fn verify_oauth_state_token(token: &str, secret: &str) -> Option<OAuthStateClaims> {
+    let validation = Validation::default();
+    decode::<OAuthStateClaims>(
+        token,
+        &DecodingKey::from_secret(format!("oauth-state:{secret}").as_bytes()),
+        &validation,
+    )
+    .ok()
+    .map(|d| d.claims)
+}
+
 pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
     for part in cookie_hdr.split(';') {
@@ -377,6 +464,61 @@ impl FromRequestParts<AppState> for AdminUser {
         }
 
         Ok(Self { username })
+    }
+}
+
+impl FromRequestParts<AppState> for WebUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let cookie_tok = extract_cookie(&parts.headers, WEB_COOKIE_NAME)
+            .ok_or_else(|| AppError::Unauthorized("Требуется вход в личный кабинет".to_string()))?;
+        let claims = verify_web_session_token(&cookie_tok, &state.config.jwt_secret)
+            .ok_or_else(|| AppError::Unauthorized("Сессия кабинета истекла".to_string()))?;
+
+        let is_mutating = !matches!(parts.method, Method::GET | Method::HEAD);
+        if is_mutating {
+            let csrf_hdr = parts
+                .headers
+                .get("x-csrf-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !constant_time_eq(csrf_hdr, &claims.csrf) {
+                return Err(AppError::Forbidden("Неверный CSRF-токен".to_string()));
+            }
+        }
+
+        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM web_accounts WHERE id = ?1")
+            .bind(&claims.sub)
+            .fetch_optional(&state.pool)
+            .await?;
+        let account_id =
+            exists.ok_or_else(|| AppError::Unauthorized("Учётная запись не найдена".to_string()))?;
+
+        Ok(Self {
+            account_id,
+            csrf: claims.csrf,
+        })
+    }
+}
+
+impl FromRequestParts<AppState> for WebOrAdminViewer {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Ok(web) = WebUser::from_request_parts(parts, state).await {
+            return Ok(Self::Web(web));
+        }
+        if let Ok(admin) = AdminUser::from_request_parts(parts, state).await {
+            return Ok(Self::Admin(admin));
+        }
+        Err(AppError::Unauthorized("Требуется авторизация".to_string()))
     }
 }
 

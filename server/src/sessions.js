@@ -1,11 +1,16 @@
 (() => {
   'use strict';
 
-  let csrfToken = sessionStorage.getItem('co_csrf') || '';
+  let csrfToken = '';
+  let adminCsrfToken = sessionStorage.getItem('co_csrf') || '';
+  let isWebUser = false;
+  let linkedProfiles = [];
+  let selectedProfileUserId = '';
   let eventSource = null;
+  let sseWasConnected = false;
+  let fallbackPollTimer = null;
   let roomsRefreshTimer = null;
   let activeRooms = [];
-  let recentRooms = [];
   let selectedScopedKey = null;
   let currentMessages = [];
   let webSenderProfile = null;
@@ -39,12 +44,13 @@
 
   async function api(path, opts = {}) {
     const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-    if (opts.method && opts.method !== 'GET' && csrfToken) {
-      headers['X-CSRF-Token'] = csrfToken;
+    if (opts.method && opts.method !== 'GET') {
+      const tok = csrfToken || adminCsrfToken;
+      if (tok) headers['X-CSRF-Token'] = tok;
     }
     const res = await fetch(path, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
     const data = await res.json().catch(() => ({}));
-    if ((res.status === 401 || res.status === 403) && path !== '/api/admin/session') {
+    if ((res.status === 401 || res.status === 403) && path !== '/api/web/me' && path !== '/api/admin/session') {
       showAuthed(false);
     }
     if (!res.ok) {
@@ -257,7 +263,69 @@
 
   function renderComposerIdentity(sender) {
     const slot = el('composerIdentitySlot');
+    const selectEl = el('profileSelect');
+    const noProfNotice = el('noProfileNotice');
     while (slot.firstChild) slot.removeChild(slot.firstChild);
+
+    if (isWebUser) {
+      if (linkedProfiles.length === 0) {
+        slot.appendChild(createWebGlobeSvg(13));
+        slot.appendChild(mk('span', 'msg-nick', 'Нет профиля'));
+        if (selectEl) selectEl.classList.add('hidden');
+        if (noProfNotice) noProfNotice.classList.remove('hidden');
+        msgInput.disabled = true;
+        el('btnSendMsg').disabled = true;
+        return;
+      }
+      msgInput.disabled = false;
+      el('btnSendMsg').disabled = false;
+      if (noProfNotice) noProfNotice.classList.add('hidden');
+
+      if (!linkedProfiles.some((p) => p.user_id === selectedProfileUserId)) {
+        selectedProfileUserId = linkedProfiles[0].user_id;
+      }
+      localStorage.setItem('co_active_profile', selectedProfileUserId);
+
+      if (selectEl) {
+        while (selectEl.firstChild) selectEl.removeChild(selectEl.firstChild);
+        for (const p of linkedProfiles) {
+          const opt = document.createElement('option');
+          opt.value = p.user_id;
+          const label = (p.summary && (p.summary.custom_nick || p.summary.display_name)) || p.roblox_display_name || p.roblox_username;
+          opt.textContent = label + ' (@' + p.roblox_username + ')';
+          if (p.user_id === selectedProfileUserId) opt.selected = true;
+          selectEl.appendChild(opt);
+        }
+        selectEl.classList.remove('hidden');
+      }
+
+      const active = linkedProfiles.find((p) => p.user_id === selectedProfileUserId) || linkedProfiles[0];
+      const u = active.summary || {
+        username: active.roblox_username,
+        display_name: active.roblox_display_name,
+      };
+      slot.appendChild(createWebGlobeSvg(13));
+      if (u.active_badge && u.active_badge !== 'verified') {
+        slot.appendChild(createBadgeSvg(u.active_badge, 12));
+      }
+      if (linkedProfiles.length === 1) {
+        const nickText = (u.custom_nick && u.custom_nick.trim()) ? u.custom_nick.trim() : (u.display_name || u.username);
+        const nickSpan = mk('span', 'msg-nick', nickText);
+        applyNickColor(nickSpan, u.role_color, u.external_username || u.username);
+        slot.appendChild(nickSpan);
+        if (selectEl) selectEl.classList.add('hidden');
+      }
+      if (u.verified && !u.hide_verification) {
+        slot.appendChild(createBadgeSvg('verified', 12));
+      }
+      return;
+    }
+
+    if (selectEl) selectEl.classList.add('hidden');
+    if (noProfNotice) noProfNotice.classList.add('hidden');
+    msgInput.disabled = false;
+    el('btnSendMsg').disabled = false;
+
     slot.appendChild(createWebGlobeSvg(13));
     const u = sender || {
       username: 'kaip0v',
@@ -296,50 +364,39 @@
       return false;
     };
 
-    const filteredActive = activeRooms.filter(matchesFilter);
-    const activeKeys = new Set(activeRooms.map((r) => r.scoped_key));
-    const filteredRecent = recentRooms.filter((r) => !activeKeys.has(r.scoped_key) && matchesFilter(r));
+    const filteredActive = activeRooms.filter((r) => (r.online_count || 0) > 0 && matchesFilter(r));
 
     const totalOnline = activeRooms.reduce((acc, r) => acc + (r.online_count || 0), 0);
-    el('sessionsSummary').textContent = activeRooms.length + ' акт. · ' + totalOnline + ' в комнатах';
+    el('sessionsSummary').textContent = filteredActive.length + ' акт. · ' + totalOnline + ' в комнатах';
 
-    const appendSection = (label, list, isLive) => {
-      if (list.length === 0) return;
-      container.appendChild(mk('div', 'rooms-section-label', label));
-      for (const room of list) {
-        const info = formatRoomLabel(room.room_id);
-        const btn = mk('button', 'room-item' + (room.scoped_key === selectedScopedKey ? ' active' : ''));
-        btn.type = 'button';
+    if (filteredActive.length === 0) {
+      container.appendChild(mk('div', 'rooms-section-label', 'Нет активных серверов'));
+      return;
+    }
 
-        const top = mk('div', 'room-item-top');
-        top.appendChild(mk('span', 'room-item-title', info.kind + ' · ' + info.title));
-        const chip = mk(
-          'span',
-          'room-online-chip' + (isLive && room.online_count > 0 ? '' : ' offline'),
-          isLive ? (room.online_count + ' онлайн') : (room.message_count + ' сообщ.')
-        );
-        top.appendChild(chip);
-        btn.appendChild(top);
+    container.appendChild(mk('div', 'rooms-section-label', 'Активные сессии'));
+    for (const room of filteredActive) {
+      const info = formatRoomLabel(room.room_id);
+      const btn = mk('button', 'room-item' + (room.scoped_key === selectedScopedKey ? ' active' : ''));
+      btn.type = 'button';
 
-        if (room.last_preview) {
-          btn.appendChild(mk('div', 'room-item-preview', room.last_preview));
-        }
+      const top = mk('div', 'room-item-top');
+      top.appendChild(mk('span', 'room-item-title', info.kind + ' · ' + info.title));
+      const chip = mk('span', 'room-online-chip', room.online_count + ' онлайн');
+      top.appendChild(chip);
+      btn.appendChild(top);
 
-        const meta = mk('div', 'room-item-meta');
-        meta.appendChild(mk('span', '', room.version_tag ? ('build ' + room.version_tag.slice(0, 8)) : 'build —'));
-        meta.appendChild(mk('span', '', fmtRelative(room.last_message_at)));
-        btn.appendChild(meta);
-
-        btn.addEventListener('click', () => selectRoom(room.scoped_key));
-        container.appendChild(btn);
+      if (room.last_preview) {
+        btn.appendChild(mk('div', 'room-item-preview', room.last_preview));
       }
-    };
 
-    appendSection('Активные сессии', filteredActive, true);
-    appendSection('Недавние за 7 дней', filteredRecent, false);
+      const meta = mk('div', 'room-item-meta');
+      meta.appendChild(mk('span', '', room.version_tag ? ('build ' + room.version_tag.slice(0, 8)) : 'build —'));
+      meta.appendChild(mk('span', '', fmtRelative(room.last_message_at)));
+      btn.appendChild(meta);
 
-    if (filteredActive.length === 0 && filteredRecent.length === 0) {
-      container.appendChild(mk('div', 'rooms-section-label', 'Нет подходящих комнат'));
+      btn.addEventListener('click', () => selectRoom(room.scoped_key));
+      container.appendChild(btn);
     }
   }
 
@@ -396,6 +453,41 @@
     return row;
   }
 
+  function buildAnnouncementRow(ann) {
+    const isNotice = ann.kind === 'admin_notice';
+    const card = mk('aside', 'partner-slot' + (isNotice ? ' is-admin-notice' : ''));
+    const left = mk('div', 'partner-slot-left');
+    left.appendChild(mk('span', 'partner-label', isNotice ? 'Уведомление от администрации' : 'Партнёрское объявление'));
+    left.appendChild(mk('div', 'partner-text', ann.title));
+    if (ann.subtitle) {
+      left.appendChild(mk('div', 'partner-sub', ann.subtitle));
+    }
+    card.appendChild(left);
+    if (ann.url && (ann.url.startsWith('https://') || ann.url.startsWith('http://'))) {
+      const link = document.createElement('a');
+      link.href = ann.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.className = 'btn-glass btn-sm';
+      link.textContent = 'Подробнее';
+      card.appendChild(link);
+    }
+    return card;
+  }
+
+  function handleIncomingAnnouncement(scopedKey, ann) {
+    if (scopedKey !== null && scopedKey !== undefined && scopedKey !== selectedScopedKey) return;
+    if (!selectedScopedKey) return;
+    const nearBottom = (chatFeed.scrollHeight - chatFeed.scrollTop - chatFeed.clientHeight) < 80;
+    if (currentMessages.length === 0) {
+      while (chatFeed.firstChild) chatFeed.removeChild(chatFeed.firstChild);
+    }
+    chatFeed.appendChild(buildAnnouncementRow(ann));
+    if (nearBottom) {
+      chatFeed.scrollTop = chatFeed.scrollHeight;
+    }
+  }
+
   function renderMessages(scrollBottom) {
     while (chatFeed.firstChild) chatFeed.removeChild(chatFeed.firstChild);
     if (currentMessages.length === 0) {
@@ -444,7 +536,7 @@
     el('chatWorkspace').classList.remove('hidden');
 
     try {
-      const data = await api('/api/admin/sessions/messages?scoped_key=' + encodeURIComponent(scopedKey));
+      const data = await api('/api/web/sessions/messages?scoped_key=' + encodeURIComponent(scopedKey));
       if (selectedScopedKey !== scopedKey) return;
       currentMessages = data.messages || [];
       renderRoomHeader(scopedKey, data.online_members || []);
@@ -457,24 +549,49 @@
 
   async function loadSessions() {
     try {
-      const data = await api('/api/admin/sessions');
-      activeRooms = data.active_rooms || [];
-      recentRooms = data.recent_rooms || [];
+      const data = await api('/api/web/sessions');
+      activeRooms = (data.active_rooms || []).filter((r) => (r.online_count || 0) > 0);
+      if (Array.isArray(data.profiles)) {
+        if (isWebUser) linkedProfiles = data.profiles;
+      }
       if (data.web_sender) {
         webSenderProfile = data.web_sender;
-        renderComposerIdentity(webSenderProfile);
       }
+      renderComposerIdentity(webSenderProfile);
       renderRoomsList();
       if (selectedScopedKey) {
         const activeMatch = activeRooms.find((r) => r.scoped_key === selectedScopedKey);
         if (activeMatch) {
           renderRoomHeader(selectedScopedKey, activeMatch.members || []);
+        } else {
+          renderRoomHeader(selectedScopedKey, []);
         }
       }
       setStatus('Подключено (Live)');
     } catch (e) {
       setStatus('Ошибка списка сессий: ' + e.message, true);
     }
+  }
+
+  async function refreshSelectedRoomMessages() {
+    if (!selectedScopedKey) return;
+    const keyAtStart = selectedScopedKey;
+    try {
+      const data = await api('/api/web/sessions/messages?scoped_key=' + encodeURIComponent(keyAtStart));
+      if (selectedScopedKey !== keyAtStart) return;
+      const incoming = data.messages || [];
+      let changed = incoming.length !== currentMessages.length;
+      if (!changed) {
+        const existingIds = new Set(currentMessages.map((m) => m.id));
+        changed = incoming.some((m) => !existingIds.has(m.id));
+      }
+      if (changed) {
+        const nearBottom = (chatFeed.scrollHeight - chatFeed.scrollTop - chatFeed.clientHeight) < 80;
+        currentMessages = incoming;
+        renderMessages(nearBottom);
+      }
+      renderRoomHeader(keyAtStart, data.online_members || []);
+    } catch (_) {}
   }
 
   function scheduleRoomsRefresh() {
@@ -486,16 +603,11 @@
   }
 
   function handleIncomingRoomMessage(scopedKey, message) {
-    // Update sidebar preview if room exists in active/recent lists
-    const updatePreview = (arr) => {
-      const item = arr.find((r) => r.scoped_key === scopedKey);
-      if (item) {
-        item.last_message_at = message.created_at;
-        item.last_preview = (message.author.display_name || message.author.username) + ': ' + message.text;
-      }
-    };
-    updatePreview(activeRooms);
-    updatePreview(recentRooms);
+    const item = activeRooms.find((r) => r.scoped_key === scopedKey);
+    if (item) {
+      item.last_message_at = message.created_at;
+      item.last_preview = (message.author.display_name || message.author.username) + ': ' + message.text;
+    }
     renderRoomsList();
 
     if (selectedScopedKey === scopedKey) {
@@ -515,24 +627,52 @@
 
   function connectEvents() {
     if (eventSource || typeof EventSource === 'undefined') return;
-    const es = new EventSource('/api/admin/events');
+    const es = new EventSource('/api/web/events');
     eventSource = es;
-    es.addEventListener('admin_update', (ev) => {
+    es.onopen = () => {
+      setStatus('Подключено (Live)');
+      if (sseWasConnected) {
+        loadSessions();
+        if (selectedScopedKey) refreshSelectedRoomMessages();
+      }
+      sseWasConnected = true;
+    };
+    es.addEventListener('web_update', (ev) => {
       try {
         const evt = JSON.parse(ev.data || '{}');
         if (evt.type === 'room_message' && evt.scoped_key && evt.message) {
           handleIncomingRoomMessage(evt.scoped_key, evt.message);
+        } else if (evt.type === 'room_announcement' && evt.announcement) {
+          handleIncomingAnnouncement(evt.scoped_key, evt.announcement);
         } else if (evt.type === 'rooms_changed' || evt.type === 'presence_changed') {
           scheduleRoomsRefresh();
         }
       } catch (_) {}
     });
     es.onerror = () => {
-      if (sessionsBody.classList.contains('hidden')) disconnectEvents();
+      if (sessionsBody.classList.contains('hidden')) {
+        disconnectEvents();
+      } else {
+        setStatus('Переподключение (Live)…', true);
+      }
     };
+    if (!fallbackPollTimer) {
+      fallbackPollTimer = setInterval(() => {
+        if (sessionsBody.classList.contains('hidden')) return;
+        if (!eventSource || eventSource.readyState !== EventSource.OPEN) {
+          if (selectedScopedKey) refreshSelectedRoomMessages();
+          loadSessions();
+        }
+      }, 5000);
+    }
   }
 
   function disconnectEvents() {
+    sseWasConnected = false;
+    if (fallbackPollTimer) {
+      clearInterval(fallbackPollTimer);
+      fallbackPollTimer = null;
+    }
     if (roomsRefreshTimer) {
       clearTimeout(roomsRefreshTimer);
       roomsRefreshTimer = null;
@@ -551,12 +691,16 @@
 
     el('btnSendMsg').disabled = true;
     try {
-      const res = await api('/api/admin/sessions/send', {
+      const payload = {
+        scoped_key: selectedScopedKey,
+        text
+      };
+      if (isWebUser && selectedProfileUserId) {
+        payload.profile_user_id = selectedProfileUserId;
+      }
+      const res = await api('/api/web/sessions/send', {
         method: 'POST',
-        body: JSON.stringify({
-          scoped_key: selectedScopedKey,
-          text
-        })
+        body: JSON.stringify(payload)
       });
       msgInput.value = '';
       updateCharCounter();
@@ -590,10 +734,9 @@
         method: 'POST',
         body: JSON.stringify({ admin_key: key })
       });
-      csrfToken = data.csrf_token || '';
-      sessionStorage.setItem('co_csrf', csrfToken);
+      adminCsrfToken = data.csrf_token || '';
+      sessionStorage.setItem('co_csrf', adminCsrfToken);
       showAuthed(true);
-      renderComposerIdentity(webSenderProfile);
       await loadSessions();
     } catch (e) {
       setStatus('Ошибка входа: ' + e.message, true);
@@ -617,29 +760,49 @@
 
   async function logout() {
     disconnectEvents();
-    try { await api('/api/admin/logout', { method: 'POST' }); } catch (_) {}
+    try { await api('/api/web/auth/logout', { method: 'POST', body: '{}' }); } catch (_) {}
+    try { await api('/api/admin/logout', { method: 'POST', body: '{}' }); } catch (_) {}
     csrfToken = '';
+    adminCsrfToken = '';
+    isWebUser = false;
+    linkedProfiles = [];
     sessionStorage.removeItem('co_csrf');
     showAuthed(false);
-    setStatus('Требуется ключ администратора');
+    setStatus('Требуется вход');
   }
 
   async function init() {
+    const params = new URLSearchParams(window.location.search);
+    const paramProf = params.get('profile');
+    selectedProfileUserId = paramProf || localStorage.getItem('co_active_profile') || '';
+
     renderComposerIdentity(null);
     try {
-      const sess = await api('/api/admin/session');
-      if (sess.authenticated) {
-        if (sess.csrf_token) {
-          csrfToken = sess.csrf_token;
-          sessionStorage.setItem('co_csrf', csrfToken);
-        }
+      const me = await api('/api/web/me');
+      if (me.admin_csrf_token) {
+        adminCsrfToken = me.admin_csrf_token;
+        sessionStorage.setItem('co_csrf', adminCsrfToken);
+      }
+      if (me.admin_web_sender) {
+        webSenderProfile = me.admin_web_sender;
+      }
+      if (me.authenticated) {
+        isWebUser = true;
+        csrfToken = me.csrf_token || '';
+        linkedProfiles = me.profiles || [];
+        showAuthed(true);
+        await loadSessions();
+        return;
+      }
+      if (me.admin_preview) {
+        isWebUser = false;
         showAuthed(true);
         await loadSessions();
         return;
       }
     } catch (_) {}
     showAuthed(false);
-    setStatus('Требуется ключ администратора');
+    setStatus('Требуется вход');
   }
 
   const dropZone = el('keyDropZone');
@@ -667,6 +830,12 @@
     }
   });
 
+  if (el('profileSelect')) {
+    el('profileSelect').addEventListener('change', (e) => {
+      selectedProfileUserId = e.target.value;
+      renderComposerIdentity(webSenderProfile);
+    });
+  }
   el('roomFilterInput').addEventListener('input', renderRoomsList);
   el('btnRefreshRooms').addEventListener('click', loadSessions);
   el('btnReloadMessages').addEventListener('click', () => {

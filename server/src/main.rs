@@ -93,6 +93,28 @@ async fn cleanup_expired_messages_loop(pool: sqlx::SqlitePool) {
     }
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    tracing::info!("Shutdown signal received; flushing pending message logs");
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
@@ -108,6 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = db::init_pool(&config.database_url).await?;
     let bind_addr = config.bind_addr.clone();
     let state = AppState::new(pool, config);
+    state.refresh_announcements_cache().await;
     tokio::spawn(watch_release_manifest_loop(state.clone()));
     tokio::spawn(cleanup_expired_messages_loop(state.pool.clone()));
 
@@ -117,7 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state.clone());
 
     let listener = TcpListener::bind(&bind_addr).await?;
     tracing::info!(addr = %bind_addr, "ChatOverlay server listening");
@@ -125,7 +148,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
 
+    state.flush_message_logs().await;
     Ok(())
 }

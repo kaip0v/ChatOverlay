@@ -16,6 +16,7 @@
 # Build, test & runtime outputs
 /dist/
 /data/
+.design-vault/
 tests/e2e/artifacts/
 .pytest_cache/
 __pycache__/

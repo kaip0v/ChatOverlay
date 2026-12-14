@@ -6,8 +6,9 @@ use crate::auth::{
 use crate::db::{
     allocate_unique_username, check_global_ban, fetch_user_summary, fetch_user_summary_with_admin,
     insert_player_diagnostic, record_telemetry_and_check_anomalies,
-    resolve_verified_external_claim, sanitize_unverified_display_name, update_auto_display_name,
-    PlayerDiagnosticInput, TelemetryInput, VerifiedExtResolution,
+    recover_unverified_auto_account, resolve_verified_external_claim,
+    sanitize_unverified_display_name, update_auto_display_name, PlayerDiagnosticInput,
+    TelemetryInput, VerifiedExtResolution,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState};
@@ -239,7 +240,19 @@ pub async fn auto_auth(
                 VerifiedExtResolution::NotVerified => None,
             };
 
-            if let Some(ref owner_uid) = recovered_uid {
+            let recovered_owner = if let Some(ref owner_uid) = recovered_uid {
+                Some(owner_uid.clone())
+            } else {
+                recover_unverified_auto_account(
+                    &state.pool,
+                    ext_id,
+                    hwid_hash.as_deref(),
+                    Some(&ip_hash),
+                )
+                .await?
+            };
+
+            if let Some(ref owner_uid) = recovered_owner {
                 sqlx::query(
                     "SELECT id, ?2 AS bound_ext_id FROM users WHERE id = ?1 LIMIT 1",
                 )
@@ -299,6 +312,14 @@ pub async fn auto_auth(
         {
             return Err(AppError::Forbidden(format!("Доступ заблокирован: {reason}")));
         }
+
+        let _ = sqlx::query(
+            "UPDATE users SET device_key_hash = ?2 WHERE id = ?1 AND password_hash = '!auto' AND (device_key_hash IS NULL OR device_key_hash != ?2)",
+        )
+        .bind(&uid)
+        .bind(&device_key_hash)
+        .execute(&state.pool)
+        .await;
 
         let outcome = record_telemetry_and_check_anomalies(
             &state.pool,

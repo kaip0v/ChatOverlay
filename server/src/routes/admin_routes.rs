@@ -3,13 +3,14 @@ use crate::auth::{
     issue_admin_session_token, verify_admin_session_token, AdminUser, ADMIN_COOKIE_NAME,
 };
 use crate::db::{
-    apply_global_ban, approve_security_alert, block_device_from_alert, dismiss_report,
-    fetch_public_user_summaries, fetch_user_detail, fetch_web_admin_sender, grant_badge,
-    grant_verification, ignore_security_alert, list_active_bans, list_open_reports,
-    list_open_security_alerts, list_player_diagnostics, list_recent_logged_rooms,
-    list_user_ids_for_target, list_users_paginated, load_recent_room_messages,
-    load_report_chat_transcript, purge_user_messages_from_db, revoke_badge, revoke_global_ban,
-    revoke_verification, set_user_custom_tags, set_user_role_color, ActiveBanRow,
+    apply_global_ban, approve_security_alert, block_device_from_alert, create_chat_announcement,
+    delete_chat_announcement, dismiss_report, fetch_public_user_summaries, fetch_user_detail,
+    fetch_web_admin_sender, get_chat_announcement_by_id, grant_badge, grant_verification,
+    ignore_security_alert, list_active_bans, list_chat_announcements, list_open_reports,
+    list_open_security_alerts, list_player_diagnostics, list_user_ids_for_target,
+    list_users_paginated, load_recent_room_messages, load_report_chat_transcript,
+    purge_user_messages_from_db, revoke_badge, revoke_global_ban, revoke_verification,
+    set_user_custom_tags, set_user_role_color, toggle_chat_announcement, ActiveBanRow,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState, KickSignal};
@@ -22,9 +23,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chatoverlay_shared::{
     classify_and_format_message, encode_server_packet, sanitize_message_text, validate_room_id,
-    AdminBadgeRequest, AdminBanRequest, AdminColorRequest, AdminCustomTagsRequest,
-    AdminPlayerDiagnosticView, AdminReportView, AdminSecurityAlertView, AdminUserDetailView,
-    AdminUsersPage, AdminVerifyRequest, ChatMessage, ServerPacket, UpdateManifest, UserSummary,
+    AdminAnnouncementRequest, AdminAnnouncementView, AdminBadgeRequest, AdminBanRequest,
+    AdminColorRequest, AdminCustomTagsRequest, AdminPlayerDiagnosticView, AdminReportView,
+    AdminSecurityAlertView, AdminUserDetailView, AdminUsersPage, AdminVerifyRequest,
+    ChatAnnouncement, ChatMessage, ServerPacket, UpdateManifest, UserSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -49,7 +51,7 @@ fn admin_csp_headers() -> [(&'static str, &'static str); 6] {
     ]
 }
 
-fn static_asset(content_type: &'static str, body: &'static str) -> Response {
+pub(super) fn static_asset(content_type: &'static str, body: &'static str) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -77,6 +79,10 @@ pub async fn logo_svg() -> Response {
 
 pub async fn apple_touch_icon() -> Response {
     static_bytes("image/png", include_bytes!("../../../assets/logo/apple-touch-icon.png"))
+}
+
+pub async fn scene_voxel_svg() -> Response {
+    static_bytes("image/svg+xml; charset=utf-8", include_bytes!("../scene-voxel.svg"))
 }
 
 pub async fn admin_page() -> Response {
@@ -252,9 +258,7 @@ pub async fn admin_events_sse(
                     }
                 }
                 Err(RecvError::Lagged(_)) => {
-                    if let Ok(json) =
-                        serde_json::to_string(&AdminLiveEvent::UserChanged { user_id: None })
-                    {
+                    if let Ok(json) = serde_json::to_string(&AdminLiveEvent::RoomsChanged) {
                         return Some((
                             Ok::<Event, Infallible>(Event::default().event("admin_update").data(json)),
                             rx,
@@ -928,7 +932,19 @@ pub async fn admin_sessions_handler(
     State(state): State<AppState>,
     _admin: AdminUser,
 ) -> Result<Json<AdminSessionsResponse>, AppError> {
-    let snapshots = state.hub.list_active_rooms().await;
+    Ok(Json(build_active_sessions_response(&state).await?))
+}
+
+pub(super) async fn build_active_sessions_response(
+    state: &AppState,
+) -> Result<AdminSessionsResponse, AppError> {
+    let snapshots: Vec<_> = state
+        .hub
+        .list_active_rooms()
+        .await
+        .into_iter()
+        .filter(|s| s.online_count > 0 && !s.room_id.starts_with("dm:"))
+        .collect();
     let mut all_member_ids = Vec::new();
     let mut seen = HashSet::new();
     for s in &snapshots {
@@ -967,29 +983,12 @@ pub async fn admin_sessions_handler(
         });
     }
 
-    let logged = list_recent_logged_rooms(&state.pool, 60).await?;
-    let mut recent_rooms = Vec::with_capacity(logged.len());
-    for r in logged {
-        let scoped_key = crate::state::scoped_room_key(&r.version_tag, &r.room_id);
-        recent_rooms.push(AdminSessionRoomView {
-            scoped_key,
-            version_tag: r.version_tag,
-            room_id: r.room_id,
-            online_count: 0,
-            members: Vec::new(),
-            last_message_at: Some(r.last_message_at),
-            last_preview: None,
-            recent_count: 0,
-            message_count: r.message_count,
-        });
-    }
-
     let web_sender = fetch_web_admin_sender(&state.pool, &state.config).await?;
-    Ok(Json(AdminSessionsResponse {
+    Ok(AdminSessionsResponse {
         active_rooms,
-        recent_rooms,
+        recent_rooms: Vec::new(),
         web_sender,
-    }))
+    })
 }
 
 #[derive(Deserialize)]
@@ -1006,7 +1005,7 @@ pub struct AdminSessionMessagesResponse {
     pub online_members: Vec<UserSummary>,
 }
 
-fn parse_scoped_key(scoped_key: &str) -> Result<(String, String), AppError> {
+pub(super) fn parse_scoped_key(scoped_key: &str) -> Result<(String, String), AppError> {
     let trimmed = scoped_key.trim();
     let Some(rest) = trimmed.strip_prefix("ver:") else {
         return Err(AppError::BadRequest("Invalid scoped_key".to_string()));
@@ -1025,11 +1024,18 @@ pub async fn admin_session_messages_handler(
     _admin: AdminUser,
     Query(query): Query<SessionMessagesQuery>,
 ) -> Result<Json<AdminSessionMessagesResponse>, AppError> {
-    let (version_tag, room_id) = parse_scoped_key(&query.scoped_key)?;
+    Ok(Json(build_session_messages_response(&state, query.scoped_key).await?))
+}
+
+pub(super) async fn build_session_messages_response(
+    state: &AppState,
+    scoped_key: String,
+) -> Result<AdminSessionMessagesResponse, AppError> {
+    let (version_tag, room_id) = parse_scoped_key(&scoped_key)?;
     let mut messages =
         load_recent_room_messages(&state.pool, &state.config, &version_tag, &room_id, 120).await?;
 
-    if let Some(ram_msgs) = state.hub.get_room_recent_messages(&query.scoped_key).await {
+    if let Some(ram_msgs) = state.hub.get_room_recent_messages(&scoped_key).await {
         let mut seen: HashSet<String> = messages.iter().map(|m| m.id.clone()).collect();
         for m in ram_msgs {
             if seen.insert(m.id.clone()) {
@@ -1042,7 +1048,7 @@ pub async fn admin_session_messages_handler(
     let snapshots = state.hub.list_active_rooms().await;
     let member_ids = snapshots
         .into_iter()
-        .find(|s| s.scoped_key == query.scoped_key)
+        .find(|s| s.scoped_key == scoped_key)
         .map(|s| s.member_ids)
         .unwrap_or_default();
     let online_members = if member_ids.is_empty() {
@@ -1053,13 +1059,13 @@ pub async fn admin_session_messages_handler(
             .unwrap_or_default()
     };
 
-    Ok(Json(AdminSessionMessagesResponse {
-        scoped_key: query.scoped_key,
+    Ok(AdminSessionMessagesResponse {
+        scoped_key,
         room_id,
         version_tag,
         messages,
         online_members,
-    }))
+    })
 }
 
 #[derive(Deserialize)]
@@ -1073,11 +1079,24 @@ pub async fn admin_session_send_handler(
     _admin: AdminUser,
     Json(req): Json<AdminWebSendRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let (version_tag, room_id) = parse_scoped_key(&req.scoped_key)?;
-    let sanitized = sanitize_message_text(&req.text)
+    let author = fetch_web_admin_sender(&state.pool, &state.config).await?;
+    let chat_msg = dispatch_web_chat_message(&state, &req.scoped_key, &req.text, author).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": chat_msg,
+    })))
+}
+
+pub(super) async fn dispatch_web_chat_message(
+    state: &AppState,
+    scoped_key: &str,
+    raw_text: &str,
+    author: UserSummary,
+) -> Result<ChatMessage, AppError> {
+    let (version_tag, room_id) = parse_scoped_key(scoped_key)?;
+    let sanitized = sanitize_message_text(raw_text)
         .ok_or_else(|| AppError::BadRequest("Сообщение не может быть пустым".to_string()))?;
     let (kind, formatted_text) = classify_and_format_message(&sanitized);
-    let author = fetch_web_admin_sender(&state.pool, &state.config).await?;
 
     let chat_msg = ChatMessage {
         id: Uuid::new_v4().to_string(),
@@ -1095,7 +1114,7 @@ pub async fn admin_session_send_handler(
     }) {
         state
             .hub
-            .push_and_broadcast(&req.scoped_key, chat_msg.clone(), Arc::new(encoded))
+            .push_and_broadcast(scoped_key, chat_msg.clone(), Arc::new(encoded))
             .await;
     }
 
@@ -1120,15 +1139,92 @@ pub async fn admin_session_send_handler(
     }
 
     state.emit_admin_event(AdminLiveEvent::RoomMessage {
-        scoped_key: req.scoped_key.clone(),
+        scoped_key: scoped_key.to_string(),
         message: chat_msg.clone(),
     });
     state.enqueue_message_log(version_tag, chat_msg.clone());
+    state
+        .maybe_inject_room_announcement(scoped_key, &room_id)
+        .await;
 
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "message": chat_msg,
-    })))
+    Ok(chat_msg)
+}
+
+async fn broadcast_announcement_global(state: &AppState, view: &AdminAnnouncementView) {
+    let ann = ChatAnnouncement {
+        id: format!("{}:now:{}", view.id, chrono::Utc::now().timestamp_millis()),
+        kind: view.kind,
+        title: view.title.clone(),
+        subtitle: view.subtitle.clone(),
+        url: view.url.clone(),
+        created_at: chrono::Utc::now().timestamp_millis(),
+    };
+    if let Ok(encoded) = encode_server_packet(&ServerPacket::ChatAnnouncement {
+        room_id: None,
+        announcement: ann.clone(),
+    }) {
+        state.hub.broadcast_to_all_online(Arc::new(encoded)).await;
+    }
+    state.emit_admin_event(AdminLiveEvent::RoomAnnouncement {
+        scoped_key: None,
+        announcement: ann,
+    });
+}
+
+pub async fn get_announcements_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> Result<Json<Vec<AdminAnnouncementView>>, AppError> {
+    let list = list_chat_announcements(&state.pool).await?;
+    Ok(Json(list))
+}
+
+pub async fn create_announcement_handler(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Json(req): Json<AdminAnnouncementRequest>,
+) -> Result<Json<AdminAnnouncementView>, AppError> {
+    let view = create_chat_announcement(&state.pool, &req, &admin.username).await?;
+    state.refresh_announcements_cache().await;
+    state.emit_admin_event(AdminLiveEvent::AnnouncementsChanged);
+    if req.send_now {
+        broadcast_announcement_global(&state, &view).await;
+    }
+    Ok(Json(view))
+}
+
+pub async fn toggle_announcement_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let enabled = toggle_chat_announcement(&state.pool, &id).await?;
+    state.refresh_announcements_cache().await;
+    state.emit_admin_event(AdminLiveEvent::AnnouncementsChanged);
+    Ok(Json(serde_json::json!({ "ok": true, "enabled": enabled })))
+}
+
+pub async fn send_announcement_now_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let view = get_chat_announcement_by_id(&state.pool, &id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Объявление не найдено".to_string()))?;
+    broadcast_announcement_global(&state, &view).await;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn delete_announcement_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    delete_chat_announcement(&state.pool, &id).await?;
+    state.refresh_announcements_cache().await;
+    state.emit_admin_event(AdminLiveEvent::AnnouncementsChanged);
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[cfg(test)]
@@ -1152,6 +1248,9 @@ mod tests {
             allowed_build_codes: Vec::new(),
             allow_opensource_build: true,
             releases_dir: std::path::PathBuf::from("releases"),
+            public_base_url: "https://chatoverlay.online".to_string(),
+            google_client_id: None,
+            google_client_secret: None,
         }
     }
 

@@ -817,10 +817,11 @@ async fn handle_socket(
                 }
 
                 state.emit_admin_event(AdminLiveEvent::RoomMessage {
-                    scoped_key: hub_key,
+                    scoped_key: hub_key.clone(),
                     message: chat_msg.clone(),
                 });
                 state.enqueue_message_log(id.version_tag.clone(), chat_msg);
+                state.maybe_inject_room_announcement(&hub_key, &room_id).await;
             }
             ClientPacket::ReportMessage {
                 room_id,

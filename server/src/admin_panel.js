@@ -12,6 +12,7 @@
     alerts: false,
     bans: false,
     users: false,
+    announcements: false,
     modal: false
   };
   let liveFlushTimer = null;
@@ -210,12 +211,18 @@
   function switchDashboardTab(tab) {
     activeDashboardTab = tab;
     const isMod = tab === 'moderation';
+    const isUsers = tab === 'users';
+    const isAnn = tab === 'announcements';
     el('moderationPane').classList.toggle('hidden', !isMod);
-    el('usersPane').classList.toggle('hidden', isMod);
+    el('usersPane').classList.toggle('hidden', !isUsers);
+    el('announcementsPane').classList.toggle('hidden', !isAnn);
     el('btnTabModeration').classList.toggle('primary', isMod);
-    el('btnTabUsers').classList.toggle('primary', !isMod);
-    if (!isMod) {
+    el('btnTabUsers').classList.toggle('primary', isUsers);
+    el('btnTabAnnouncements').classList.toggle('primary', isAnn);
+    if (isUsers) {
       loadUsersPage(usersPage);
+    } else if (isAnn) {
+      loadAnnouncements();
     }
   }
 
@@ -296,6 +303,10 @@
       livePending.users = false;
       tasks.push(loadUsersPage(usersPage));
     }
+    if (livePending.announcements) {
+      livePending.announcements = false;
+      tasks.push(loadAnnouncements());
+    }
     if (livePending.modal) {
       livePending.modal = false;
       if (currentDetail) {
@@ -350,6 +361,8 @@
         livePending.bans = true;
         livePending.users = true;
         if (currentDetail) livePending.modal = true;
+      } else if (evt.type === 'announcements_changed') {
+        livePending.announcements = true;
       }
       scheduleLiveFlush();
     });
@@ -459,22 +472,93 @@
 
   async function loadAll() {
     try {
-      const [reports, alerts, bans, usersMeta] = await Promise.all([
+      const [reports, alerts, bans, usersMeta, anns] = await Promise.all([
         api('/api/admin/reports'),
         api('/api/admin/alerts'),
         api('/api/admin/bans'),
-        api('/api/admin/users?page=' + usersPage + '&limit=' + USERS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('usersSortSelect').value || 'online') + '&q=' + encodeURIComponent((el('usersFilterInput').value || '').trim()))
+        api('/api/admin/users?page=' + usersPage + '&limit=' + USERS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('usersSortSelect').value || 'online') + '&q=' + encodeURIComponent((el('usersFilterInput').value || '').trim())),
+        api('/api/admin/announcements')
       ]);
       showAuthed(true);
       setStatus(adminEventSource && adminEventSource.readyState === 1 ? 'Подключено (Live)' : 'Подключено');
       renderReports(reports);
       renderAlerts(alerts);
       renderBans(bans);
+      renderAnnouncements(anns);
       usersTotal = usersMeta.total || 0;
       el('userTotalCount').textContent = String(usersTotal);
       renderUsersList(usersMeta);
     } catch (e) {
       setStatus('Ошибка: ' + e.message, true);
+    }
+  }
+
+  async function loadAnnouncements() {
+    try {
+      const list = await api('/api/admin/announcements');
+      renderAnnouncements(list);
+    } catch (e) {
+      setStatus('Ошибка объявлений: ' + e.message, true);
+    }
+  }
+
+  function renderAnnouncements(list) {
+    const arr = Array.isArray(list) ? list : [];
+    el('annCount').textContent = String(arr.length);
+    el('annPaneCount').textContent = String(arr.length);
+    const root = el('announcementsList');
+    clearNode(root);
+    if (!arr.length) {
+      root.appendChild(mk('div', { className: 'subcard muted' }, 'Вставок пока нет. Создайте рекламу или уведомление справа.'));
+      return;
+    }
+    for (const a of arr) {
+      const isNotice = a.kind === 'admin_notice';
+      const card = mk('div', { className: 'subcard ann-card ' + (isNotice ? 'is-notice' : 'is-ad') });
+      const top = mk('div', { className: 'row between' });
+      const badge = mk('span', { className: 'ann-kind-pill ' + (isNotice ? 'is-notice' : 'is-ad') }, isNotice ? 'Уведомление админа' : 'Партнёрская реклама');
+      top.appendChild(badge);
+      top.appendChild(mk('span', { className: 'muted tabular' }, a.every_n_messages > 0 ? ('каждые ' + a.every_n_messages + ' сообщ.') : 'только вручную'));
+      card.appendChild(top);
+
+      card.appendChild(mk('div', { className: 'ann-title' }, a.title));
+      if (a.subtitle) {
+        card.appendChild(mk('div', { className: 'muted' }, a.subtitle));
+      }
+      if (a.url) {
+        card.appendChild(mk('div', { className: 'muted ann-url' }, a.url));
+      }
+
+      const actions = mk('div', { className: 'row top-gap' });
+      const btnSend = mk('button', { className: 'primary sm', type: 'button' }, 'Отправить сейчас');
+      btnSend.addEventListener('click', async () => {
+        try {
+          await api('/api/admin/announcements/' + encodeURIComponent(a.id) + '/send', { method: 'POST' });
+          setStatus('Отправлено во все активные чаты');
+        } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+      });
+      actions.appendChild(btnSend);
+
+      const btnToggle = mk('button', { className: (a.enabled ? 'ok ' : '') + 'sm', type: 'button' }, a.enabled ? 'Вкл' : 'Выкл');
+      btnToggle.addEventListener('click', async () => {
+        try {
+          await api('/api/admin/announcements/' + encodeURIComponent(a.id) + '/toggle', { method: 'POST' });
+          await loadAnnouncements();
+        } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+      });
+      actions.appendChild(btnToggle);
+
+      const btnDel = mk('button', { className: 'danger sm', type: 'button' }, 'Удалить');
+      btnDel.addEventListener('click', async () => {
+        try {
+          await api('/api/admin/announcements/' + encodeURIComponent(a.id) + '/delete', { method: 'POST' });
+          await loadAnnouncements();
+        } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+      });
+      actions.appendChild(btnDel);
+
+      card.appendChild(actions);
+      root.appendChild(card);
     }
   }
 
@@ -1205,6 +1289,35 @@
   el('btnRefresh').addEventListener('click', loadAll);
   el('btnTabModeration').addEventListener('click', () => switchDashboardTab('moderation'));
   el('btnTabUsers').addEventListener('click', () => switchDashboardTab('users'));
+  el('btnTabAnnouncements').addEventListener('click', () => switchDashboardTab('announcements'));
+  el('announcementForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const kind = el('annKind').value;
+    const title = el('annTitle').value.trim();
+    const subtitle = el('annSub').value.trim();
+    const url = el('annUrl').value.trim();
+    const freq = parseInt(el('annFreq').value, 10);
+    const sendNow = Boolean(el('annSendNow').checked);
+    try {
+      await api('/api/admin/announcements', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind,
+          title,
+          subtitle,
+          url: url || null,
+          every_n_messages: Number.isFinite(freq) ? freq : 45,
+          send_now: sendNow
+        })
+      });
+      el('announcementForm').reset();
+      el('annFreq').value = '45';
+      await loadAnnouncements();
+      setStatus(sendNow ? 'Вставка создана и отправлена в чаты' : 'Вставка создана');
+    } catch (err) {
+      setStatus('Ошибка: ' + err.message, true);
+    }
+  });
   el('btnUsersFilter').addEventListener('click', () => loadUsersPage(1));
   el('usersFilterInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadUsersPage(1); });
   el('usersSortSelect').addEventListener('change', () => loadUsersPage(1));

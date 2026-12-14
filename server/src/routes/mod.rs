@@ -1,5 +1,6 @@
 pub mod admin_routes;
 pub mod auth_routes;
+pub mod web_routes;
 
 use crate::error::AppError;
 use crate::state::AppState;
@@ -22,6 +23,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/favicon.ico", get(admin_routes::favicon_ico))
         .route("/logo.svg", get(admin_routes::logo_svg))
         .route("/apple-touch-icon.png", get(admin_routes::apple_touch_icon))
+        .route("/scene-voxel.svg", get(admin_routes::scene_voxel_svg))
         .route("/", get(admin_routes::home_page))
         .route("/web-common.css", get(admin_routes::web_common_css))
         .route("/home.css", get(admin_routes::home_css))
@@ -29,6 +31,38 @@ pub fn api_router() -> Router<AppState> {
         .route("/sessions", get(admin_routes::sessions_page))
         .route("/sessions.css", get(admin_routes::sessions_css))
         .route("/sessions.js", get(admin_routes::sessions_js))
+        .route("/cabinet", get(web_routes::cabinet_page))
+        .route("/cabinet.css", get(web_routes::cabinet_css))
+        .route("/cabinet.js", get(web_routes::cabinet_js))
+        .route("/profile", get(web_routes::cabinet_page))
+        .route("/privacy", get(web_routes::legal_page))
+        .route("/rules", get(web_routes::legal_page))
+        .route("/legal.css", get(web_routes::legal_css))
+        .route("/legal.js", get(web_routes::legal_js))
+        .route("/api/web/me", get(web_routes::web_me_handler))
+        .route("/api/web/auth/register", post(web_routes::web_register_handler))
+        .route("/api/web/auth/login", post(web_routes::web_login_handler))
+        .route("/api/web/auth/logout", post(web_routes::web_logout_handler))
+        .route("/api/web/auth/google/start", get(web_routes::google_oauth_start))
+        .route("/api/web/auth/google/callback", get(web_routes::google_oauth_callback))
+        .route("/api/web/link/bio/start", post(web_routes::bio_link_start_handler))
+        .route("/api/web/link/bio/verify", post(web_routes::bio_link_verify_handler))
+        .route(
+            "/api/web/link/ticket",
+            get(web_routes::web_peek_ticket_handler).post(web_routes::web_confirm_ticket_handler),
+        )
+        .route("/api/web/link/code", post(web_routes::web_generate_link_code_handler))
+        .route("/api/web/profiles/unlink", post(web_routes::web_unlink_profile_handler))
+        .route("/api/web/overview", get(web_routes::web_overview_handler))
+        .route("/api/web/sessions", get(web_routes::web_sessions_handler))
+        .route(
+            "/api/web/sessions/messages",
+            get(web_routes::web_session_messages_handler),
+        )
+        .route("/api/web/sessions/send", post(web_routes::web_session_send_handler))
+        .route("/api/web/events", get(web_routes::web_events_sse))
+        .route("/api/client/link-ticket", post(web_routes::client_create_link_ticket_handler))
+        .route("/api/client/redeem-link-code", post(web_routes::client_redeem_link_code_handler))
         .route("/admin", get(admin_routes::admin_page))
         .route("/admin/styles.css", get(admin_routes::admin_css))
         .route("/admin/app.js", get(admin_routes::admin_js))
@@ -68,6 +102,23 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/admin/user-tags", post(admin_routes::set_user_tags_handler))
         .route("/api/admin/ban", post(admin_routes::ban_user))
         .route("/api/admin/diagnostics", get(admin_routes::get_diagnostics_handler))
+        .route(
+            "/api/admin/announcements",
+            get(admin_routes::get_announcements_handler)
+                .post(admin_routes::create_announcement_handler),
+        )
+        .route(
+            "/api/admin/announcements/{id}/toggle",
+            post(admin_routes::toggle_announcement_handler),
+        )
+        .route(
+            "/api/admin/announcements/{id}/send",
+            post(admin_routes::send_announcement_now_handler),
+        )
+        .route(
+            "/api/admin/announcements/{id}/delete",
+            post(admin_routes::delete_announcement_handler),
+        )
         .route("/api/admin/alerts", get(admin_routes::get_security_alerts))
         .route(
             "/api/admin/alerts/{id}/approve",

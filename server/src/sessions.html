@@ -11,86 +11,131 @@
   <link rel="stylesheet" href="/sessions.css" />
 </head>
 <body>
-<div class="site-shell">
-  <header class="topbar">
-    <div class="brand">
-      <img src="/logo.svg" class="brand-logo" alt="ChatOverlay" width="28" height="28" />
-      <span class="brand-title">ChatOverlay</span>
-      <span class="brand-pill">Сессии и веб-чат</span>
-    </div>
+  <div class="page-stage">
+    <div class="hero-grid-bg" aria-hidden="true"></div>
+    <div class="page-glow-left" aria-hidden="true"></div>
+    <div class="page-glow-right" aria-hidden="true"></div>
 
-    <div class="topbar-right">
-      <nav id="topNav" class="top-nav hidden" aria-label="Разделы">
-        <a href="/" class="nav-link">Главная</a>
-        <a href="/sessions" class="nav-link active">Сессии и чат</a>
-        <a href="/admin" class="nav-link">Админка</a>
-      </nav>
-      <span id="status" class="status-badge">Проверка доступа…</span>
-      <button id="btnLogout" class="btn btn-sm hidden" type="button">Выйти</button>
-    </div>
-  </header>
+    <header class="topbar">
+      <div class="container">
+        <div class="topbar-inner">
+          <a href="/" class="brand" aria-label="ChatOverlay">
+            <img src="/logo.svg" class="brand-logo" alt="ChatOverlay" width="28" height="28" />
+            <span class="brand-name">ChatOverlay</span>
+            <span class="brand-pill">Сессии и веб-чат</span>
+          </a>
 
-  <section id="loginBox" class="card login-card hidden">
-    <h2>Доступ к сессиям</h2>
-    <p class="login-desc">Просмотр активных серверов и отправка сообщений с сайта доступны только администратору.</p>
-    <div id="keyDropZone" class="drop-zone" tabindex="0">
-      <input id="keyFileInput" type="file" accept=".key,.txt,text/plain" class="hidden" />
-      <span>Перетащите файл <strong>.admin.key</strong> или <strong>.txt</strong> сюда, либо <u>выберите файл</u></span>
-    </div>
-  </section>
+          <nav id="topNav" class="nav-pills hidden" aria-label="Разделы">
+            <a href="/" class="nav-pill">Главная</a>
+            <a href="/sessions" class="nav-pill is-active" aria-current="page">Сессии и чат</a>
+            <a href="/cabinet" class="nav-pill">Кабинет</a>
+          </nav>
 
-  <main id="sessionsBody" class="sessions-layout hidden">
-    <aside class="card sidebar-pane">
-      <div class="sidebar-head">
-        <div class="sidebar-title-row">
-          <h2>Сессии</h2>
-          <span id="sessionsSummary" class="count-pill">0 онлайн</span>
-        </div>
-        <div class="sidebar-controls">
-          <input id="roomFilterInput" class="input-field" placeholder="Фильтр по ID или нику…" />
-          <button id="btnRefreshRooms" class="btn btn-sm" type="button">Обновить</button>
+          <div class="topbar-right">
+            <span id="status" class="status-badge">Проверка доступа…</span>
+            <button id="btnLogout" class="btn-top-action hidden" type="button">Выйти</button>
+          </div>
         </div>
       </div>
-      <div id="roomsList" class="rooms-list"></div>
-    </aside>
+    </header>
 
-    <section class="card chat-pane">
-      <div id="chatEmptyState" class="chat-empty">
-        <div class="chat-empty-title">Выберите игровую сессию слева</div>
-        <p class="chat-empty-sub">Здесь отображаются сообщения комнаты в реальном времени и участники сервера. Вы сможете отправлять сообщения прямо с сайта от имени <strong>kaip0v</strong>.</p>
-      </div>
-
-      <div id="chatWorkspace" class="chat-workspace hidden">
-        <header class="chat-header">
-          <div class="chat-header-info">
-            <div class="chat-room-title-row">
-              <span id="chatRoomKind" class="room-kind-tag">Сервер</span>
-              <h2 id="chatRoomTitle" class="chat-room-title">—</h2>
-              <span id="chatRoomVer" class="ver-pill">—</span>
-            </div>
-            <div id="chatMembersRow" class="members-row"></div>
+    <section id="loginBox" class="container hidden" aria-label="Доступ к сессиям">
+      <div class="surface-card login-card">
+        <div class="login-brand">
+          <img src="/logo.svg" class="brand-logo" alt="ChatOverlay" width="28" height="28" />
+          <span class="brand-name">ChatOverlay</span>
+        </div>
+        <h2>Вход в веб-чат</h2>
+        <p class="login-desc">Войдите через Google или по почте и паролю в личном кабинете и выберите привязанный профиль Roblox.</p>
+        <div class="login-client-actions">
+          <a href="/api/web/auth/google/start?next=/sessions" class="btn-google-mini">Войти через Google</a>
+          <a href="/cabinet" class="btn-primary-lit btn-sm">Открыть кабинет (почта / вход)</a>
+        </div>
+        <details class="preview-key-details">
+          <summary>Вход по ключу тестирования (.admin.key)</summary>
+          <div id="keyDropZone" class="drop-zone" tabindex="0">
+            <input id="keyFileInput" type="file" accept=".key,.txt,text/plain" class="hidden" />
+            <span class="drop-zone-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </span>
+            <span>Перетащите файл <strong>.admin.key</strong> или <strong>.txt</strong> сюда, либо <u>выберите файл</u></span>
+            <span class="drop-zone-hint">1 неверная попытка блокирует IP на 1 час</span>
           </div>
-          <div class="chat-header-actions">
-            <span id="chatOnlineCount" class="online-pill">0 онлайн</span>
-            <button id="btnReloadMessages" class="btn btn-sm" type="button">Обновить</button>
-          </div>
-        </header>
-
-        <div id="chatFeed" class="chat-feed"></div>
-
-        <form id="composerForm" class="composer-bar">
-          <div class="composer-identity" title="Отправка от имени kaip0v с иконкой веб-версии">
-            <span id="composerIdentitySlot" class="composer-identity-slot"></span>
-          </div>
-          <input id="msgInput" class="composer-input" maxlength="256" placeholder="Написать в комнату от имени kaip0v…" autocomplete="off" />
-          <span id="charCounter" class="char-counter">0/256</span>
-          <button id="btnSendMsg" class="btn btn-primary btn-sm" type="submit">Отправить</button>
-        </form>
+        </details>
       </div>
     </section>
-  </main>
-</div>
 
-<script src="/sessions.js"></script>
+    <main id="sessionsBody" class="workspace-main hidden">
+      <div class="container">
+        <div class="sessions-layout">
+          <aside class="surface-card sidebar-pane" aria-label="Список комнат">
+            <div class="sidebar-head">
+              <div class="sidebar-title-row">
+                <h1>Сессии</h1>
+                <span id="sessionsSummary" class="count-pill tabular">0 онлайн</span>
+              </div>
+              <div class="sidebar-controls">
+                <input id="roomFilterInput" class="field-input input-field" placeholder="Фильтр по ID или нику…" />
+                <button id="btnRefreshRooms" class="btn-glass btn-sm" type="button">Обновить</button>
+              </div>
+            </div>
+            <div id="roomsList" class="rooms-list"></div>
+          </aside>
+
+          <section class="surface-card chat-pane" aria-label="Живой чат комнаты">
+            <div id="chatEmptyState" class="chat-empty">
+              <div class="empty-icon-tile" aria-hidden="true">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                </svg>
+              </div>
+              <div class="chat-empty-title">Выберите игровую сессию слева</div>
+              <p class="chat-empty-sub">Здесь отображаются сообщения комнаты в реальном времени и участники сервера. Вы сможете отправлять сообщения прямо с сайта с иконкой глобуса.</p>
+            </div>
+
+            <div id="chatWorkspace" class="chat-workspace hidden">
+              <header class="chat-header">
+                <div class="chat-header-info">
+                  <div class="chat-room-title-row">
+                    <span id="chatRoomKind" class="room-kind-tag">Сервер</span>
+                    <h2 id="chatRoomTitle" class="chat-room-title tabular">—</h2>
+                    <span id="chatRoomVer" class="ver-pill tabular">—</span>
+                  </div>
+                  <div id="chatMembersRow" class="members-row"></div>
+                </div>
+                <div class="chat-header-actions">
+                  <span id="chatOnlineCount" class="online-pill tabular">0 онлайн</span>
+                  <button id="btnReloadMessages" class="btn-glass btn-sm" type="button">Обновить</button>
+                </div>
+              </header>
+
+              <div id="chatFeed" class="chat-feed"></div>
+
+              <div id="noProfileNotice" class="no-profile-notice hidden">
+                <span>Чтобы отправлять сообщения в чат с сайта, привяжите хотя бы один Roblox-профиль.</span>
+                <a href="/cabinet" class="btn-primary-lit btn-sm">Привязать в кабинете</a>
+              </div>
+
+              <form id="composerForm" class="composer-bar">
+                <div class="composer-identity" title="Профиль отправки с сайта">
+                  <span id="composerIdentitySlot" class="composer-identity-slot"></span>
+                  <select id="profileSelect" class="profile-select hidden" aria-label="Выберите профиль Roblox"></select>
+                </div>
+                <input id="msgInput" class="field-input composer-input" maxlength="256" placeholder="Написать в комнату… (/me для RP, // для OOC)" autocomplete="off" />
+                <span id="charCounter" class="char-counter tabular">0/256</span>
+                <button id="btnSendMsg" class="btn-primary-lit btn-sm" type="submit">Отправить</button>
+              </form>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="/sessions.js"></script>
 </body>
 </html>

@@ -1,11 +1,14 @@
 use crate::config::AppConfig;
 use crate::rate_limit::{IpLockout, SlidingRateLimiter};
-use chatoverlay_shared::{ChatMessage, UpdateManifest, UserSummary};
+use chatoverlay_shared::{
+    encode_server_packet, AdminAnnouncementView, ChatAnnouncement, ChatMessage, ServerPacket,
+    UpdateManifest, UserSummary,
+};
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 
 pub const ROOM_RING_BUFFER_CAPACITY: usize = 40;
 
@@ -27,9 +30,14 @@ pub enum AdminLiveEvent {
     AlertsChanged,
     BansChanged,
     RoomsChanged,
+    AnnouncementsChanged,
     RoomMessage {
         scoped_key: String,
         message: ChatMessage,
+    },
+    RoomAnnouncement {
+        scoped_key: Option<String>,
+        announcement: ChatAnnouncement,
     },
 }
 
@@ -43,6 +51,11 @@ pub struct LiveRoomSnapshot {
     pub last_message_at: Option<i64>,
     pub last_preview: Option<String>,
     pub recent_count: usize,
+}
+
+pub enum LogCmd {
+    Message(String, ChatMessage),
+    Flush(oneshot::Sender<()>),
 }
 
 #[derive(Clone)]
@@ -59,26 +72,42 @@ pub struct AppState {
     pub latest_manifest: Arc<RwLock<Option<UpdateManifest>>>,
     pub kick_tx: broadcast::Sender<KickSignal>,
     pub admin_tx: broadcast::Sender<AdminLiveEvent>,
-    pub log_tx: mpsc::UnboundedSender<(String, ChatMessage)>,
+    pub log_tx: mpsc::UnboundedSender<LogCmd>,
+    pub announcements_cache: Arc<RwLock<Vec<AdminAnnouncementView>>>,
 }
 
 async fn run_message_log_writer(
     pool: SqlitePool,
-    mut rx: mpsc::UnboundedReceiver<(String, ChatMessage)>,
+    mut rx: mpsc::UnboundedReceiver<LogCmd>,
 ) {
     let mut batch: Vec<(String, ChatMessage)> = Vec::with_capacity(64);
     while let Some(first) = rx.recv().await {
-        batch.push(first);
+        let mut flush_ack: Option<oneshot::Sender<()>> = None;
+        match first {
+            LogCmd::Message(ver, msg) => batch.push((ver, msg)),
+            LogCmd::Flush(ack) => flush_ack = Some(ack),
+        }
         while batch.len() < 64 {
             match rx.try_recv() {
-                Ok(item) => batch.push(item),
+                Ok(LogCmd::Message(ver, msg)) => batch.push((ver, msg)),
+                Ok(LogCmd::Flush(ack)) => {
+                    if let Some(prev) = flush_ack.replace(ack) {
+                        let _ = prev.send(());
+                    }
+                    break;
+                }
                 Err(_) => break,
             }
         }
-        if let Err(err) = crate::db::insert_chat_messages_batch(&pool, &batch).await {
-            tracing::warn!(error = %err, count = batch.len(), "Failed to persist chat message batch");
+        if !batch.is_empty() {
+            if let Err(err) = crate::db::insert_chat_messages_batch(&pool, &batch).await {
+                tracing::warn!(error = %err, count = batch.len(), "Failed to persist chat message batch");
+            }
+            batch.clear();
         }
-        batch.clear();
+        if let Some(ack) = flush_ack {
+            let _ = ack.send(());
+        }
     }
 }
 
@@ -108,6 +137,54 @@ impl AppState {
             kick_tx,
             admin_tx,
             log_tx,
+            announcements_cache: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    pub async fn refresh_announcements_cache(&self) {
+        if let Ok(list) = crate::db::list_chat_announcements(&self.pool).await {
+            let enabled: Vec<_> = list.into_iter().filter(|a| a.enabled && a.every_n_messages > 0).collect();
+            let mut guard = self.announcements_cache.write().await;
+            *guard = enabled;
+        }
+    }
+
+    /// Checks whether a periodic ad/admin-notice should be injected after a message
+    /// in `scoped_key` (`raw_room` must not be a DM room).
+    pub async fn maybe_inject_room_announcement(&self, scoped_key: &str, raw_room: &str) {
+        if raw_room.starts_with("dm:") {
+            return;
+        }
+        let count = self.hub.increment_room_msg_counter(scoped_key).await;
+        if count == 0 {
+            return;
+        }
+        let picked = {
+            let guard = self.announcements_cache.read().await;
+            guard
+                .iter()
+                .find(|a| a.every_n_messages > 0 && count % (a.every_n_messages as u64) == 0)
+                .cloned()
+        };
+        if let Some(a) = picked {
+            let ann = ChatAnnouncement {
+                id: format!("{}:{}", a.id, count),
+                kind: a.kind,
+                title: a.title,
+                subtitle: a.subtitle,
+                url: a.url,
+                created_at: chrono::Utc::now().timestamp_millis(),
+            };
+            if let Ok(encoded) = encode_server_packet(&ServerPacket::ChatAnnouncement {
+                room_id: Some(raw_room.to_string()),
+                announcement: ann.clone(),
+            }) {
+                self.hub.broadcast_bytes(scoped_key, Arc::new(encoded)).await;
+            }
+            self.emit_admin_event(AdminLiveEvent::RoomAnnouncement {
+                scoped_key: Some(scoped_key.to_string()),
+                announcement: ann,
+            });
         }
     }
 
@@ -116,13 +193,22 @@ impl AppState {
     }
 
     pub fn enqueue_message_log(&self, version_tag: String, msg: ChatMessage) {
-        if let Err(mpsc::error::SendError((ver, m))) = self.log_tx.send((version_tag, msg)) {
-            let pool = self.pool.clone();
-            tokio::spawn(async move {
-                if let Err(err) = crate::db::insert_chat_message(&pool, &ver, &m).await {
-                    tracing::warn!(error = %err, "Fallback message persistence failed");
-                }
-            });
+        if let Err(mpsc::error::SendError(cmd)) = self.log_tx.send(LogCmd::Message(version_tag, msg)) {
+            if let LogCmd::Message(ver, m) = cmd {
+                let pool = self.pool.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = crate::db::insert_chat_message(&pool, &ver, &m).await {
+                        tracing::warn!(error = %err, "Fallback message persistence failed");
+                    }
+                });
+            }
+        }
+    }
+
+    pub async fn flush_message_logs(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.log_tx.send(LogCmd::Flush(tx)).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
         }
     }
 }
@@ -133,6 +219,7 @@ struct RoomChannel {
     recent: VecDeque<ChatMessage>,
     /// Active WS connections in this room (`conn_id -> user_id`) for live online count.
     members: HashMap<u64, String>,
+    msg_counter: u64,
 }
 
 impl RoomChannel {
@@ -265,6 +352,10 @@ impl RoomHub {
         let rooms = self.rooms.read().await;
         let mut out = Vec::with_capacity(rooms.len());
         for (scoped_key, ch) in rooms.iter() {
+            let online_count = ch.unique_user_count();
+            if online_count == 0 {
+                continue;
+            }
             let (version_tag, room_id) = scoped_key
                 .strip_prefix("ver:")
                 .and_then(|rest| rest.split_once('|'))
@@ -275,7 +366,7 @@ impl RoomHub {
                 scoped_key: scoped_key.clone(),
                 version_tag,
                 room_id,
-                online_count: ch.unique_user_count(),
+                online_count,
                 member_ids: ch.unique_user_ids(),
                 last_message_at: last_msg.map(|m| m.created_at),
                 last_preview: last_msg.map(|m| format!("{}: {}", m.author.display_name, m.text)),
@@ -376,6 +467,7 @@ impl RoomHub {
                 tx: broadcast::channel(256).0,
                 recent,
                 members: HashMap::new(),
+                msg_counter: 0,
             }
         });
         let already_present = ch.members.values().any(|uid| uid == user_id);
@@ -411,6 +503,16 @@ impl RoomHub {
             if ch.tx.receiver_count() > 0 {
                 let _ = ch.tx.send(payload);
             }
+        }
+    }
+
+    pub async fn increment_room_msg_counter(&self, room_id: &str) -> u64 {
+        let mut guard = self.rooms.write().await;
+        if let Some(ch) = guard.get_mut(room_id) {
+            ch.msg_counter = ch.msg_counter.saturating_add(1);
+            ch.msg_counter
+        } else {
+            0
         }
     }
 

@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Приватность и Правила сервиса — ChatOverlay</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/web-common.css" />
+  <link rel="stylesheet" href="/legal.css" />
+</head>
+<body>
+  <div class="page-stage">
+    <div class="hero-grid-bg" aria-hidden="true"></div>
+    <div class="page-glow-left" aria-hidden="true"></div>
+    <div class="page-glow-right" aria-hidden="true"></div>
+
+    <header class="topbar">
+      <div class="container">
+        <div class="topbar-inner">
+          <a href="/" class="brand" aria-label="ChatOverlay">
+            <img src="/logo.svg" class="brand-logo" alt="ChatOverlay" width="28" height="28" />
+            <span class="brand-name">ChatOverlay</span>
+          </a>
+
+          <nav class="nav-pills" aria-label="Основная навигация">
+            <a href="/" class="nav-pill">Главная</a>
+            <a href="/sessions" class="nav-pill">Сессии и чат</a>
+            <a href="/cabinet" class="nav-pill">Кабинет</a>
+            <a href="/privacy" class="nav-pill is-active" aria-current="page">Приватность и правила</a>
+          </nav>
+
+          <div class="topbar-right">
+            <a href="https://github.com/kaip0v/ChatOverlay/releases/latest" class="btn-top-action" target="_blank" rel="noopener noreferrer">Скачать</a>
+            <button type="button" class="menu-toggle" id="menuToggleBtn" aria-expanded="false" aria-controls="mobileMenuPanel">Меню</button>
+          </div>
+        </div>
+
+        <nav id="mobileMenuPanel" class="mobile-menu-panel hidden" aria-label="Мобильное меню">
+          <a href="/" class="mobile-menu-link">Главная</a>
+          <a href="/sessions" class="mobile-menu-link">Сессии и чат</a>
+          <a href="/cabinet" class="mobile-menu-link">Кабинет</a>
+          <a href="/privacy" class="mobile-menu-link is-active">Приватность и правила</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="container legal-main">
+      <div class="legal-hero">
+        <h1 class="legal-title">Приватность и Правила сервиса</h1>
+        <p class="legal-lead">Прозрачное описание того, какие данные обрабатывает ChatOverlay при входе на сайт и использовании оверлея, зачем они нужны и как защищаются.</p>
+
+        <div class="legal-switcher" role="tablist" aria-label="Выбор документа">
+          <button type="button" class="legal-tab is-active" data-legal-tab="privacy" role="tab" aria-selected="true">Политика данных (/privacy)</button>
+          <button type="button" class="legal-tab" data-legal-tab="rules" role="tab" aria-selected="false">Правила сервиса (/rules)</button>
+        </div>
+      </div>
+
+      <section id="legal-privacy" class="legal-layout" data-legal-panel="privacy">
+        <aside class="surface-card toc-card" aria-label="Оглавление политики данных">
+          <div class="toc-title">Содержание</div>
+          <nav class="toc-links">
+            <a href="#priv-not-collected" class="toc-link">1. Что мы НЕ собираем</a>
+            <a href="#priv-collected" class="toc-link">2. Какие данные собираются</a>
+            <a href="#priv-table" class="toc-link">3. Сроки хранения</a>
+            <a href="#priv-third-party" class="toc-link">4. Передача третьим лицам</a>
+            <a href="#priv-rights" class="toc-link">5. Ваши права</a>
+          </nav>
+        </aside>
+
+        <article class="surface-card prose-card">
+          <section id="priv-not-collected" class="prose-section">
+            <h2>1. Какие данные мы НЕ собираем</h2>
+            <p>ChatOverlay спроектирован по принципу минимально необходимых данных. Мы <strong>никогда</strong> не запрашиваем и не собираем:</p>
+            <ul class="prose-list">
+              <li>Пароли, токены авторизации и cookies от сторонних игровых аккаунтов (включая Roblox).</li>
+              <li>Содержимое оперативной памяти игрового процесса — клиент определяет текущий сервер исключительно по локальным текстовым логам игры без инжекта и чтения памяти.</li>
+              <li>Рекламные и маркетинговые профили, историю посещения сторонних сайтов или данные для таргетинга.</li>
+            </ul>
+          </section>
+
+          <section id="priv-collected" class="prose-section">
+            <h2>2. Какие данные собираются при входе на сайт и в оверлее</h2>
+            <ul class="prose-list">
+              <li><strong>Кабинет на сайте (Google OAuth или почта):</strong> идентификатор Google (<code>sub</code>) либо e-mail и хеш пароля (<code>Argon2id</code>), отображаемое имя и привязанные игровые профили — хранятся до отвязки или удаления кабинета.</li>
+              <li><strong>Сессии и технические cookies:</strong> <code>HttpOnly</code>-cookie авторизации в браузере и зашифрованные токены в Windows DPAPI / Credential Manager — хранятся до выхода или истечения срока.</li>
+              <li><strong>Игровой профиль Roblox:</strong> публичный <code>Roblox User ID</code> и <code>username / displayName</code> (для подтверждения владения профилем, значков и защиты от твинков).</li>
+              <li><strong>Технические идентификаторы безопасности:</strong> односторонние криптографические хеши (<code>SHA-256</code> с солью) IP-адреса и устройства (<code>HWID</code>) — для предотвращения обхода блокировок и восстановления сессий.</li>
+              <li><strong>Сообщения чата:</strong> хранятся временно до <strong>7 дней</strong> для восстановления истории комнаты и разбора жалоб модераторами.</li>
+            </ul>
+          </section>
+
+          <section id="priv-table" class="prose-section">
+            <h2>3. Сводная таблица обработки данных</h2>
+            <div class="legal-table-wrap">
+              <table class="legal-table tabular">
+                <thead>
+                  <tr>
+                    <th>Категория данных</th>
+                    <th>Зачем нужны</th>
+                    <th>Срок хранения</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Google sub / Email и хеш пароля (Argon2)</td>
+                    <td>Авторизация в личном кабинете на сайте</td>
+                    <td>До удаления аккаунта</td>
+                  </tr>
+                  <tr>
+                    <td>HttpOnly cookie / DPAPI-токен</td>
+                    <td>Поддержание безопасной сессии</td>
+                    <td>До выхода или истечения срока</td>
+                  </tr>
+                  <tr>
+                    <td>Roblox User ID и никнейм</td>
+                    <td>Привязка профиля к кабинету и бейджи</td>
+                    <td>До отвязки или удаления</td>
+                  </tr>
+                  <tr>
+                    <td>SHA-256 хеши IP и HWID</td>
+                    <td>Анти-абьюз, защита от обхода банов</td>
+                    <td>На время работы сервиса / бана</td>
+                  </tr>
+                  <tr>
+                    <td>Сообщения комнат и ЛС</td>
+                    <td>Восстановление чата и модерация жалоб</td>
+                    <td>До 7 дней (либо до закрытия жалобы)</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section id="priv-third-party" class="prose-section">
+            <h2>4. Передача третьим лицам</h2>
+            <p>Данные и хеши пользователей не продаются, не сдаются в аренду и не передаются рекламным сетям или брокерам данных. Вход через Google использует только базовые разрешения (<code>openid</code>, <code>email</code>, <code>profile</code>) для идентификации вашего кабинета. При верификации профиля по описанию сервер обращается только к публичному Users API Roblox.</p>
+          </section>
+
+          <section id="priv-rights" class="prose-section">
+            <h2>5. Ваши права и управление данными</h2>
+            <p>В <a href="/cabinet" class="inline-link">Личном кабинете</a> вы можете в любой момент отвязать привязанные Roblox-профили или выйти из аккаунта.</p>
+          </section>
+        </article>
+      </section>
+
+      <section id="legal-rules" class="legal-layout hidden" data-legal-panel="rules">
+        <aside class="surface-card toc-card" aria-label="Оглавление правил">
+          <div class="toc-title">Содержание</div>
+          <nav class="toc-links">
+            <a href="#rules-general" class="toc-link">1. Общие положения</a>
+            <a href="#rules-prohibited" class="toc-link">2. Запрещённое поведение</a>
+            <a href="#rules-rp" class="toc-link">3. Правила RP-комнат</a>
+            <a href="#rules-reports" class="toc-link">4. Жалобы и блокировки</a>
+          </nav>
+        </aside>
+
+        <article class="surface-card prose-card">
+          <section id="rules-general" class="prose-section">
+            <h2>1. Общие положения</h2>
+            <p>Используя клиент ChatOverlay или веб-чат на сайте, вы соглашаетесь соблюдать правила сообщества. Цель сервиса — комфортное и безопасное общение игроков поверх игры без спама и угроз.</p>
+          </section>
+
+          <section id="rules-prohibited" class="prose-section">
+            <h2>2. Запрещённое поведение</h2>
+            <ul class="prose-list">
+              <li><strong>Спам и флуд:</strong> массовая отправка однотипных сообщений, фишинговых ссылок и вредоносного ПО.</li>
+              <li><strong>Оскорбления и доксинг:</strong> угрозы, разжигание ненависти, публикация чужих личных данных.</li>
+              <li><strong>Имперсонация:</strong> попытки выдать себя за разработчиков, модераторов или других известных игроков.</li>
+              <li><strong>Обход блокировок:</strong> создание твинков или подмена окружения для обхода выданной блокировки.</li>
+            </ul>
+          </section>
+
+          <section id="rules-rp" class="prose-section">
+            <h2>3. Правила RP-комнат</h2>
+            <p>В RP-комнатах участники соблюдают разделение игровых действий (<code>/me</code>, <code>*действие*</code>) и внеигрового общения (<code>(( OOC ))</code>, <code>//</code>).</p>
+          </section>
+
+          <section id="rules-reports" class="prose-section">
+            <h2>4. Жалобы и блокировки</h2>
+            <p>Игроки могут отправлять жалобы на сообщения прямо из оверлея. При подтверждении нарушения модератор может применить блокировку по аккаунту, Roblox ID, IP или HWID.</p>
+          </section>
+        </article>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container">
+        <div class="footer-top">
+          <div class="footer-brand">
+            <img src="/logo.svg" class="brand-logo" alt="ChatOverlay" width="26" height="26" />
+            <div class="footer-brand-text">
+              <span class="footer-brand-name">ChatOverlay</span>
+              <span class="footer-brand-sub">Чат-оверлей для Windows поверх Roblox</span>
+            </div>
+          </div>
+
+          <nav class="footer-links" aria-label="Ссылки футера">
+            <a href="https://github.com/kaip0v/ChatOverlay" class="footer-link" target="_blank" rel="noopener noreferrer">GitHub</a>
+            <a href="/privacy" class="footer-link is-active">Политика данных</a>
+            <a href="/rules" class="footer-link">Правила сервиса</a>
+            <a href="/sessions" class="footer-link">Сессии и чат</a>
+            <a href="/cabinet" class="footer-link">Личный кабинет</a>
+          </nav>
+        </div>
+
+        <div class="footer-legal tabular">
+          <div class="footer-legal-left">
+            <span class="status-quiet">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span>сервис онлайн</span>
+            </span>
+            <span>© 2026 ChatOverlay</span>
+          </div>
+          <span>Made with ♡ by @kaip0v</span>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/legal.js"></script>
+</body>
+</html>

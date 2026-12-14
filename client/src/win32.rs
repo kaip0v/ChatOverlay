@@ -4,8 +4,13 @@ mod platform {
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Foundation::{
+        CloseHandle, BOOL, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
+    };
+    use windows::Win32::Graphics::Dwm::{
+        DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
+    };
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateRectRgn, DeleteObject};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -24,12 +29,30 @@ mod platform {
         IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
         ShowWindow, GUITHREADINFO, GWL_EXSTYLE, GWLP_WNDPROC, HWND_TOPMOST, MNC_CLOSE,
         SC_KEYMENU, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_MENUCHAR, WM_SYSCHAR, WM_SYSCOMMAND,
-        WM_SYSDEADCHAR, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_DISPLAYCHANGE,
+        WM_DWMCOMPOSITIONCHANGED, WM_MENUCHAR, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR,
+        WM_THEMECHANGED, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_EX_TRANSPARENT, WNDPROC,
     };
 
     static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe fn reset_dwm_blur_region(hwnd: HWND) {
+        // Re-pin DWM's blur-behind region to an empty/off-client rect so DWM recomposition
+        // (Alt-Tab, GPU driver reset, resolution change, SWP_FRAMECHANGED) preserves per-pixel
+        // alpha transparency without applying full-window acrylic blur behind transparent pixels.
+        let rgn = CreateRectRgn(0, 0, -1, -1);
+        if !rgn.is_invalid() {
+            let bb = DWM_BLURBEHIND {
+                dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                fEnable: TRUE,
+                hRgnBlur: rgn,
+                fTransitionOnMaximized: BOOL(0),
+            };
+            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+            let _ = DeleteObject(rgn.into());
+        }
+    }
 
     unsafe extern "system" fn overlay_wndproc(
         hwnd: HWND,
@@ -42,6 +65,9 @@ mod platform {
             WM_SYSCHAR | WM_SYSDEADCHAR => return LRESULT(0),
             WM_MENUCHAR => return LRESULT((MNC_CLOSE as isize) << 16),
             WM_SYSCOMMAND if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize => return LRESULT(0),
+            WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE | WM_THEMECHANGED => {
+                reset_dwm_blur_region(hwnd);
+            }
             _ => {}
         }
         let orig = ORIG_WNDPROC.load(Ordering::Acquire);
@@ -163,6 +189,7 @@ mod platform {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
+                    reset_dwm_blur_region(hwnd);
                 }
                 self.last_topmost_refresh = Instant::now();
             }
@@ -213,6 +240,7 @@ mod platform {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
+                    reset_dwm_blur_region(hwnd);
                 }
                 let mut rect = RECT::default();
                 let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
@@ -443,6 +471,7 @@ mod platform {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
+                    reset_dwm_blur_region(hwnd);
                 }
                 self.last_no_activate = Some(true);
                 self.last_transparent = Some(true);
@@ -517,6 +546,7 @@ mod platform {
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                         );
+                        reset_dwm_blur_region(hwnd);
                     }
                     self.last_transparent = None;
                     self.last_no_activate = None;
@@ -666,6 +696,7 @@ mod platform {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
+                    reset_dwm_blur_region(hwnd);
                 }
                 self.last_transparent = Some(want_transparent);
                 self.last_no_activate = Some(want_no_activate);
@@ -708,6 +739,7 @@ mod platform {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
+                    reset_dwm_blur_region(hwnd);
 
                     let fg = GetForegroundWindow();
                     let fg_tid = if !fg.0.is_null() {
@@ -740,7 +772,7 @@ mod platform {
         }
 
         pub fn poll_open_hotkey(&mut self, allow_bare_slash: bool, game_is_fg: bool) -> bool {
-            if !game_is_fg {
+            if !game_is_fg || !allow_bare_slash {
                 self.slash_was_down = false;
                 return false;
             }
@@ -749,18 +781,16 @@ mod platform {
             let win_down = unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) } < 0
                 || unsafe { GetAsyncKeyState(VK_RWIN.0 as i32) } < 0;
 
-            if ctrl_down || win_down {
+            if alt_down || ctrl_down || win_down {
                 self.slash_was_down = false;
                 return false;
             }
 
             let slash_down = unsafe { GetAsyncKeyState(VK_OEM_2.0 as i32) } < 0;
-            let period_down = unsafe { GetAsyncKeyState(VK_OEM_PERIOD.0 as i32) } < 0;
 
             // `VK_OEM_2` is `/` on EN layout and `.` on RU layout.
             // Allow Shift when `allow_bare_slash` is enabled so sprinting with Shift + `/` works in-game.
-            let triggered_combo = (alt_down && (slash_down || period_down))
-                || (allow_bare_slash && !alt_down && slash_down);
+            let triggered_combo = slash_down;
             let rising = triggered_combo && !self.slash_was_down;
             self.slash_was_down = triggered_combo;
             rising

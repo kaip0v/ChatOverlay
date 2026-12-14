@@ -16,6 +16,9 @@ pub struct AppConfig {
     pub allowed_build_codes: Vec<String>,
     pub allow_opensource_build: bool,
     pub releases_dir: PathBuf,
+    pub public_base_url: String,
+    pub google_client_id: Option<String>,
+    pub google_client_secret: Option<String>,
 }
 
 impl AppConfig {
@@ -96,6 +99,19 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("releases"));
+        let public_base_url = env::var("PUBLIC_BASE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://chatoverlay.online".to_string());
+        let google_client_id = env::var("GOOGLE_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let google_client_secret = env::var("GOOGLE_CLIENT_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         Ok(Self {
             bind_addr,
@@ -110,6 +126,9 @@ impl AppConfig {
             allowed_build_codes,
             allow_opensource_build,
             releases_dir,
+            public_base_url,
+            google_client_id,
+            google_client_secret,
         })
     }
 

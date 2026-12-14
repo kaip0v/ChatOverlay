@@ -12,7 +12,8 @@ use crate::updater::{CURRENT_VERSION, GITHUB_RELEASES_URL};
 use crate::win32::{OverlayWin32, TargetWindowState};
 use chatoverlay_shared::{
     dm_room_id, parse_nick_color, procedural_nick_rgb, AdminBanRequest, AdminReportView,
-    ChatMessage, MessageKind, NickColorSpec, UpdateManifest, UserSummary, MAX_MESSAGE_LEN,
+    AnnouncementKind, ChatAnnouncement, ChatMessage, MessageKind, NickColorSpec, UpdateManifest,
+    UserSummary, MAX_MESSAGE_LEN,
 };
 use egui::{
     Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Layout,
@@ -40,6 +41,33 @@ enum ModalPanel {
 enum ChatTab {
     General,
     Dm(String),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+struct PersistedUiSession {
+    user_id: String,
+    dm_threads: Vec<PersistedDmThread>,
+    active_dm_room_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedDmThread {
+    room_id: String,
+    peer_name: String,
+    peer_user: Option<UserSummary>,
+}
+
+fn session_cache_path() -> std::path::PathBuf {
+    AppConfig::config_path()
+        .parent()
+        .map(|p| p.join("session_cache.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("session_cache.json"))
+}
+
+#[derive(Debug, Clone)]
+struct FeedAnnouncement {
+    room_id: Option<String>,
+    announcement: ChatAnnouncement,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +229,8 @@ pub struct ChatOverlayApp {
     emoji: EmojiRegistry,
     emoji_selected_idx: usize,
     emoji_last_query: String,
+    mention_selected_idx: usize,
+    mention_last_query: String,
     input_cursor_char_idx: Option<usize>,
     /// Background fade cooldown (3s hold + 0.3s smooth fade-out).
     last_interactive_at: Option<Instant>,
@@ -233,6 +263,10 @@ pub struct ChatOverlayApp {
     pending_relaunch_close: bool,
     edge_blur: EdgeBlurRenderer,
     cleared_before_ms: HashMap<String, i64>,
+    feed_announcements: VecDeque<FeedAnnouncement>,
+    web_link_confirm_code: Option<String>,
+    web_link_code_input: String,
+    web_link_busy: bool,
 }
 
 struct E2eVisualDriver {
@@ -433,6 +467,8 @@ impl ChatOverlayApp {
             emoji: EmojiRegistry::load(),
             emoji_selected_idx: 0,
             emoji_last_query: String::new(),
+            mention_selected_idx: 0,
+            mention_last_query: String::new(),
             input_cursor_char_idx: None,
             last_interactive_at: None,
             bg_fade: 0.0,
@@ -459,6 +495,10 @@ impl ChatOverlayApp {
             pending_relaunch_close: false,
             edge_blur,
             cleared_before_ms: HashMap::new(),
+            feed_announcements: VecDeque::new(),
+            web_link_confirm_code: None,
+            web_link_code_input: String::new(),
+            web_link_busy: false,
         }
     }
 
@@ -468,6 +508,7 @@ impl ChatOverlayApp {
             self.cleared_before_ms.insert(rid.clone(), now_ms);
         }
         self.messages.clear();
+        self.feed_announcements.clear();
         self.unread_general = 0;
         for thread in &mut self.dm_threads {
             self.cleared_before_ms.insert(thread.room_id.clone(), now_ms);
@@ -766,6 +807,7 @@ impl ChatOverlayApp {
         self.chat_collapsed = false;
         self.modal = ModalPanel::None;
         self.active_tab = ChatTab::Dm(rid);
+        self.save_dm_session_cache();
         self.open_input("dm_open");
     }
 
@@ -778,6 +820,74 @@ impl ChatOverlayApp {
         });
         if matches!(&self.active_tab, ChatTab::Dm(r) if r == room_id) {
             self.active_tab = ChatTab::General;
+        }
+        self.save_dm_session_cache();
+    }
+
+    fn save_dm_session_cache(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(ref me) = self.current_user else {
+            return;
+        };
+        let payload = PersistedUiSession {
+            user_id: me.id.clone(),
+            dm_threads: self
+                .dm_threads
+                .iter()
+                .map(|t| PersistedDmThread {
+                    room_id: t.room_id.clone(),
+                    peer_name: t.peer_name.clone(),
+                    peer_user: t.peer_user.clone(),
+                })
+                .collect(),
+            active_dm_room_id: match &self.active_tab {
+                ChatTab::Dm(rid) => Some(rid.clone()),
+                ChatTab::General => None,
+            },
+        };
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let path = session_cache_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    fn restore_dm_session_cache(&mut self, user_id: &str) {
+        if cfg!(test) {
+            return;
+        }
+        let Ok(raw) = std::fs::read_to_string(session_cache_path()) else {
+            return;
+        };
+        let Ok(cached) = serde_json::from_str::<PersistedUiSession>(&raw) else {
+            return;
+        };
+        if cached.user_id != user_id {
+            return;
+        }
+        for saved in cached.dm_threads {
+            if self.dm_threads.iter().any(|t| t.room_id == saved.room_id) {
+                continue;
+            }
+            self.dm_threads.push(DmThread {
+                room_id: saved.room_id.clone(),
+                peer_name: saved.peer_name,
+                peer_user: saved.peer_user,
+                messages: VecDeque::new(),
+                unread: 0,
+            });
+            self.net.send(NetCommand::SubscribeRoom {
+                room_id: saved.room_id,
+            });
+        }
+        if let Some(active_dm) = cached.active_dm_room_id {
+            if self.dm_threads.iter().any(|t| t.room_id == active_dm) {
+                self.active_tab = ChatTab::Dm(active_dm);
+            }
         }
     }
 
@@ -834,8 +944,12 @@ impl ChatOverlayApp {
                     if self.room_online_users.contains(&user.id) {
                         self.room_member_profiles.insert(user.id.clone(), user.clone());
                     }
+                    let uid_for_restore = user.id.clone();
                     self.current_user = Some(user);
                     self.is_admin = is_admin;
+                    if switched_user || self.dm_threads.is_empty() {
+                        self.restore_dm_session_cache(&uid_for_restore);
+                    }
                 }
                 NetEvent::LoggedOut => {
                     tracing::info!("Logged out");
@@ -859,21 +973,26 @@ impl ChatOverlayApp {
                 NetEvent::RoomHistory { room_id, messages } => {
                     tracing::info!(room_id = %room_id, count = messages.len(), "Received RoomHistory");
                     let cutoff = self.cleared_before_ms.get(&room_id).copied();
-                    let filtered = messages.into_iter().filter(|m| {
-                        cutoff.map(|ts| m.created_at > ts).unwrap_or(true)
-                    });
-                    if self.active_room_id.as_deref() == Some(room_id.as_str()) {
-                        self.messages.clear();
-                        for m in filtered.take(MAX_BUFFER_MESSAGES) {
-                            self.messages.push_back(m);
+                    let merge_into = |target: &mut VecDeque<ChatMessage>, incoming: Vec<ChatMessage>| {
+                        let mut seen: HashSet<String> = target.iter().map(|m| m.id.clone()).collect();
+                        for m in incoming {
+                            if cutoff.map(|ts| m.created_at > ts).unwrap_or(true) && seen.insert(m.id.clone()) {
+                                target.push_back(m);
+                            }
                         }
+                        let mut sorted: Vec<ChatMessage> = target.drain(..).collect();
+                        sorted.sort_by_key(|m| m.created_at);
+                        let skip = sorted.len().saturating_sub(MAX_BUFFER_MESSAGES);
+                        for m in sorted.into_iter().skip(skip) {
+                            target.push_back(m);
+                        }
+                    };
+                    if self.active_room_id.as_deref() == Some(room_id.as_str()) {
+                        merge_into(&mut self.messages, messages);
                     } else if let Some(thread) =
                         self.dm_threads.iter_mut().find(|t| t.room_id == room_id)
                     {
-                        thread.messages.clear();
-                        for m in filtered.take(MAX_BUFFER_MESSAGES) {
-                            thread.messages.push_back(m);
-                        }
+                        merge_into(&mut thread.messages, messages);
                     }
                 }
                 NetEvent::MessageCreate { message } => {
@@ -1078,6 +1197,24 @@ impl ChatOverlayApp {
                 NetEvent::AdminReports(list) => {
                     self.admin_reports = list;
                 }
+                NetEvent::ChatAnnouncement {
+                    room_id,
+                    announcement,
+                } => {
+                    let already = self
+                        .feed_announcements
+                        .iter()
+                        .any(|a| a.announcement.id == announcement.id);
+                    if !already {
+                        if self.feed_announcements.len() >= 16 {
+                            self.feed_announcements.pop_front();
+                        }
+                        self.feed_announcements.push_back(FeedAnnouncement {
+                            room_id,
+                            announcement,
+                        });
+                    }
+                }
                 NetEvent::UpdateAvailable(manifest) => {
                     let is_new_ver = self
                         .available_update
@@ -1158,7 +1295,26 @@ impl ChatOverlayApp {
                     self.push_toast(msg, false);
                 }
                 NetEvent::Error(err) => {
+                    self.web_link_busy = false;
                     self.push_toast(err, true);
+                }
+                NetEvent::WebLinkTicketCreated {
+                    confirm_code,
+                    open_url,
+                } => {
+                    self.web_link_busy = false;
+                    self.web_link_confirm_code = Some(confirm_code);
+                    open_external_url(&open_url);
+                    self.push_toast("Откройте браузер для подтверждения привязки".to_string(), false);
+                }
+                NetEvent::WebLinkCodeRedeemed { roblox_username } => {
+                    self.web_link_busy = false;
+                    self.web_link_code_input.clear();
+                    self.web_link_confirm_code = None;
+                    self.push_toast(
+                        format!("@{roblox_username} успешно привязан к кабинету сайта"),
+                        false,
+                    );
                 }
             }
         }
@@ -1223,6 +1379,8 @@ impl ChatOverlayApp {
         self.eat_opening_slash_frames = 0;
         self.emoji_last_query.clear();
         self.emoji_selected_idx = 0;
+        self.mention_last_query.clear();
+        self.mention_selected_idx = 0;
         if return_game_focus {
             self.win32.return_focus_to_game();
         }
@@ -2099,6 +2257,7 @@ impl ChatOverlayApp {
                             ui.set_width(box_w - 20.0 * ui_scale_active);
                             ui.set_height(total_feed_h - 20.0 * ui_scale_active);
 
+                            let modal_bottom_y = feed_origin.y + total_feed_h;
                             if modal_open {
                                 self.feed_was_hidden = true;
                                 ScrollArea::vertical()
@@ -2114,6 +2273,7 @@ impl ChatOverlayApp {
                                             ctx,
                                             modal_rounding,
                                             modal_btn_rounding,
+                                            modal_bottom_y,
                                         );
                                     });
                                 return;
@@ -2201,11 +2361,32 @@ impl ChatOverlayApp {
                             }
 
                             let mut row_positions: Vec<(String, f32, f32)> = Vec::with_capacity(active_msgs.len());
+                            let mut hovered_prefix_tip: Option<(Rect, String)> = None;
                             let scroll_out = scroll_area.show(ui, |ui| {
                                 ui.set_max_width(chat_width - 26.0 * scale);
                                 let content_origin_y = ui.cursor().min.y;
+                                let is_dm_tab = matches!(self.active_tab, ChatTab::Dm(_));
+                                let active_anns: Vec<ChatAnnouncement> = if !is_dm_tab {
+                                    let cutoff = self
+                                        .active_room_id
+                                        .as_deref()
+                                        .and_then(|rid| self.cleared_before_ms.get(rid).copied());
+                                    self.feed_announcements
+                                        .iter()
+                                        .filter(|fa| {
+                                            (fa.room_id.is_none()
+                                                || fa.room_id.as_deref() == self.active_room_id.as_deref())
+                                                && cutoff
+                                                    .map(|ts| fa.announcement.created_at > ts)
+                                                    .unwrap_or(true)
+                                        })
+                                        .map(|fa| fa.announcement.clone())
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
 
-                                if active_msgs.is_empty() && fade > 0.05 {
+                                if active_msgs.is_empty() && active_anns.is_empty() && fade > 0.05 {
                                     if has_tabs {
                                         ui.add_space(28.0 * scale);
                                     }
@@ -2226,7 +2407,11 @@ impl ChatOverlayApp {
                                         }
                                         ChatTab::General => {
                                             if self.active_room_id.is_some() {
-                                                "Чат сервера — нажмите / чтобы написать".to_string()
+                                                if self.config.bare_slash_hotkey {
+                                                    "Чат сервера — нажмите / чтобы написать".to_string()
+                                                } else {
+                                                    "Чат сервера — нажмите на строку ввода, чтобы написать".to_string()
+                                                }
                                             } else {
                                                 "Чат подключится автоматически при входе на сервер".to_string()
                                             }
@@ -2241,9 +2426,14 @@ impl ChatOverlayApp {
                                     );
                                 }
 
-                                let is_dm_tab = matches!(self.active_tab, ChatTab::Dm(_));
-
+                                let mut ann_idx = 0usize;
                                 for msg in &active_msgs {
+                                    while ann_idx < active_anns.len()
+                                        && active_anns[ann_idx].created_at <= msg.created_at
+                                    {
+                                        render_announcement_card(ui, &active_anns[ann_idx], fade, scale, btn_rounding);
+                                        ann_idx += 1;
+                                    }
                                     let mentioned = text_mentions_any(
                                         &msg.text,
                                         &[self_username, self_ext_username, self_display, self_custom_nick],
@@ -2255,7 +2445,7 @@ impl ChatOverlayApp {
                                         && !self.room_online_users.contains(&msg.author.id);
 
                                     let row_start_y = ui.cursor().min.y;
-                                    let (act, used_shimmer) = render_message_row(
+                                    let (act, used_shimmer, row_tip) = render_message_row(
                                         ui,
                                         msg,
                                         &self.config,
@@ -2275,11 +2465,21 @@ impl ChatOverlayApp {
                                         (row_end_y - row_start_y).max(1.0),
                                     ));
                                     has_shimmer_nick |= used_shimmer;
+                                    if hovered_prefix_tip.is_none() {
+                                        hovered_prefix_tip = row_tip;
+                                    }
                                     if let Some(act) = act {
                                         row_action = Some(act);
                                     }
                                 }
+                                while ann_idx < active_anns.len() {
+                                    render_announcement_card(ui, &active_anns[ann_idx], fade, scale, btn_rounding);
+                                    ann_idx += 1;
+                                }
                             });
+                            if let Some((tip_rect, tip_text)) = hovered_prefix_tip {
+                                draw_prefix_tooltip(ctx, tip_rect, &tip_text, scale);
+                            }
 
                             self.feed_was_hidden = false;
                             let max_scroll = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
@@ -2631,6 +2831,7 @@ impl ChatOverlayApp {
                                 }
                                 self.active_tab = t;
                                 self.feed_was_hidden = true;
+                                self.save_dm_session_cache();
                             }
                             if let Some(rid) = tab_close {
                                 self.close_dm_tab(&rid);
@@ -2661,7 +2862,7 @@ impl ChatOverlayApp {
                                     .corner_radius(rounding)
                                     .inner_margin(Margin::same((10.0 * scale).round() as i8));
 
-                                // Check emoji autocomplete query before TextEdit so Up/Down/Enter/Tab are intercepted cleanly
+                                // Check emoji (`:`) and mention (`@`) autocomplete queries before TextEdit so Up/Down/Enter/Tab are intercepted cleanly
                                 let active_query = if self.input_active {
                                     active_emoji_query(&self.input_text, self.input_cursor_char_idx)
                                 } else {
@@ -2687,8 +2888,36 @@ impl ChatOverlayApp {
                                     self.emoji_selected_idx = 0;
                                 }
 
+                                let active_mention = if self.input_active && suggestions.is_empty() {
+                                    active_mention_query(&self.input_text, self.input_cursor_char_idx)
+                                } else {
+                                    None
+                                };
+                                let mut mention_query_changed = false;
+                                let mention_suggestions: Vec<UserSummary> = active_mention
+                                    .as_ref()
+                                    .map(|(_, _, q)| {
+                                        if q != &self.mention_last_query {
+                                            self.mention_last_query = q.clone();
+                                            self.mention_selected_idx = 0;
+                                            mention_query_changed = true;
+                                        }
+                                        let members = self.collect_online_member_profiles();
+                                        suggest_mention_members(&members, q, self.config.show_username, 20)
+                                    })
+                                    .unwrap_or_default();
+                                if !mention_suggestions.is_empty() {
+                                    self.mention_selected_idx =
+                                        self.mention_selected_idx.min(mention_suggestions.len() - 1);
+                                } else if active_mention.is_none() {
+                                    self.mention_last_query.clear();
+                                    self.mention_selected_idx = 0;
+                                }
+
                                 let mut pick_emoji: Option<String> = None;
+                                let mut pick_mention: Option<String> = None;
                                 let mut nav_moved = false;
+                                let mut mention_nav_moved = false;
                                 let mut submit_on_enter = false;
                                 if self.input_active {
                                     if !suggestions.is_empty() {
@@ -2709,6 +2938,27 @@ impl ChatOverlayApp {
                                         }) {
                                             if let Some(entry) = suggestions.get(self.emoji_selected_idx) {
                                                 pick_emoji = Some(entry.unicode.clone());
+                                            }
+                                        }
+                                    } else if !mention_suggestions.is_empty() {
+                                        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+                                            self.mention_selected_idx = if self.mention_selected_idx == 0 {
+                                                mention_suggestions.len() - 1
+                                            } else {
+                                                self.mention_selected_idx - 1
+                                            };
+                                            mention_nav_moved = true;
+                                        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
+                                            self.mention_selected_idx =
+                                                (self.mention_selected_idx + 1) % mention_suggestions.len();
+                                            mention_nav_moved = true;
+                                        } else if ctx.input_mut(|i| {
+                                            i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                                                || i.consume_key(egui::Modifiers::NONE, Key::Tab)
+                                        }) {
+                                            if let Some(user) = mention_suggestions.get(self.mention_selected_idx) {
+                                                let nick = effective_user_nick(user, self.config.show_username);
+                                                pick_mention = Some(format!("@{nick} "));
                                             }
                                         }
                                     } else if ctx.input_mut(|i| {
@@ -2748,7 +2998,7 @@ impl ChatOverlayApp {
                                                 if self.config.bare_slash_hotkey {
                                                     "Чтобы писать, нажмите сюда или на кнопку /".to_string()
                                                 } else {
-                                                    "Нажмите Alt + / для ввода".to_string()
+                                                    "Чтобы писать, нажмите сюда".to_string()
                                                 }
                                             }
                                         };
@@ -3051,6 +3301,167 @@ impl ChatOverlayApp {
                                             self.input_cursor_char_idx = Some(new_char_pos);
                                             self.emoji_last_query.clear();
                                             self.emoji_selected_idx = 0;
+                                            self.request_input_focus = true;
+                                            if let Some(eid) = edit_id_opt {
+                                                ctx.memory_mut(|m| m.request_focus(eid));
+                                                if let Some(mut state) = egui::TextEdit::load_state(ctx, eid) {
+                                                    let c = egui::text::CCursor::new(new_char_pos);
+                                                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(c)));
+                                                    state.store(ctx, eid);
+                                                }
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                }
+
+                                // Mention (@user) autocomplete popup anchored from its bottom edge right above the input bar
+                                if self.input_active && suggestions.is_empty() && !mention_suggestions.is_empty() {
+                                    let row_h = 28.0 * scale;
+                                    let spacing_y = 2.0 * scale;
+                                    let pad = (6.0 * scale).round() as i8;
+                                    let anchor_y = input_rect.min.y - 4.0 * scale;
+                                    let max_popup_h = (anchor_y - layout.header_reserve_y)
+                                        .max(row_h + (pad as f32) * 2.0 + 2.0);
+                                    let scroll_max_h = (5.0 * row_h + 4.0 * spacing_y)
+                                        .min((max_popup_h - (pad as f32) * 2.0).max(row_h));
+                                    let visible_rows = mention_suggestions.len().min(5);
+                                    let est_h = (visible_rows as f32) * row_h
+                                        + (visible_rows.saturating_sub(1) as f32) * spacing_y
+                                        + (pad as f32) * 2.0;
+
+                                    let popup_resp = egui::Area::new(egui::Id::new("mention_autocomplete_popup"))
+                                        .pivot(egui::Align2::LEFT_BOTTOM)
+                                        .fixed_pos(Pos2::new(input_rect.min.x, anchor_y))
+                                        .default_size(Vec2::new(chat_width, est_h))
+                                        .constrain(false)
+                                        .fade_in(false)
+                                        .sense(egui::Sense::hover())
+                                        .order(egui::Order::Foreground)
+                                        .show(ctx, |ui| {
+                                            egui::Frame::NONE
+                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 242))
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(rounding)
+                                                .inner_margin(Margin::same(pad))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(chat_width - (pad as f32) * 2.0);
+                                                    let mut scroll = ScrollArea::vertical()
+                                                        .id_salt("mention_ac_scroll")
+                                                        .max_height(scroll_max_h)
+                                                        .auto_shrink([false, true]);
+                                                    if mention_query_changed {
+                                                        scroll = scroll.vertical_scroll_offset(0.0);
+                                                    }
+                                                    scroll.show(ui, |ui| {
+                                                        ui.spacing_mut().item_spacing.y = spacing_y;
+                                                        let nick_font = semibold_font(12.5 * scale);
+                                                        for (idx, member) in mention_suggestions.iter().enumerate() {
+                                                            let selected = idx == self.mention_selected_idx;
+                                                            let (r, resp) = ui.allocate_exact_size(
+                                                                Vec2::new(ui.available_width(), row_h),
+                                                                egui::Sense::click(),
+                                                            );
+                                                            if selected && mention_nav_moved {
+                                                                resp.scroll_to_me(None);
+                                                            }
+                                                            if selected || resp.hovered() {
+                                                                ui.painter().rect_filled(
+                                                                    r,
+                                                                    btn_rounding,
+                                                                    Color32::from_rgba_unmultiplied(
+                                                                        255,
+                                                                        255,
+                                                                        255,
+                                                                        if selected { 30 } else { 16 },
+                                                                    ),
+                                                                );
+                                                            }
+                                                            let shown = effective_user_nick(member, self.config.show_username);
+                                                            let handle = member
+                                                                .external_username
+                                                                .as_deref()
+                                                                .unwrap_or(&member.username);
+                                                            let nick_spec = resolve_nick_spec(
+                                                                Some(handle),
+                                                                &member.username,
+                                                                member.role_color.as_deref(),
+                                                            );
+                                                            let nick_col = nick_end_color(&nick_spec, now_time_sec);
+                                                            let mut x_cursor = r.left() + 8.0 * scale;
+                                                            if let Some(ref badge_id) = member.active_badge.as_deref().filter(|b| *b != "verified") {
+                                                                let bsz = 13.0 * scale;
+                                                                draw_badge_icon_at(ui.painter(), Pos2::new(x_cursor + bsz * 0.5, r.center().y), bsz, badge_id);
+                                                                x_cursor += bsz + 5.0 * scale;
+                                                            }
+                                                            let at_galley = ui.fonts(|f| {
+                                                                f.layout_no_wrap(
+                                                                    format!("@{shown}"),
+                                                                    nick_font.clone(),
+                                                                    nick_col,
+                                                                )
+                                                            });
+                                                            ui.painter().galley(
+                                                                Pos2::new(x_cursor, r.center().y - at_galley.size().y * 0.5),
+                                                                at_galley.clone(),
+                                                                Color32::TRANSPARENT,
+                                                            );
+                                                            x_cursor += at_galley.size().x + 5.0 * scale;
+                                                            if member.verified && !member.hide_verification && member.custom_suffix.is_none() {
+                                                                let vsz = 12.0 * scale;
+                                                                draw_badge_icon_at(ui.painter(), Pos2::new(x_cursor + vsz * 0.5, r.center().y), vsz, "verified");
+                                                            }
+                                                            if !handle.eq_ignore_ascii_case(shown) {
+                                                                let sub_galley = ui.fonts(|f| {
+                                                                    f.layout_no_wrap(
+                                                                        format!("@{handle}"),
+                                                                        FontId::proportional(11.0 * scale),
+                                                                        Color32::from_rgb(0x8E, 0x97, 0xA8),
+                                                                    )
+                                                                });
+                                                                ui.painter().galley(
+                                                                    Pos2::new(
+                                                                        (r.right() - sub_galley.size().x - 8.0 * scale).max(x_cursor + 8.0 * scale),
+                                                                        r.center().y - sub_galley.size().y * 0.5,
+                                                                    ),
+                                                                    sub_galley,
+                                                                    Color32::TRANSPARENT,
+                                                                );
+                                                            }
+                                                            if resp.hovered() {
+                                                                self.mention_selected_idx = idx;
+                                                            }
+                                                            if resp.clicked() {
+                                                                pick_mention = Some(format!("@{shown} "));
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                        });
+                                    let p_rect = popup_resp.response.rect;
+                                    if (p_rect.bottom() - anchor_y).abs() > 0.5 {
+                                        ctx.request_repaint();
+                                    }
+                                    hover_rects.push(p_rect);
+                                    click_rects.push(p_rect);
+                                }
+
+                                if let Some(chosen_mention) = pick_mention {
+                                    if let Some((b_start, b_end, _)) = active_mention {
+                                        if b_start <= b_end && b_end <= self.input_text.len() {
+                                            self.input_text.replace_range(b_start..b_end, &chosen_mention);
+                                            if self.input_text.chars().count() > MAX_MESSAGE_LEN {
+                                                self.input_text =
+                                                    self.input_text.chars().take(MAX_MESSAGE_LEN).collect();
+                                            }
+                                            let new_char_pos = (self.input_text[..b_start.min(self.input_text.len())]
+                                                .chars()
+                                                .count()
+                                                + chosen_mention.chars().count())
+                                            .min(self.input_text.chars().count());
+                                            self.input_cursor_char_idx = Some(new_char_pos);
+                                            self.mention_last_query.clear();
+                                            self.mention_selected_idx = 0;
                                             self.request_input_focus = true;
                                             if let Some(eid) = edit_id_opt {
                                                 ctx.memory_mut(|m| m.request_focus(eid));
@@ -3774,6 +4185,7 @@ impl ChatOverlayApp {
         ctx: &egui::Context,
         rounding: CornerRadius,
         btn_rounding: CornerRadius,
+        modal_bottom_y: f32,
     ) {
         self.extra_modal_rects.clear();
         match self.modal {
@@ -3849,7 +4261,9 @@ impl ChatOverlayApp {
                                 .clamp(4.0, (screen.max.x - popup_w - 6.0).max(4.0));
                             let top = raw_top_right
                                 .y
-                                .clamp(4.0, (screen.max.y - 120.0 * scale).max(4.0));
+                                .clamp(4.0, (modal_bottom_y - 120.0 * scale).max(4.0));
+                            let members_scroll_max_h =
+                                (modal_bottom_y - top - 34.0 * scale).max(120.0 * scale);
                             let members = self.collect_online_member_profiles();
                             let time_sec = now_sec;
                             let item_r = CornerRadius::same((5.0 * scale).round() as u8);
@@ -3895,7 +4309,7 @@ impl ChatOverlayApp {
                                             } else {
                                                 ScrollArea::vertical()
                                                     .id_salt("settings_room_members_scroll")
-                                                    .max_height(240.0 * scale)
+                                                    .max_height(members_scroll_max_h)
                                                     .auto_shrink([false, true])
                                                     .show(ui, |ui| {
                                                         ui.spacing_mut().item_spacing.y = 3.0 * scale;
@@ -4521,6 +4935,78 @@ impl ChatOverlayApp {
                         }
                     });
 
+                // ── Привязка к кабинету сайта ─────────────────────────────────
+                egui::Frame::NONE
+                    .fill(card_bg)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(rounding)
+                    .inner_margin(Margin::symmetric((10.0 * scale).round() as i8, (7.0 * scale).round() as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Привязка к кабинету на сайте")
+                                .font(semibold_font(12.5 * scale))
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(3.0 * scale);
+                        ui.label(
+                            RichText::new("Свяжите игровой профиль с кабинетом для общения с сайта.")
+                                .size(11.0 * scale)
+                                .color(Color32::from_rgb(0xB8, 0xC1, 0xCF)),
+                        );
+                        ui.add_space(4.0 * scale);
+                        if ui
+                            .add_enabled(
+                                !self.web_link_busy,
+                                egui::Button::new(
+                                    RichText::new("Привязать к сайту (открыть браузер)")
+                                        .font(semibold_font(11.5 * scale))
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(0x1E, 0x7A, 0x56))
+                                .corner_radius(btn_rounding),
+                            )
+                            .clicked()
+                        {
+                            self.web_link_busy = true;
+                            self.net.send(NetCommand::CreateWebLinkTicket);
+                        }
+                        if let Some(ref code) = self.web_link_confirm_code {
+                            ui.add_space(3.0 * scale);
+                            ui.label(
+                                RichText::new(format!("Код сверки для браузера: {code}"))
+                                    .font(semibold_font(11.5 * scale))
+                                    .color(Color32::from_rgb(0x4A, 0xDE, 0x80)),
+                            );
+                        }
+                        ui.add_space(5.0 * scale);
+                        ui.horizontal(|ui| {
+                            let te = TextEdit::singleline(&mut self.web_link_code_input)
+                                .hint_text("Код из кабинета (XXXX-XXXX)")
+                                .desired_width((ui.available_width() - 92.0 * scale).max(80.0));
+                            ui.add(te);
+                            let can_redeem = !self.web_link_busy
+                                && self.web_link_code_input.trim().len() >= 6;
+                            if ui
+                                .add_enabled(
+                                    can_redeem,
+                                    egui::Button::new(
+                                        RichText::new("Привязать")
+                                            .font(semibold_font(11.0 * scale))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .corner_radius(btn_rounding),
+                                )
+                                .clicked()
+                            {
+                                self.web_link_busy = true;
+                                self.net.send(NetCommand::RedeemWebLinkCode {
+                                    code: self.web_link_code_input.trim().to_string(),
+                                });
+                            }
+                        });
+                    });
+
                 ui.add_space(2.0 * scale);
 
                 // ── Кнопки действий ──────────────────────────────────────────
@@ -5136,8 +5622,9 @@ fn render_message_row(
     is_dm_tab: bool,
     self_username: &str,
     time_sec: f64,
-) -> (Option<RowAction>, bool) {
+) -> (Option<RowAction>, bool, Option<(Rect, String)>) {
     let mut action: Option<RowAction> = None;
+    let mut prefix_tip: Option<(Rect, String)> = None;
 
     let shown_nick = effective_user_nick(&msg.author, config.show_username);
     let nick_spec = resolve_nick_spec(
@@ -5260,37 +5747,16 @@ fn render_message_row(
             })
         })
         .unwrap_or(0.0);
-    let custom_prefix_w = custom_prefix
-        .map(|p| {
-            let mut job = egui::text::LayoutJob::default();
-            let mut cur = 0usize;
-            let mut ep = Vec::new();
-            append_nickname_with_spec(
-                &mut job,
-                p,
-                " ",
-                &nick_font,
-                &custom_prefix_spec,
-                emoji,
-                &emoji_spacer_str,
-                time_sec,
-                false,
-                &mut cur,
-                &mut ep,
-            );
-            ui.fonts(|f| f.layout_job(job).size().x)
-        })
-        .unwrap_or(0.0);
-    let nick_w = {
+    let measure_styled = |text: &str, trailing: &str, spec: &NickColorSpec| -> f32 {
         let mut job = egui::text::LayoutJob::default();
         let mut cur = 0usize;
         let mut ep = Vec::new();
         append_nickname_with_spec(
             &mut job,
-            shown_nick_ref,
-            "",
+            text,
+            trailing,
             &nick_font,
-            &nick_spec,
+            spec,
             emoji,
             &emoji_spacer_str,
             time_sec,
@@ -5300,6 +5766,13 @@ fn render_message_row(
         );
         ui.fonts(|f| f.layout_job(job).size().x)
     };
+    let custom_prefix_w = custom_prefix
+        .map(|p| measure_styled(p, " ", &custom_prefix_spec))
+        .unwrap_or(0.0);
+    let nick_w = measure_styled(shown_nick_ref, "", &nick_spec);
+    let custom_suffix_w = custom_suffix
+        .map(|s| measure_styled(s, "", &custom_suffix_spec))
+        .unwrap_or(0.0);
 
     let mut emoji_positions: Vec<(u16, usize, usize)> = Vec::new();
     let mut mention_ranges: Vec<(usize, usize)> = Vec::new();
@@ -5547,6 +6020,12 @@ fn render_message_row(
                 .x
         });
         let line_cy = rect.top() + (font_px * 0.62).min(rect.height() * 0.5);
+        let line_h = (font_px * 1.25).min(rect.height());
+        let mut record_prefix_tip = |hit_rect: Rect, tip: String| {
+            if prefix_tip.is_none() && ui.rect_contains_pointer(hit_rect) {
+                prefix_tip = Some((hit_rect, tip));
+            }
+        };
         if author_offline {
             let off_r = offline_icon_sz * 0.5;
             let off_center = Pos2::new(rect.left() + dm_w + off_r, line_cy);
@@ -5561,6 +6040,8 @@ fn render_message_row(
                 off_r,
                 Stroke::new(off_sw, OFFLINE_TEXT_COLOR),
             );
+            let hit = Rect::from_center_size(off_center, Vec2::splat(offline_icon_sz + 6.0 * scale));
+            record_prefix_tip(hit, "Игрок вышел с сервера".to_string());
         }
         if msg.from_web {
             let globe_center = Pos2::new(
@@ -5568,21 +6049,39 @@ fn render_message_row(
                 line_cy,
             );
             draw_web_globe_icon_at(p, globe_center, web_icon_sz, scale, shadow_color);
+            let hit = Rect::from_center_size(globe_center, Vec2::splat(web_icon_sz + 5.0 * scale));
+            record_prefix_tip(hit, "Отправлено с браузера".to_string());
         }
-        if let Some(badge_id) = effective_badge {
+        if let Some(pref) = custom_prefix {
+            let pref_rect = Rect::from_min_size(
+                rect.min + Vec2::new(dm_w + offline_spacer_w + web_spacer_w, 0.0),
+                Vec2::new((custom_prefix_w - space_w).max(12.0), line_h),
+            );
+            record_prefix_tip(pref_rect, format!("Префикс: {pref}"));
+        } else if let Some(badge_id) = effective_badge {
             let badge_center = Pos2::new(
                 rect.left() + dm_w + offline_spacer_w + web_spacer_w + badge_sz * 0.5,
                 line_cy,
             );
             draw_badge_icon_at(p, badge_center, badge_sz, badge_id);
+            let hit = Rect::from_center_size(badge_center, Vec2::splat(badge_sz + 5.0 * scale));
+            record_prefix_tip(hit, format!("Значок: {}", badge_label(badge_id)));
         }
         let nick_x_off = dm_w + offline_spacer_w + web_spacer_w + custom_prefix_w + badge_spacer_w;
-        if show_verified {
+        if let Some(suf) = custom_suffix {
+            let suf_rect = Rect::from_min_size(
+                rect.min + Vec2::new(nick_x_off + nick_w + space_w, 0.0),
+                Vec2::new(custom_suffix_w.max(12.0), line_h),
+            );
+            record_prefix_tip(suf_rect, format!("Суффикс: {suf}"));
+        } else if show_verified {
             let verif_center = Pos2::new(
                 rect.left() + nick_x_off + nick_w + space_w + verif_spacer_w * 0.5,
                 line_cy,
             );
             draw_badge_icon_at(p, verif_center, badge_sz, "verified");
+            let hit = Rect::from_center_size(verif_center, Vec2::splat(badge_sz + 5.0 * scale));
+            record_prefix_tip(hit, "Верифицированный аккаунт".to_string());
         }
 
         // Clickable nickname region on first line opens DM
@@ -5625,7 +6124,213 @@ fn render_message_row(
         action = Some(RowAction::OpenContextMenu(pos, msg.clone()));
     }
 
-    (action, is_shimmer)
+    (action, is_shimmer, prefix_tip)
+}
+
+fn draw_prefix_tooltip(ctx: &egui::Context, anchor: Rect, text: &str, scale: f32) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let place_below = anchor.top() < 38.0 * scale;
+    let (pivot, pos) = if place_below {
+        (egui::Align2::LEFT_TOP, anchor.left_bottom() + Vec2::new(0.0, 5.0 * scale))
+    } else {
+        (egui::Align2::LEFT_BOTTOM, anchor.left_top() - Vec2::new(0.0, 5.0 * scale))
+    };
+    egui::Area::new(egui::Id::new("prefix_hover_tooltip"))
+        .pivot(pivot)
+        .fixed_pos(pos)
+        .constrain(true)
+        .interactable(false)
+        .fade_in(false)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(15, 17, 23, 245))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)))
+                .corner_radius(CornerRadius::same((7.0 * scale).round() as u8))
+                .inner_margin(Margin::symmetric((8.0 * scale).round() as i8, (5.0 * scale).round() as i8))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(text)
+                            .font(semibold_font(11.5 * scale))
+                            .color(Color32::from_rgb(0xEE, 0xF2, 0xF8)),
+                    );
+                });
+        });
+}
+
+fn render_announcement_card(
+    ui: &mut egui::Ui,
+    ann: &ChatAnnouncement,
+    fade: f32,
+    scale: f32,
+    rounding: CornerRadius,
+) {
+    let is_notice = matches!(ann.kind, AnnouncementKind::AdminNotice);
+    let alpha = ((0.35 + 0.65 * fade) * 232.0).round().clamp(90.0, 238.0) as u8;
+    let (bg_col, border_col, accent_col, badge_bg, badge_fg, badge_text) = if is_notice {
+        (
+            Color32::from_rgba_unmultiplied(54, 18, 22, alpha),
+            Color32::from_rgba_unmultiplied(248, 113, 113, 130),
+            Color32::from_rgb(0xF8, 0x71, 0x71),
+            Color32::from_rgba_unmultiplied(248, 113, 113, 46),
+            Color32::from_rgb(0xFE, 0xCA, 0xCA),
+            "УВЕДОМЛЕНИЕ",
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(16, 44, 29, alpha),
+            Color32::from_rgba_unmultiplied(74, 222, 128, 115),
+            Color32::from_rgb(0x4A, 0xDE, 0x80),
+            Color32::from_rgba_unmultiplied(74, 222, 128, 40),
+            Color32::from_rgb(0xBB, 0xF7, 0xD0),
+            "РЕКЛАМА",
+        )
+    };
+
+    let pad_x = (9.0 * scale).round() as i8;
+    let pad_y = (6.0 * scale).round() as i8;
+    let frame_resp = egui::Frame::NONE
+        .fill(bg_col)
+        .stroke(Stroke::new(1.0_f32, border_col))
+        .corner_radius(rounding)
+        .inner_margin(Margin::symmetric(pad_x, pad_y))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 4.0 * scale).max(120.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0 * scale, 3.0 * scale);
+                egui::Frame::NONE
+                    .fill(badge_bg)
+                    .corner_radius(CornerRadius::same((4.0 * scale).round() as u8))
+                    .inner_margin(Margin::symmetric((5.0 * scale).round() as i8, (2.0 * scale).round() as i8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(badge_text)
+                                .font(semibold_font(9.5 * scale))
+                                .color(badge_fg),
+                        );
+                    });
+                ui.label(
+                    RichText::new(&ann.title)
+                        .font(semibold_font(12.5 * scale))
+                        .color(Color32::WHITE),
+                );
+                if ann.url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                    ui.label(
+                        RichText::new("↗")
+                            .font(semibold_font(11.5 * scale))
+                            .color(accent_col),
+                    );
+                }
+            });
+            let sub = ann.subtitle.trim();
+            if !sub.is_empty() {
+                ui.add_space(2.0 * scale);
+                ui.label(
+                    RichText::new(sub)
+                        .font(FontId::proportional(11.5 * scale))
+                        .color(Color32::from_rgb(0xD2, 0xDC, 0xE8)),
+                );
+            }
+        });
+
+    let card_rect = frame_resp.response.rect;
+    ui.painter().line_segment(
+        [
+            Pos2::new(card_rect.left() + 1.5, card_rect.top() + 3.0),
+            Pos2::new(card_rect.left() + 1.5, card_rect.bottom() - 3.0),
+        ],
+        Stroke::new(3.0 * scale, accent_col),
+    );
+    if let Some(url) = ann.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let click_resp = ui
+            .interact(card_rect, ui.id().with(("chat_ann", &ann.id)), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if click_resp.hovered() {
+            ui.painter().rect_stroke(
+                card_rect,
+                rounding,
+                Stroke::new(1.2_f32, accent_col),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if click_resp.clicked() {
+            open_external_url(url);
+        }
+    }
+    ui.add_space(2.0 * scale);
+}
+
+fn active_mention_query(text: &str, cursor_char_idx: Option<usize>) -> Option<(usize, usize, String)> {
+    let end_byte = match cursor_char_idx {
+        Some(ci) => text
+            .char_indices()
+            .nth(ci)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len()),
+        None => text.len(),
+    };
+    let prefix = &text[..end_byte];
+    let at_pos = prefix.rfind('@')?;
+    if at_pos > 0 {
+        let prev = prefix[..at_pos].chars().next_back()?;
+        if !prev.is_whitespace() {
+            return None;
+        }
+    }
+    let query = &prefix[at_pos + 1..];
+    if query.is_empty() || query.chars().count() > 32 {
+        return None;
+    }
+    if query.chars().any(|c| c.is_whitespace() || matches!(c, '@' | ':')) {
+        return None;
+    }
+    Some((at_pos, end_byte, query.to_string()))
+}
+
+fn suggest_mention_members(
+    members: &[UserSummary],
+    query: &str,
+    show_username: bool,
+    limit: usize,
+) -> Vec<UserSummary> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(u8, String, UserSummary)> = Vec::new();
+    for m in members {
+        let shown = effective_user_nick(m, show_username).to_string();
+        let shown_low = shown.to_lowercase();
+        let ext_low = m
+            .external_username
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let disp_low = m.display_name.trim().to_lowercase();
+        let user_low = m.username.trim().to_lowercase();
+
+        let score = if shown_low.starts_with(&q)
+            || (!ext_low.is_empty() && ext_low.starts_with(&q))
+            || (!disp_low.is_empty() && disp_low.starts_with(&q))
+            || user_low.starts_with(&q)
+        {
+            0
+        } else if shown_low.contains(&q)
+            || (!ext_low.is_empty() && ext_low.contains(&q))
+            || (!disp_low.is_empty() && disp_low.contains(&q))
+            || user_low.contains(&q)
+        {
+            1
+        } else {
+            continue;
+        };
+        ranked.push((score, shown_low, m.clone()));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().take(limit).map(|(_, _, u)| u).collect()
 }
 
 fn open_external_url(url: &str) {
@@ -6451,6 +7156,8 @@ mod tests {
             emoji: EmojiRegistry::load(),
             emoji_selected_idx: 0,
             emoji_last_query: String::new(),
+            mention_selected_idx: 0,
+            mention_last_query: String::new(),
             input_cursor_char_idx: None,
             last_interactive_at: Some(Instant::now()),
             bg_fade: 1.0,
@@ -6477,6 +7184,10 @@ mod tests {
             pending_relaunch_close: false,
             edge_blur: EdgeBlurRenderer::new(None),
             cleared_before_ms: HashMap::new(),
+            feed_announcements: VecDeque::new(),
+            web_link_confirm_code: None,
+            web_link_code_input: String::new(),
+            web_link_busy: false,
         };
         (app, cmd_rx)
     }
@@ -7176,5 +7887,65 @@ mod tests {
         step_frames(&ctx, &mut app, &mut t, 2, vec![]);
         assert_eq!(app.messages.len(), 1);
         assert!(app.messages[0].from_web);
+    }
+
+    #[test]
+    fn mention_autocomplete_requires_letter_and_ranks_matches() {
+        assert!(active_mention_query("@", None).is_none());
+        assert!(active_mention_query("hello @", None).is_none());
+        assert!(active_mention_query("mail@example", None).is_none());
+        let q = active_mention_query("привет @ka", None).expect("@ka should trigger");
+        assert_eq!(q.2, "ka");
+
+        let mut u1 = test_user();
+        u1.id = "u1".into();
+        u1.username = "kaip0v".into();
+        u1.display_name = "kaip0v".into();
+        let mut u2 = test_user();
+        u2.id = "u2".into();
+        u2.username = "makar".into();
+        u2.display_name = "Makar".into();
+        let mut u3 = test_user();
+        u3.id = "u3".into();
+        u3.username = "alex".into();
+        u3.display_name = "Alex".into();
+
+        let members = vec![u2, u1, u3];
+        let hit_k = suggest_mention_members(&members, "ka", false, 10);
+        assert_eq!(hit_k.len(), 2);
+        assert_eq!(hit_k[0].username, "kaip0v");
+        assert_eq!(hit_k[1].username, "makar");
+        assert!(suggest_mention_members(&members, "zzz", false, 10).is_empty());
+    }
+
+    #[test]
+    fn announcements_render_both_ad_and_admin_notice() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = make_test_app(&ctx);
+        let mut t = 1.0_f64;
+        app.feed_announcements.push_back(FeedAnnouncement {
+            room_id: None,
+            announcement: ChatAnnouncement {
+                id: "ad1".into(),
+                kind: AnnouncementKind::Ad,
+                title: "Партнёрский слот".into(),
+                subtitle: "Перейти на сайт".into(),
+                url: Some("https://chatoverlay.online".into()),
+                created_at: 10,
+            },
+        });
+        app.feed_announcements.push_back(FeedAnnouncement {
+            room_id: Some("inst:1:1".into()),
+            announcement: ChatAnnouncement {
+                id: "not1".into(),
+                kind: AnnouncementKind::AdminNotice,
+                title: "Технические работы в 22:00".into(),
+                subtitle: String::new(),
+                url: None,
+                created_at: 20,
+            },
+        });
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert_eq!(app.feed_announcements.len(), 2);
     }
 }

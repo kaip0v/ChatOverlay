@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const MIN_PROTOCOL_VERSION: u16 = 5;
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 pub const MIN_BUILD_CODE_LEN: usize = 32;
 pub const MAX_BUILD_CODE_LEN: usize = 128;
 /// Fallback 64-char build code embedded when compiling directly from open-source
@@ -59,6 +59,24 @@ pub struct UserSummary {
     pub custom_suffix: Option<String>,
     #[serde(default)]
     pub custom_suffix_color: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnouncementKind {
+    Ad,
+    AdminNotice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAnnouncement {
+    pub id: String,
+    pub kind: AnnouncementKind,
+    pub title: String,
+    pub subtitle: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +225,11 @@ pub enum ServerPacket {
     },
     UpdateAvailable {
         manifest: UpdateManifest,
+    },
+    ChatAnnouncement {
+        #[serde(default)]
+        room_id: Option<String>,
+        announcement: ChatAnnouncement,
     },
     Error {
         code: String,
@@ -472,6 +495,32 @@ pub struct AdminPlayerDiagnosticView {
     pub client_version: Option<String>,
     pub log_excerpt: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminAnnouncementView {
+    pub id: String,
+    pub kind: AnnouncementKind,
+    pub title: String,
+    pub subtitle: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    pub every_n_messages: i64,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminAnnouncementRequest {
+    pub kind: AnnouncementKind,
+    pub title: String,
+    pub subtitle: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    pub every_n_messages: Option<i64>,
+    #[serde(default)]
+    pub send_now: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
