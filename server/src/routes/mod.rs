@@ -180,10 +180,6 @@ pub fn api_router() -> Router<AppState> {
             post(admin_routes::link_account_profile_handler),
         )
         .route(
-            "/api/admin/profile-prefixes",
-            get(admin_routes::get_profile_prefixes_handler),
-        )
-        .route(
             "/api/admin/users/create-roblox",
             post(admin_routes::create_roblox_account_handler),
         )

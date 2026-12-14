@@ -3,7 +3,7 @@ use crate::error::AppError;
 use chatoverlay_shared::{
     sanitize_custom_tag, sanitize_display_name, validate_badge_id, validate_nick_color,
     validate_username, AdminAnnouncementRequest, AdminAnnouncementView, AdminCustomTagsRequest,
-    AdminDeviceRecord, AdminPlayerDiagnosticView, AdminProfilePrefixPreset, AdminReportView,
+    AdminDeviceRecord, AdminPlayerDiagnosticView, AdminReportView,
     AdminSecurityAlertView, AdminUserDetailView, AdminUserLookupItem, AdminUsersPage,
     AdminWebAccountDetail, AdminWebAccountItem, AdminWebAccountLinkedProfile,
     AdminWebAccountManualRequest, AdminWebAccountsPage, AdminWebCabinetInfo,
@@ -4937,40 +4937,6 @@ pub async fn update_web_account_display_name(
         return Err(AppError::NotFound("Веб-аккаунт не найден".to_string()));
     }
     Ok(clean)
-}
-
-pub async fn list_existing_profile_prefixes(
-    pool: &SqlitePool,
-) -> Result<Vec<AdminProfilePrefixPreset>, AppError> {
-    let rows = sqlx::query(
-        r#"
-        SELECT
-            TRIM(custom_prefix) AS pref,
-            MAX(NULLIF(TRIM(custom_prefix_color), '')) AS pref_color,
-            MAX(NULLIF(TRIM(role_color), '')) AS role_color,
-            MAX(COALESCE(NULLIF(TRIM(log_external_username), ''), username)) AS sample_username,
-            COUNT(*) AS cnt
-        FROM users
-        WHERE custom_prefix IS NOT NULL AND TRIM(custom_prefix) != ''
-        GROUP BY TRIM(custom_prefix)
-        ORDER BY cnt DESC, pref ASC
-        LIMIT 40
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(AdminProfilePrefixPreset {
-            custom_prefix: r.try_get("pref")?,
-            custom_prefix_color: r.try_get("pref_color")?,
-            role_color: r.try_get("role_color")?,
-            sample_username: r.try_get("sample_username")?,
-            count: r.try_get("cnt")?,
-        });
-    }
-    Ok(out)
 }
 
 pub async fn find_local_roblox_profile(

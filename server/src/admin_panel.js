@@ -4,7 +4,6 @@
   let csrfToken = sessionStorage.getItem('co_csrf') || '';
   let currentDetail = null;
   let currentAccountDetail = null;
-  let cachedPrefixPresets = [];
   let cachedUsersSample = [];
   let activeDashboardTab = 'moderation';
   let usersPage = 1;
@@ -670,10 +669,11 @@
       const linkedBox = mk('div', { className: 'account-linked-list' });
       const profs = acc.linked_profiles || [];
       if (!profs.length) {
-        linkedBox.appendChild(mk('div', { className: 'muted' }, 'Привязанных профилей Roblox нет'));
+        linkedBox.appendChild(mk('div', { className: 'account-linked-empty' }, 'Привязанных профилей Roblox нет'));
       } else {
         for (const lp of profs) {
           const chip = mk('div', { className: 'account-linked-chip' });
+          const infoBox = mk('div', { className: 'account-linked-info' });
           const main = mk('div', { className: 'account-linked-main' });
           if (lp.in_game) {
             main.appendChild(mk('span', { className: 'online-emoji', title: 'На сервере Roblox' }, '🟢'));
@@ -685,7 +685,7 @@
             applyColorSpecToSpan(pSpan, lp.custom_prefix_color || '#FFFFFF', lp.roblox_username, '#FFFFFF');
             main.appendChild(pSpan);
           }
-          const nameSpan = mk('span', { className: 'account-linked-name' }, lp.roblox_display_name || lp.roblox_username);
+          const nameSpan = mk('span', { className: 'nick-preview account-linked-name' }, lp.roblox_display_name || lp.roblox_username);
           if (lp.role_color) {
             applyColorSpecToSpan(nameSpan, lp.role_color, lp.roblox_username);
           }
@@ -693,13 +693,18 @@
           if (lp.verified) {
             main.appendChild(createBadgeSvg('verified', 13));
           }
-          main.appendChild(mk('span', { className: 'muted tabular' }, '@' + lp.roblox_username + ' • ID: ' + lp.roblox_user_id));
-          if (lp.is_banned) {
-            main.appendChild(mk('span', { className: 'user-status-pill banned' }, 'БАН'));
-          }
-          chip.appendChild(main);
+          infoBox.appendChild(main);
+          infoBox.appendChild(mk(
+            'div',
+            { className: 'account-linked-sub tabular' },
+            '@' + lp.roblox_username + ' • ID: ' + lp.roblox_user_id
+          ));
+          chip.appendChild(infoBox);
 
-          const right = mk('div', { className: 'row' });
+          const right = mk('div', { className: 'account-linked-actions' });
+          if (lp.is_banned) {
+            right.appendChild(mk('span', { className: 'user-status-pill banned' }, 'БАН'));
+          }
           right.appendChild(mk('span', { className: 'user-status-pill' }, linkMethodLabel(lp.link_method)));
           const openProfBtn = mk('button', { className: 'sm', type: 'button' }, 'Профиль');
           openProfBtn.addEventListener('click', () => openUserModal(lp.user_id || lp.roblox_user_id));
@@ -770,7 +775,7 @@
           applyColorSpecToSpan(pSpan, lp.custom_prefix_color || '#FFFFFF', lp.roblox_username, '#FFFFFF');
           title.appendChild(pSpan);
         }
-        const lpName = mk('strong', null, lp.roblox_display_name || lp.roblox_username);
+        const lpName = mk('strong', { className: 'nick-preview' }, lp.roblox_display_name || lp.roblox_username);
         if (lp.role_color) applyColorSpecToSpan(lpName, lp.role_color, lp.roblox_username);
         title.appendChild(lpName);
         if (lp.verified) title.appendChild(createBadgeSvg('verified', 13));
@@ -859,61 +864,19 @@
     }
   }
 
-  function renderPrefixPresetsInto(containerEl, onPick) {
-    if (!containerEl) return;
-    clearNode(containerEl);
-    if (!cachedPrefixPresets.length) {
-      containerEl.appendChild(mk('span', { className: 'muted' }, 'Префиксов в профилях пока нет'));
-      return;
-    }
-    for (const p of cachedPrefixPresets) {
-      const btn = mk('button', {
-        className: 'prefix-preset-chip',
-        type: 'button',
-        title: (p.sample_username ? ('Пример: @' + p.sample_username + ' • ') : '') + 'Использован: ' + p.count
-      });
-      const label = mk('span', null, p.custom_prefix);
-      applyColorSpecToSpan(label, p.custom_prefix_color || '#FFFFFF', p.sample_username || p.custom_prefix, '#FFFFFF');
-      btn.appendChild(label);
-      btn.addEventListener('click', () => onPick(p));
-      containerEl.appendChild(btn);
-    }
-  }
-
   function populateExistingUserSelect() {
     const sel = el('accLinkExistingSelect');
     if (!sel) return;
     const prev = sel.value || '';
     clearNode(sel);
-    sel.appendChild(mk('option', { value: '' }, 'Выбрать из существующих профилей (с префиксами)...'));
+    sel.appendChild(mk('option', { value: '' }, 'Выбрать из существующих профилей...'));
     for (const u of cachedUsersSample) {
       if (!u.external_user_id) continue;
-      const pref = u.custom_prefix ? ('[' + u.custom_prefix + '] ') : '';
       const nick = u.custom_nick || u.display_name || u.username;
       const rbx = u.external_username ? ('@' + u.external_username) : ('@' + u.username);
-      sel.appendChild(mk('option', { value: u.id }, pref + nick + ' (' + rbx + ' • ID: ' + u.external_user_id + ')'));
+      sel.appendChild(mk('option', { value: u.id }, nick + ' (' + rbx + ' • ID: ' + u.external_user_id + ')'));
     }
     if (prev) sel.value = prev;
-  }
-
-  async function loadPrefixPresets() {
-    try {
-      const list = await api('/api/admin/profile-prefixes');
-      cachedPrefixPresets = Array.isArray(list) ? list : [];
-      renderPrefixPresetsInto(el('modalPrefixPresets'), (p) => {
-        el('modalPrefixInput').value = p.custom_prefix || '';
-        const col = parseNickSpec(p.custom_prefix_color || '#FFFFFF', 'Tag').stops[0];
-        el('modalPrefixColor').value = col;
-        if (p.role_color && !el('modalColorHex').value.trim()) {
-          loadColorIntoEditor(
-            p.role_color,
-            currentDetail ? (currentDetail.custom_nick || currentDetail.display_name || currentDetail.username) : 'Player',
-            currentDetail ? (currentDetail.external_username || currentDetail.username) : 'Player'
-          );
-        }
-        renderLiveChatPreview();
-      });
-    } catch (_) {}
   }
 
   async function adminLinkAccountProfile() {
@@ -968,7 +931,6 @@
       accountsTotal = accountsMeta.total || 0;
       el('accountTotalCount').textContent = String(accountsTotal);
       renderAccountsList(accountsMeta);
-      loadPrefixPresets();
       loadOverviewCounts();
     } catch (e) {
       setStatus('Ошибка: ' + e.message, true);
@@ -1336,21 +1298,7 @@
     try {
       const d = await api('/api/admin/user-detail?q=' + encodeURIComponent(q));
       currentDetail = d;
-      const modal = renderUserModal(currentDetail);
-    void modal;
-    renderPrefixPresetsInto(el('modalPrefixPresets'), (p) => {
-      el('modalPrefixInput').value = p.custom_prefix || '';
-      const col = parseNickSpec(p.custom_prefix_color || '#FFFFFF', 'Tag').stops[0];
-      el('modalPrefixColor').value = col;
-      if (p.role_color && !el('modalColorHex').value.trim()) {
-        loadColorIntoEditor(
-          p.role_color,
-          currentDetail ? (currentDetail.custom_nick || currentDetail.display_name || currentDetail.username) : 'Player',
-          currentDetail ? (currentDetail.external_username || currentDetail.username) : 'Player'
-        );
-      }
-      renderLiveChatPreview();
-    });
+      renderUserModal(currentDetail);
       modalBackdrop.classList.remove('hidden');
       if (!preserveInputs) {
         setStatus('Открыт профиль ' + (d.custom_nick || d.display_name), false, true);
@@ -1398,10 +1346,10 @@
     }
     const parsed = parseNickSpec(trimmed, fallbackNick || 'Player');
     if (parsed.mode === 'grad') {
-      span.classList.add('is-gradient');
+      span.classList.add('nick-preview', 'is-gradient');
       span.style.backgroundImage = 'linear-gradient(90deg, ' + parsed.stops.join(', ') + ')';
     } else if (parsed.mode === 'shimmer') {
-      span.classList.add('is-shimmer');
+      span.classList.add('nick-preview', 'is-shimmer');
       const loopStops = parsed.stops.concat([parsed.stops[0]]);
       span.style.backgroundImage = 'linear-gradient(90deg, ' + loopStops.join(', ') + ')';
     } else {
@@ -1858,7 +1806,6 @@
       });
       setStatus('Оформление пользователя сохранено');
       await refreshModalIfOpen();
-      loadPrefixPresets();
       if (activeDashboardTab === 'users') await loadUsersPage(usersPage);
     } catch (e) { setStatus('Ошибка: ' + e.message, true); }
   }

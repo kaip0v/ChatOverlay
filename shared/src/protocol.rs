@@ -551,18 +551,6 @@ pub struct AdminUnlinkWebAccountRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdminProfilePrefixPreset {
-    pub custom_prefix: String,
-    #[serde(default)]
-    pub custom_prefix_color: Option<String>,
-    #[serde(default)]
-    pub role_color: Option<String>,
-    #[serde(default)]
-    pub sample_username: Option<String>,
-    pub count: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminCreateRobloxAccountRequest {
     #[serde(default)]
     pub roblox_user_id: Option<String>,

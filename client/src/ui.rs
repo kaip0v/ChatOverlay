@@ -2205,6 +2205,10 @@ impl ChatOverlayApp {
                             self.win32.return_focus_to_game();
                             ModalPanel::None
                         } else {
+                            ctx.memory_mut(|m| {
+                                m.data.insert_temp(egui::Id::new("settings_room_members_hover_until"), 0.0_f64);
+                                m.data.insert_temp(egui::Id::new("settings_room_members_was_open"), false);
+                            });
                             self.close_input();
                             self.pending_ui_scale = Some(self.config.ui_scale);
                             self.win32.focus_overlay();
@@ -4271,20 +4275,32 @@ impl ChatOverlayApp {
 
                         let popup_id = egui::Id::new("settings_room_members_popup");
                         let hover_until_id = egui::Id::new("settings_room_members_hover_until");
+                        let was_open_id = egui::Id::new("settings_room_members_was_open");
+                        let was_open = ctx.memory(|m| m.data.get_temp::<bool>(was_open_id).unwrap_or(false));
                         let prev_popup_rect = ctx.memory(|m| m.area_rect(popup_id));
                         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-                        let pointer_in_popup = prev_popup_rect
-                            .zip(pointer_pos)
-                            .is_some_and(|(r, p)| r.expand(6.0 * scale).contains(p));
+                        let pointer_in_popup = was_open
+                            && prev_popup_rect.zip(pointer_pos).is_some_and(|(r, p)| {
+                                // Keep open when moving from the "На сервере: N" label down into the popup
+                                let with_bridge = egui::Rect::from_min_max(
+                                    Pos2::new(r.min.x.min(srv_resp.rect.min.x), srv_resp.rect.min.y.min(r.min.y)),
+                                    Pos2::new(r.max.x.max(srv_resp.rect.max.x), r.max.y),
+                                );
+                                with_bridge.expand(4.0 * scale).contains(p)
+                            });
                         let now_sec = ctx.input(|i| i.time);
                         let hover_until = if srv_resp.hovered() || pointer_in_popup {
-                            let next = now_sec + 0.16;
+                            let next = now_sec + 0.14;
                             ctx.memory_mut(|m| m.data.insert_temp(hover_until_id, next));
                             next
-                        } else {
+                        } else if was_open {
                             ctx.memory(|m| m.data.get_temp::<f64>(hover_until_id).unwrap_or(0.0))
+                        } else {
+                            0.0
                         };
-                        if now_sec <= hover_until {
+                        let show_members_popup = now_sec <= hover_until;
+                        ctx.memory_mut(|m| m.data.insert_temp(was_open_id, show_members_popup));
+                        if show_members_popup {
                             let popup_w = 238.0 * scale;
                             let screen = ctx.screen_rect();
                             let raw_top_right = srv_resp.rect.right_bottom() + Vec2::new(0.0, 5.0 * scale);
@@ -4351,12 +4367,11 @@ impl ChatOverlayApp {
                                                                 m.data.get_temp::<bool>(card_id).unwrap_or(false)
                                                             });
                                                             let card_frame = egui::Frame::NONE
-                                                                .fill(Color32::from_rgba_unmultiplied(
-                                                                    255,
-                                                                    255,
-                                                                    255,
-                                                                    if hovered { 18 } else { 8 },
-                                                                ))
+                                                                .fill(if hovered {
+                                                                    Color32::from_rgb(50, 53, 62)
+                                                                } else {
+                                                                    Color32::from_rgb(38, 40, 47)
+                                                                })
                                                                 .corner_radius(item_r)
                                                                 .inner_margin(Margin::symmetric(
                                                                     (7.0 * scale).round() as i8,
@@ -4723,7 +4738,7 @@ impl ChatOverlayApp {
                                         }
                                         if self.game_logs.state.is_private_or_teleported {
                                             ui.label(
-                                                RichText::new("(приватный / телепорт)")
+                                                RichText::new("(телепорт-сервер)")
                                                     .size(10.5 * scale)
                                                     .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
                                             );

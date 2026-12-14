@@ -8,7 +8,7 @@ use crate::db::{
     delete_chat_announcement, dismiss_report, fetch_public_user_summaries, fetch_user_detail,
     fetch_web_account_detail, fetch_web_admin_sender, find_local_roblox_profile,
     get_chat_announcement_by_id, grant_badge, grant_verification, ignore_security_alert,
-    list_active_bans, list_chat_announcements, list_existing_profile_prefixes,
+    list_active_bans, list_chat_announcements,
     list_open_reports, list_open_security_alerts, list_pending_manual_link_requests,
     list_player_diagnostics, list_user_ids_for_target, list_users_paginated,
     list_web_accounts_paginated, load_recent_room_messages, load_report_chat_transcript,
@@ -30,7 +30,7 @@ use chatoverlay_shared::{
     classify_and_format_message, encode_server_packet, sanitize_message_text, validate_room_id,
     AdminAnnouncementRequest, AdminAnnouncementView, AdminBadgeRequest, AdminBanRequest,
     AdminColorRequest, AdminCreateRobloxAccountRequest, AdminCustomTagsRequest,
-    AdminLinkWebAccountProfileRequest, AdminPlayerDiagnosticView, AdminProfilePrefixPreset,
+    AdminLinkWebAccountProfileRequest, AdminPlayerDiagnosticView,
     AdminReportView, AdminSecurityAlertView, AdminUnlinkWebAccountRequest,
     AdminUpdateWebAccountRequest, AdminUserDetailView, AdminUsersPage, AdminVerifyRequest,
     AdminWebAccountDetail, AdminWebAccountsPage, ChatAnnouncement, ChatMessage, ServerPacket,
@@ -73,7 +73,7 @@ fn static_bytes(content_type: &'static str, body: &'static [u8]) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=300, must-revalidate"));
     resp
 }
 
@@ -1596,13 +1596,6 @@ async fn resolve_roblox_identity_from_inputs(
     Ok((None, final_id, final_username, final_display))
 }
 
-pub async fn get_profile_prefixes_handler(
-    State(state): State<AppState>,
-    _admin: AdminUser,
-) -> Result<Json<Vec<AdminProfilePrefixPreset>>, AppError> {
-    Ok(Json(list_existing_profile_prefixes(&state.pool).await?))
-}
-
 pub async fn create_roblox_account_handler(
     State(state): State<AppState>,
     _admin: AdminUser,
@@ -1917,11 +1910,6 @@ mod tests {
         )
         .await
         .unwrap();
-
-        let prefixes = list_existing_profile_prefixes(&pool).await.unwrap();
-        assert_eq!(prefixes.len(), 1);
-        assert_eq!(prefixes[0].custom_prefix, "[РУГВ]");
-        assert_eq!(prefixes[0].custom_prefix_color.as_deref(), Some("#39D8B0"));
 
         let (uid2, wid) = admin_create_or_link_roblox_account(
             &pool,
