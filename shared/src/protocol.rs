@@ -40,6 +40,8 @@ pub struct UserSummary {
     pub display_name: String,
     pub verified: bool,
     #[serde(default)]
+    pub verified_note: Option<String>,
+    #[serde(default)]
     pub hide_verification: bool,
     #[serde(default)]
     pub active_badge: Option<String>,
@@ -59,6 +61,8 @@ pub struct UserSummary {
     pub custom_suffix: Option<String>,
     #[serde(default)]
     pub custom_suffix_color: Option<String>,
+    #[serde(default)]
+    pub web_linked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +113,12 @@ pub enum ClientPacket {
     },
     SubscribeRoom {
         room_id: String,
+        #[serde(default)]
+        is_private: bool,
+    },
+    SetRoomVisibility {
+        room_id: String,
+        visible_on_site: bool,
     },
     UnsubscribeRoom {
         room_id: String,
@@ -206,6 +216,10 @@ pub enum ServerPacket {
     RoomMemberLeft {
         room_id: String,
         user_id: String,
+    },
+    RoomVisibilityState {
+        room_id: String,
+        visible_on_site: bool,
     },
     PurgeUserMessages {
         user_ids: Vec<String>,
@@ -446,11 +460,148 @@ pub struct AdminSecurityAlertView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminWebCabinetProfile {
+    pub user_id: String,
+    pub roblox_user_id: String,
+    pub roblox_username: String,
+    pub roblox_display_name: String,
+    pub link_method: String,
+    pub linked_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminWebCabinetInfo {
+    pub account_id: String,
+    pub email: Option<String>,
+    pub display_name: String,
+    pub has_google: bool,
+    pub linked_profiles: Vec<AdminWebCabinetProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminWebAccountLinkedProfile {
+    pub user_id: String,
+    pub roblox_user_id: String,
+    pub roblox_username: String,
+    pub roblox_display_name: String,
+    pub link_method: String,
+    pub linked_at: i64,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub is_banned: bool,
+    #[serde(default)]
+    pub is_online: bool,
+    #[serde(default)]
+    pub in_game: bool,
+    #[serde(default)]
+    pub custom_prefix: Option<String>,
+    #[serde(default)]
+    pub custom_prefix_color: Option<String>,
+    #[serde(default)]
+    pub role_color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminWebAccountManualRequest {
+    pub id: String,
+    pub roblox_username: String,
+    pub status: String,
+    pub resolved_roblox_user_id: Option<String>,
+    pub admin_note: Option<String>,
+    pub created_at: i64,
+    pub reviewed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminWebAccountItem {
+    pub id: String,
+    pub email: Option<String>,
+    pub display_name: String,
+    pub has_google: bool,
+    pub has_password: bool,
+    pub created_at: i64,
+    pub last_login_at: i64,
+    pub pending_requests_count: i64,
+    pub linked_profiles: Vec<AdminWebAccountLinkedProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminWebAccountDetail {
+    pub account: AdminWebAccountItem,
+    pub manual_requests: Vec<AdminWebAccountManualRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminWebAccountsPage {
+    pub items: Vec<AdminWebAccountItem>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminUpdateWebAccountRequest {
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminUnlinkWebAccountRequest {
+    pub roblox_user_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminProfilePrefixPreset {
+    pub custom_prefix: String,
+    #[serde(default)]
+    pub custom_prefix_color: Option<String>,
+    #[serde(default)]
+    pub role_color: Option<String>,
+    #[serde(default)]
+    pub sample_username: Option<String>,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminCreateRobloxAccountRequest {
+    #[serde(default)]
+    pub roblox_user_id: Option<String>,
+    #[serde(default)]
+    pub roblox_username: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub web_account_id: Option<String>,
+    #[serde(default)]
+    pub custom_prefix: Option<String>,
+    #[serde(default)]
+    pub custom_prefix_color: Option<String>,
+    #[serde(default)]
+    pub custom_nick: Option<String>,
+    #[serde(default)]
+    pub role_color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminLinkWebAccountProfileRequest {
+    #[serde(default)]
+    pub existing_user_id: Option<String>,
+    #[serde(default)]
+    pub roblox_user_id: Option<String>,
+    #[serde(default)]
+    pub roblox_username: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminUserDetailView {
     pub id: String,
     pub username: String,
     pub display_name: String,
     pub verified: bool,
+    #[serde(default)]
+    pub verified_note: Option<String>,
     #[serde(default)]
     pub hide_verification: bool,
     pub badges: Vec<String>,
@@ -474,6 +625,8 @@ pub struct AdminUserDetailView {
     pub devices: Vec<AdminDeviceRecord>,
     pub related_accounts: Vec<AdminUserLookupItem>,
     pub open_alerts: Vec<AdminSecurityAlertView>,
+    #[serde(default)]
+    pub web_cabinet: Option<AdminWebCabinetInfo>,
     pub created_at: i64,
     #[serde(default)]
     pub last_seen_at: i64,
@@ -629,6 +782,8 @@ mod tests {
                     custom_nick: None,
                     custom_suffix: None,
                     custom_suffix_color: None,
+                    verified_note: Some("Owner".to_string()),
+                    web_linked: true,
                 },
                 text: "Hello world".to_string(),
                 kind: MessageKind::Normal,
@@ -667,6 +822,8 @@ mod tests {
             custom_nick: None,
             custom_suffix: None,
             custom_suffix_color: None,
+            verified_note: None,
+            web_linked: false,
         };
         for pkt in [
             ServerPacket::RoomMembers {
@@ -731,6 +888,8 @@ mod tests {
             custom_nick: None,
             custom_suffix: None,
             custom_suffix_color: None,
+            verified_note: None,
+            web_linked: false,
         };
         let msg = ChatMessage {
             id: "m-web".to_string(),
@@ -749,5 +908,36 @@ mod tests {
         let legacy_bytes = rmp_serde::to_vec_named(&legacy).unwrap();
         let modern: ChatMessage = rmp_serde::from_slice(&legacy_bytes).unwrap();
         assert!(!modern.from_web);
+    }
+
+    #[test]
+    fn subscribe_room_is_private_is_backwards_compatible() {
+        #[derive(Serialize, Deserialize)]
+        #[serde(tag = "op", content = "d", rename_all = "SCREAMING_SNAKE_CASE")]
+        enum LegacyClientPacket {
+            SubscribeRoom { room_id: String },
+        }
+
+        let old_bytes = rmp_serde::to_vec_named(&LegacyClientPacket::SubscribeRoom {
+            room_id: "inst:100:abc".to_string(),
+        })
+        .unwrap();
+        let decoded = decode_client_packet(&old_bytes).unwrap();
+        assert_eq!(
+            decoded,
+            ClientPacket::SubscribeRoom {
+                room_id: "inst:100:abc".to_string(),
+                is_private: false,
+            }
+        );
+
+        let vis_pkt = ServerPacket::RoomVisibilityState {
+            room_id: "inst:100:abc".to_string(),
+            visible_on_site: true,
+        };
+        assert_eq!(
+            decode_server_packet(&encode_server_packet(&vis_pkt).unwrap()).unwrap(),
+            vis_pkt
+        );
     }
 }

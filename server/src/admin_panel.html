@@ -25,16 +25,32 @@
             <span class="brand-pill">Админ-панель</span>
           </a>
 
-          <nav id="topNav" class="nav-pills hidden" aria-label="Разделы">
+          <nav id="topNav" class="nav-pills" aria-label="Разделы">
             <a href="/" class="nav-pill">Главная</a>
+            <a href="/privacy" class="nav-pill">Приватность</a>
             <a href="/sessions" class="nav-pill">Сессии и чат</a>
-            <a href="/admin" class="nav-pill is-active" aria-current="page">Админка</a>
+            <a id="navAdminPill" href="/admin" class="nav-pill is-active hidden" aria-current="page">Админка</a>
           </nav>
 
           <div class="topbar-right">
-            <span id="status" class="status-badge">Не авторизовано</span>
+            <div id="topLivePill" class="live-pill tabular" title="В игре / всего запущено клиентов">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="topOnlineCount">0 в игре · 0 онлайн</span>
+            </div>
+            <a href="/cabinet" class="btn-cabinet-nav">Личный кабинет</a>
+            <button id="btnLogout" class="btn-top-action hidden" type="button">Выйти</button>
+            <button type="button" class="menu-toggle" id="menuToggleBtn" aria-expanded="false" aria-controls="mobileMenuPanel">Меню</button>
           </div>
         </div>
+
+        <nav id="mobileMenuPanel" class="mobile-menu-panel hidden" aria-label="Мобильное меню">
+          <a href="/" class="mobile-menu-link">Главная</a>
+          <a href="/privacy" class="mobile-menu-link">Приватность</a>
+          <a href="/sessions" class="mobile-menu-link">Сессии и чат</a>
+          <a id="mobileAdminLink" href="/admin" class="mobile-menu-link is-active hidden">Админка</a>
+          <a href="/cabinet" class="mobile-menu-link">Личный кабинет</a>
+          <button id="btnMobileLogout" type="button" class="mobile-menu-link mobile-logout-btn hidden">Выйти</button>
+        </nav>
       </div>
     </header>
 
@@ -59,6 +75,7 @@
           </span>
           <span>Перетащите файл <strong>.admin.key</strong> или <strong>.txt</strong> сюда, либо <u>выберите файл</u> для входа</span>
         </div>
+        <div id="loginStatusBanner" class="login-status-banner hidden" role="alert"></div>
         <div class="login-warning" role="alert">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
@@ -70,72 +87,90 @@
       </div>
     </section>
 
-    <!-- MAIN ADMIN WORKSPACE (Preserving exact proven layout!) -->
+    <!-- MAIN ADMIN WORKSPACE -->
     <main id="appBody" class="container admin-main hidden">
       <section class="surface-card card toolbar">
-        <div class="row search-group">
-          <input id="userSearchInput" placeholder="Roblox User ID или никнейм для проверки/редактирования" />
-          <button id="btnOpenUser" class="primary" type="button">Открыть</button>
-        </div>
-        <div class="row">
+        <div class="row toolbar-tabs">
           <button id="btnTabModeration" class="primary" type="button">Модерация</button>
           <button id="btnTabUsers" type="button">Пользователи (<span id="userTotalCount">0</span>)</button>
+          <button id="btnTabAccounts" type="button">Аккаунты (<span id="accountTotalCount">0</span>)</button>
           <button id="btnTabAnnouncements" type="button">Реклама и уведомления (<span id="annCount">0</span>)</button>
-          <button id="btnToggleBans" type="button">Баны (<span id="banCount">0</span>)</button>
+        </div>
+        <div class="row">
           <button id="btnRefresh" type="button">Обновить</button>
-          <button id="btnLogout" type="button">Выйти</button>
         </div>
       </section>
 
-      <section id="bansDrawer" class="surface-card card hidden">
-        <div class="row between pane-head-compact">
-          <div class="pane-title-group">
-            <span class="pane-icon-tile is-danger" aria-hidden="true">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="10"/>
-                <line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>
-              </svg>
-            </span>
-            <h2>Активные блокировки</h2>
-          </div>
-          <button id="btnCloseBans" type="button">Скрыть</button>
-        </div>
-        <div id="bans" class="stack"></div>
-      </section>
+      <!-- TAB 1: MODERATION (Reports + HWID Alerts -> Manual Link Requests -> Active Bans) -->
+      <div id="moderationPane" class="moderation-stack">
+        <div class="grid-2col">
+          <section class="surface-card col-pane">
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <span class="pane-icon-tile" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/>
+                    <line x1="4" y1="22" x2="4" y2="15"/>
+                  </svg>
+                </span>
+                <h2>Открытые репорты</h2>
+              </div>
+              <span id="repCount" class="pill-count tabular">0</span>
+            </div>
+            <div id="reports" class="stack"></div>
+          </section>
 
-      <div id="moderationPane" class="grid-2col">
-        <section class="surface-card col-pane">
+          <section class="surface-card col-pane">
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <span class="pane-icon-tile is-warn" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  </svg>
+                </span>
+                <h2>Проверка устройств (HWID)</h2>
+              </div>
+              <span id="alertCount" class="pill-count warn tabular">0</span>
+            </div>
+            <div id="alerts" class="stack"></div>
+          </section>
+        </div>
+
+        <section id="manualLinksSection" class="surface-card card mod-section">
           <div class="pane-head">
             <div class="pane-title-group">
               <span class="pane-icon-tile" aria-hidden="true">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/>
-                  <line x1="4" y1="22" x2="4" y2="15"/>
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+                  <circle cx="8.5" cy="7" r="4"/>
+                  <polyline points="17 11 19 13 23 9"/>
                 </svg>
               </span>
-              <h2>Открытые репорты</h2>
+              <h2>Заявки на привязку профиля Roblox</h2>
             </div>
-            <span id="repCount" class="pill-count tabular">0</span>
+            <span id="manualLinksPaneCount" class="pill-count tabular">0</span>
           </div>
-          <div id="reports" class="stack"></div>
+          <div id="manualLinksList" class="stack"></div>
         </section>
 
-        <section class="surface-card col-pane">
+        <section id="bansSection" class="surface-card card mod-section">
           <div class="pane-head">
             <div class="pane-title-group">
-              <span class="pane-icon-tile is-warn" aria-hidden="true">
+              <span class="pane-icon-tile is-danger" aria-hidden="true">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  <circle cx="12" cy="12" r="10"/>
+                  <line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>
                 </svg>
               </span>
-              <h2>Проверка устройств (HWID)</h2>
+              <h2>Активные блокировки</h2>
             </div>
-            <span id="alertCount" class="pill-count warn tabular">0</span>
+            <span id="banCount" class="pill-count danger tabular">0</span>
           </div>
-          <div id="alerts" class="stack"></div>
+          <div id="bans" class="stack"></div>
         </section>
       </div>
 
+      <!-- TAB 2: USERS -->
       <section id="usersPane" class="surface-card card hidden">
         <div class="pane-head users-head">
           <div class="row">
@@ -175,6 +210,47 @@
         </div>
       </section>
 
+      <!-- TAB 3: REGISTERED ACCOUNTS -->
+      <section id="accountsPane" class="surface-card card hidden">
+        <div class="pane-head users-head">
+          <div class="row">
+            <span class="pane-icon-tile" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="3"/>
+                <circle cx="9" cy="10" r="2.5"/>
+                <path d="M5.5 16.5c.8-2 2.2-2.5 3.5-2.5s2.7.5 3.5 2.5"/>
+                <line x1="15" y1="9" x2="18.5" y2="9"/>
+                <line x1="15" y1="13" x2="18.5" y2="13"/>
+              </svg>
+            </span>
+            <h2>Зарегистрированные аккаунты</h2>
+            <span id="accountsPageStats" class="pill-count tabular">0</span>
+          </div>
+          <div class="row">
+            <input id="accountsFilterInput" placeholder="Поиск по email, имени или Roblox..." />
+            <select id="accountsSortSelect">
+              <option value="last_login" selected>По последнему входу</option>
+              <option value="newest">Сначала новые</option>
+              <option value="oldest">Сначала старые</option>
+              <option value="linked_count">По числу привязок</option>
+              <option value="name">По имени</option>
+            </select>
+            <button id="btnAccountsFilter" type="button">Найти</button>
+          </div>
+        </div>
+
+        <div id="accountsList" class="accounts-grid"></div>
+
+        <div class="row between top-gap pagination-bar">
+          <span id="accountsPageInfo" class="muted tabular">Страница 1 из 1</span>
+          <div class="row">
+            <button id="btnAccountsPrev" class="sm" type="button">← Назад</button>
+            <button id="btnAccountsNext" class="sm" type="button">Вперёд →</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: ANNOUNCEMENTS -->
       <section id="announcementsPane" class="grid-2col hidden">
         <section class="surface-card col-pane">
           <div class="pane-head">
@@ -226,12 +302,16 @@
               <input id="annUrl" maxlength="256" placeholder="https://chatoverlay.online/..." />
             </div>
             <div class="ann-field">
-              <label class="sub-label" for="annFreq">Автопоказ каждые N сообщений (0 = только вручную)</label>
+              <label class="sub-label" for="annFreq">Автопоказ каждые N сообщений (0 = только вручную по кнопке)</label>
               <input id="annFreq" type="number" min="0" max="5000" value="45" />
             </div>
             <label class="sync-tags-check">
+              <input id="annManualOnly" type="checkbox" />
+              <span>Только вручную (установить 0 — не показывать автоматически)</span>
+            </label>
+            <label class="sync-tags-check">
               <input id="annSendNow" type="checkbox" />
-              <span>Отправить сейчас во все активные комнаты</span>
+              <span>Отправить сразу при создании во все активные комнаты</span>
             </label>
             <button type="submit" class="primary">Создать вставку</button>
           </div>
@@ -275,6 +355,14 @@
               </div>
             </div>
             <button id="btnModalToggleVerify" class="sm" type="button">Выдать галочку</button>
+          </div>
+
+          <div class="verify-note-block">
+            <label class="sub-label" for="modalVerifyNoteInput">Пояснение при наведении на галочку (необязательно)</label>
+            <div class="row">
+              <input id="modalVerifyNoteInput" maxlength="96" placeholder="Например: Владелец РУГВ (пусто = без подписи)" />
+              <button id="btnModalSaveVerifyNote" class="sm primary hidden" type="button">Сохранить</button>
+            </div>
           </div>
 
           <div class="badges-block">
@@ -347,6 +435,10 @@
                 <input id="modalTagsFollowColor" type="checkbox" />
                 <span>Применять цвет ника (с градиентом) к префиксу и суффиксу</span>
               </label>
+              <div class="prefix-presets-block">
+                <div class="sub-label">Подтянуть префикс из профилей</div>
+                <div id="modalPrefixPresets" class="chip-wrap"></div>
+              </div>
             </div>
           </div>
 
@@ -388,11 +480,95 @@
       </div>
 
       <section class="subcard top-gap">
+        <h3>Веб-кабинет (почта и связанные профили)</h3>
+        <div id="modalWebCabinetBox" class="stack"></div>
+      </section>
+
+      <section class="subcard top-gap">
         <h3>Подозрительные события и смены HWID</h3>
         <div id="modalAlertsList" class="stack"></div>
       </section>
     </div>
   </div>
+
+  <!-- REGISTERED WEB ACCOUNT MODAL (#accountModalBackdrop) -->
+  <div id="accountModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-dialog account-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="accModalTitle">
+      <div class="row between modal-header">
+        <div>
+          <h2 id="accModalTitle" class="modal-title">Аккаунт кабинета</h2>
+          <div id="accModalMeta" class="muted tabular"></div>
+        </div>
+        <button id="btnCloseAccountModal" type="button">Закрыть</button>
+      </div>
+
+      <div class="modal-grid">
+        <section class="subcard">
+          <div class="section-head">
+            <h3>Данные аккаунта</h3>
+            <span id="accModalAuthMethod" class="tag tag-mint">Google</span>
+          </div>
+          <div class="acc-meta-list tabular">
+            <div class="acc-meta-item">
+              <span class="muted">Email</span>
+              <strong id="accModalEmail">—</strong>
+            </div>
+            <div class="acc-meta-item">
+              <span class="muted">ID аккаунта</span>
+              <code id="accModalId" class="acc-code-id">—</code>
+            </div>
+            <div class="acc-meta-item">
+              <span class="muted">Регистрация</span>
+              <span id="accModalCreated">—</span>
+            </div>
+            <div class="acc-meta-item">
+              <span class="muted">Последний вход</span>
+              <span id="accModalLastLogin">—</span>
+            </div>
+          </div>
+
+          <div class="compact-block">
+            <label class="sub-label" for="accEditDisplayName">Отображаемое имя в кабинете</label>
+            <div class="row">
+              <input id="accEditDisplayName" maxlength="32" placeholder="Имя аккаунта" />
+              <button id="btnSaveAccount" class="primary" type="button">Сохранить</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="subcard">
+          <div class="section-head">
+            <h3>Привязанные профили Roblox</h3>
+            <span id="accModalLinkedCount" class="pill-count tabular">0</span>
+          </div>
+          <div id="accModalProfilesList" class="stack"></div>
+          <div class="acc-link-box top-gap">
+            <div class="sub-label">Привязать Roblox-профиль (без верификации)</div>
+            <div class="compact-tags-stack">
+              <select id="accLinkExistingSelect">
+                <option value="">Выбрать из существующих профилей (с префиксами)...</option>
+              </select>
+              <div class="tags-pair-grid">
+                <input id="accLinkRobloxId" placeholder="Roblox ID (напр. 847679495)" />
+                <input id="accLinkRobloxName" placeholder="Ник Roblox (если без ID)" />
+              </div>
+              <button id="btnAccLinkProfile" class="primary sm" type="button">Привязать к кабинету</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section class="subcard top-gap">
+        <div class="section-head">
+          <h3>История ручных заявок на привязку</h3>
+          <span id="accModalRequestsCount" class="section-hint">Последние 25</span>
+        </div>
+        <div id="accModalRequestsList" class="stack"></div>
+      </section>
+    </div>
+  </div>
+
+  <div id="adminToast" class="admin-toast hidden" role="status" aria-live="polite"></div>
 
   <script src="/admin/app.js"></script>
 </body>

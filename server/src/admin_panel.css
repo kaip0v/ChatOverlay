@@ -40,14 +40,25 @@
   flex-wrap: wrap;
 }
 
-.search-group {
+.toolbar-tabs {
   flex: 1;
-  min-width: 280px;
 }
 
-#userSearchInput { flex: 1; min-width: 220px; }
 #modalBanReasonInput { flex: 1; min-width: 180px; }
 #modalBadgeCustom { flex: 1; min-width: 170px; }
+#modalVerifyNoteInput { flex: 1; min-width: 180px; }
+#accountsFilterInput { min-width: 220px; }
+#accEditDisplayName { flex: 1; min-width: 180px; }
+
+.moderation-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.mod-section {
+  margin-bottom: 0;
+}
 
 .grid-2col {
   display: grid;
@@ -136,6 +147,12 @@
   color: #fde19a;
   background: rgba(245, 185, 66, 0.14);
   border-color: rgba(245, 185, 66, 0.34);
+}
+
+.pill-count.danger {
+  color: #ffb2b0;
+  background: rgba(242, 95, 92, 0.14);
+  border-color: rgba(242, 95, 92, 0.34);
 }
 
 .row {
@@ -680,42 +697,286 @@ input[type="color"] {
   width: 100%;
 }
 
-.ann-card.is-ad {
+.broadcast-card.kind-partner {
   border-color: rgba(57, 216, 176, 0.28);
   background: linear-gradient(135deg, rgba(20, 22, 30, 0.92) 0%, rgba(16, 28, 26, 0.88) 100%);
 }
 
-.ann-card.is-notice {
+.broadcast-card.kind-staff {
   border-color: rgba(242, 95, 92, 0.34);
   background: linear-gradient(135deg, rgba(26, 18, 24, 0.92) 0%, rgba(36, 16, 20, 0.88) 100%);
 }
 
-.ann-kind-pill {
+.broadcast-pill {
   font-size: 11px;
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 999px;
 }
 
-.ann-kind-pill.is-ad {
+.broadcast-pill.kind-partner {
   color: #39d8b0;
   background: rgba(57, 216, 176, 0.14);
 }
 
-.ann-kind-pill.is-notice {
+.broadcast-pill.kind-staff {
   color: #ff8e8b;
   background: rgba(242, 95, 92, 0.16);
 }
 
-.ann-title {
+.broadcast-title {
   font-weight: 600;
   font-size: 14px;
   color: var(--ink-heading);
   margin-top: 6px;
 }
 
-.ann-url {
+.broadcast-url {
   font-family: var(--font-mono);
   font-size: 11px;
   word-break: break-all;
+}
+
+.manual-admin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.manual-admin-phrase {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 18, 26, 0.85);
+  border: 1px solid var(--border-pill);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--ink-heading);
+  overflow-wrap: anywhere;
+}
+
+.manual-admin-actions {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.manual-admin-reject-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.manual-admin-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #7dd3fc;
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.manual-admin-link:hover {
+  background: rgba(56, 189, 248, 0.2);
+}
+
+/* Accounts tab & modal */
+.accounts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 520px) {
+  .accounts-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.account-card {
+  background: rgba(23, 22, 27, 0.78);
+  border: 1px solid var(--border-pill);
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition-property: border-color, background-color;
+  transition-duration: 140ms;
+}
+
+.account-card:hover {
+  border-color: var(--border-step-active);
+  background: rgba(28, 27, 36, 0.96);
+}
+
+.account-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.account-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-heading);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.account-card-email {
+  font-size: 12.5px;
+  color: var(--ink-body);
+  word-break: break-word;
+  margin-top: 2px;
+}
+
+.account-card-meta {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.account-linked-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.account-linked-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: #0b0a10;
+  border: 1px solid var(--border-chat);
+  font-size: 12px;
+}
+
+.account-linked-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.account-linked-name {
+  font-weight: 600;
+  color: var(--ink-heading);
+}
+
+.account-modal-dialog {
+  max-width: 900px;
+}
+
+.acc-meta-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.acc-meta-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: #0b0a10;
+  border: 1px solid var(--border-chat);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}
+
+.acc-code-id {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-body);
+  word-break: break-all;
+}
+
+/* Login status & toast */
+.login-status-banner {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(52, 211, 168, 0.12);
+  border: 1px solid rgba(52, 211, 168, 0.30);
+  color: var(--ink-telemetry);
+  font-size: 12.5px;
+}
+
+.login-status-banner.is-error {
+  background: rgba(242, 95, 92, 0.12);
+  border-color: rgba(242, 95, 92, 0.34);
+  color: #ffb2b0;
+}
+
+.admin-toast {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 160;
+  max-width: 380px;
+  padding: 11px 16px;
+  border-radius: 12px;
+  background: rgba(16, 18, 26, 0.96);
+  border: 1px solid rgba(57, 216, 176, 0.42);
+  color: var(--ink-telemetry);
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.72);
+}
+
+.admin-toast.is-error {
+  border-color: rgba(242, 95, 92, 0.55);
+  color: #ffb2b0;
+}
+
+.prefix-presets-block {
+  margin-top: 6px;
+}
+
+.prefix-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border-pill);
+  color: var(--ink-heading);
+  cursor: pointer;
+}
+
+.prefix-preset-chip:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(139, 92, 246, 0.55);
+}
+
+.acc-link-box {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-chat);
+}
+
+.create-roblox-dialog {
+  max-width: 680px;
+}
+
+.row.end {
+  justify-content: flex-end;
 }

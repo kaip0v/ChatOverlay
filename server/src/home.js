@@ -1,56 +1,8 @@
 (() => {
   'use strict';
 
-  let csrfToken = sessionStorage.getItem('co_csrf') || '';
-  let eventSource = null;
-  let refreshTimer = null;
-
-  const el = (id) => document.getElementById(id);
-  const statusEl = el('status');
-  const loginBox = el('loginBox');
-  const homeBody = el('homeBody');
-  const topNav = el('topNav');
-  const topLivePill = el('topLivePill');
-  const btnLogout = el('btnLogout');
-  const menuToggleBtn = el('menuToggleBtn');
-  const mobileMenuPanel = el('mobileMenuPanel');
-
-  function setStatus(msg, isError) {
-    statusEl.textContent = msg;
-    statusEl.classList.toggle('error', Boolean(isError));
-  }
-
-  function showAuthed(authed) {
-    loginBox.classList.toggle('hidden', authed);
-    homeBody.classList.toggle('hidden', !authed);
-    topNav.classList.toggle('hidden', !authed);
-    topLivePill.classList.toggle('hidden', !authed);
-    btnLogout.classList.toggle('hidden', !authed);
-    if (menuToggleBtn) menuToggleBtn.classList.toggle('hidden', !authed);
-    statusEl.classList.toggle('hidden', authed);
-    if (authed) {
-      connectEvents();
-      initPreviewReveals();
-    } else {
-      disconnectEvents();
-    }
-  }
-
-  async function api(path, opts = {}) {
-    const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-    if (opts.method && opts.method !== 'GET' && csrfToken) {
-      headers['X-CSRF-Token'] = csrfToken;
-    }
-    const res = await fetch(path, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
-    const data = await res.json().catch(() => ({}));
-    if ((res.status === 401 || res.status === 403) && path !== '/api/web/me' && path !== '/api/admin/session') {
-      showAuthed(false);
-    }
-    if (!res.ok) {
-      throw new Error(data.message || ('HTTP ' + res.status));
-    }
-    return data;
-  }
+  const CO = window.CO;
+  const el = CO.el;
 
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return '—';
@@ -58,187 +10,41 @@
     return mb >= 1 ? mb.toFixed(1) + ' МБ' : Math.round(bytes / 1024) + ' КБ';
   }
 
-  async function loadOverview() {
-    try {
-      const data = await api('/api/web/overview');
-      const inGame = data.in_game_online ?? 0;
-      const rooms = data.active_rooms ?? 0;
-      const total = data.total_online ?? 0;
-
-      el('liveInGameCount').textContent = String(inGame);
-      el('liveRoomsCount').textContent = String(rooms);
-      el('liveTotalOnline').textContent = String(total);
-      el('topOnlineCount').textContent = inGame + ' в игре';
-      if (el('previewServerCount')) {
-        el('previewServerCount').textContent = String(Math.max(1, inGame));
-      }
-
-      if (data.github_releases_url) {
-        el('btnGithubReleases').href = data.github_releases_url;
-      }
-      if (data.latest_release) {
-        const rel = data.latest_release;
-        const verStr = 'v' + rel.version;
-        const sizeStr = formatBytes(rel.size_bytes);
-        el('relVersion').textContent = verStr;
-        el('relSize').textContent = sizeStr;
-        el('relNotes').textContent = rel.notes ? ('· ' + rel.notes) : '';
-        if (el('footerReleaseMeta')) {
-          el('footerReleaseMeta').textContent = verStr + ' · ' + sizeStr + ' · Windows 10/11';
-        }
-        if (rel.download_url) {
-          el('btnDownloadExe').href = rel.download_url;
-          if (el('btnDownloadExeBottom')) {
-            el('btnDownloadExeBottom').href = rel.download_url;
-          }
-        }
-      }
-      setStatus('Подключено');
-    } catch (e) {
-      setStatus('Ошибка загрузки: ' + e.message, true);
-    }
-  }
-
-  function scheduleOverviewRefresh() {
-    if (refreshTimer) return;
-    refreshTimer = setTimeout(() => {
-      refreshTimer = null;
-      loadOverview();
-    }, 180);
-  }
-
-  function connectEvents() {
-    if (eventSource || typeof EventSource === 'undefined') return;
-    const es = new EventSource('/api/web/events');
-    eventSource = es;
-    es.addEventListener('web_update', (ev) => {
-      try {
-        const evt = JSON.parse(ev.data || '{}');
-        if (evt.type === 'presence_changed' || evt.type === 'rooms_changed') {
-          scheduleOverviewRefresh();
-        }
-      } catch (_) {}
-    });
-    es.onerror = () => {
-      if (homeBody.classList.contains('hidden')) disconnectEvents();
-    };
-  }
-
-  function disconnectEvents() {
-    if (refreshTimer) {
-      clearTimeout(refreshTimer);
-      refreshTimer = null;
-    }
-    if (eventSource) {
-      eventSource.close();
-      eventSource = null;
-    }
-  }
-
-  async function loginWithKey(rawKey) {
-    const key = String(rawKey || '').trim();
-    if (key.length < 32) {
-      setStatus('Файл не содержит корректного ключа доступа', true);
-      return;
-    }
-    try {
-      const data = await api('/api/admin/session', {
-        method: 'POST',
-        body: JSON.stringify({ admin_key: key })
-      });
-      csrfToken = data.csrf_token || '';
-      sessionStorage.setItem('co_csrf', csrfToken);
-      showAuthed(true);
-      await loadOverview();
-    } catch (e) {
-      setStatus('Ошибка входа: ' + e.message, true);
-    }
-  }
-
-  function handleKeyFile(file) {
-    if (!file) return;
-    if (file.size > 8192) {
-      setStatus('Файл ключа слишком большой', true);
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const firstLine = (String(reader.result || '').trim().split(/\r?\n/)[0] || '').trim();
-      if (el('keyFileInput')) el('keyFileInput').value = '';
-      loginWithKey(firstLine);
-    };
-    reader.readAsText(file);
-  }
-
-  async function logout() {
-    disconnectEvents();
-    try { await api('/api/web/auth/logout', { method: 'POST', body: '{}' }); } catch (_) {}
-    try { await api('/api/admin/logout', { method: 'POST', body: '{}' }); } catch (_) {}
-    csrfToken = '';
-    sessionStorage.removeItem('co_csrf');
-    showAuthed(false);
-    setStatus('Требуется вход');
-  }
-
-  /* ================= AUTHENTIC REAL OVERLAY PREVIEW ================= */
-  function mkSvg(tag, attrs) {
-    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
-    if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) {
-        node.setAttribute(k, String(v));
-      }
-    }
-    return node;
-  }
-
-  function createBadgeSvg(badgeId, sizePx) {
-    const sz = sizePx || 14;
-    const svg = mkSvg('svg', { viewBox: '0 0 28 28', width: sz, height: sz, class: 'badge-svg', 'aria-hidden': 'true' });
-    if (badgeId === 'verified') {
-      svg.appendChild(mkSvg('polygon', { points: '5.888,0 28,5.924 22.074,28 0,22.11', fill: '#0066FF' }));
-      svg.appendChild(mkSvg('polyline', {
-        points: '8.54,14.21 11.82,17.48 19.46,9.84',
-        fill: 'none', stroke: '#FFFFFF', 'stroke-width': '3.1',
-        'stroke-linecap': 'round', 'stroke-linejoin': 'round'
-      }));
-    } else if (badgeId === 'alpha_tester') {
-      svg.appendChild(mkSvg('polygon', { points: '14,1 27,14 14,27 1,14', fill: '#2ECC71' }));
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 4.5, fill: '#FFFFFF' }));
-    } else if (badgeId === 'developer') {
-      svg.appendChild(mkSvg('rect', { x: 1, y: 1, width: 26, height: 26, rx: 6, fill: '#8E44AD' }));
-      svg.appendChild(mkSvg('line', { x1: 7.5, y1: 20.5, x2: 19, y2: 9, stroke: '#FFFFFF', 'stroke-width': '3.2', 'stroke-linecap': 'round' }));
-      svg.appendChild(mkSvg('line', { x1: 15, y1: 6, x2: 22, y2: 13, stroke: '#FFFFFF', 'stroke-width': '4', 'stroke-linecap': 'round' }));
-    } else if (badgeId === 'bug_hunter') {
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 13, fill: '#F39C12' }));
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 6.5, fill: 'none', stroke: '#FFFFFF', 'stroke-width': '2.8' }));
-    } else if (badgeId === 'globe') {
-      svg.setAttribute('viewBox', '0 0 24 24');
-      svg.appendChild(mkSvg('circle', { cx: 12, cy: 12, r: 9.5, fill: 'none', stroke: '#8E97A8', 'stroke-width': '1.9' }));
-      svg.appendChild(mkSvg('ellipse', { cx: 12, cy: 12, rx: 4.3, ry: 9.5, fill: 'none', stroke: '#8E97A8', 'stroke-width': '1.6' }));
-      svg.appendChild(mkSvg('line', { x1: 2.5, y1: 12, x2: 21.5, y2: 12, stroke: '#8E97A8', 'stroke-width': '1.6' }));
-    }
-    return svg;
-  }
-
-  const PREVIEW_MESSAGES = {
-    general: [
-      { badge: 'developer', nick: 'Tester1', color: '#58B4FF', verified: true, globe: false, kind: 'normal', text: 'Всем привет! Проверяю чат поверх игры' },
-      { badge: 'alpha_tester', nick: 'Alex_RP', color: '#F472B6', verified: false, globe: false, kind: 'rp', text: '*достаёт ключи от Bayro и заводит двигатель*' },
-      { badge: 'developer', nick: 'Vega', color: '#7C8DFF', verified: false, globe: false, kind: 'ooc', mentioned: true, text: '// @Tester1 всё ровно работает' },
-      { badge: '', nick: 'kaip0v', color: '#39D8B0', verified: true, globe: true, kind: 'normal', text: 'сообщения с сайта помечаются серым глобусом' }
-    ],
-    dm: [
-      { badge: 'alpha_tester', nick: 'Alex_RP', color: '#F472B6', verified: false, globe: false, kind: 'normal', text: '[PM от] заходи на сервер, мы у северного портала' }
-    ]
-  };
-
+  let previewProfiles = [];
   let previewTab = 'general';
   let isPassive = false;
   let isSettings = false;
-  let selectedPreviewBadge = 'developer';
+
+  const FALLBACK_PROFILES = [
+    { username: 'Nikita_V', display_name: 'Nikita', role_color: null, verified: false, active_badge: null },
+    { username: 'Dasha_K', display_name: 'Dasha', role_color: null, verified: false, active_badge: null },
+    { username: 'Egor_M', display_name: 'Egor', role_color: null, verified: false, active_badge: null },
+    { username: 'Artem_S', display_name: 'Artem', role_color: null, verified: false, active_badge: null }
+  ];
+
+  const PREVIEW_SCRIPTS = {
+    general: [
+      { kind: 'normal', globe: false, offline: false, text: 'Всем привет! Кто сейчас пойдёт на центральную площадь?' },
+      { kind: 'rp', globe: false, offline: false, text: '*осматривается по сторонам и убирает рацию*' },
+      { kind: 'ooc', globe: false, offline: true, mentionedIdx: 0, text: '// я ненадолго отойду, скоро вернусь в игру' },
+      { kind: 'normal', globe: true, offline: false, text: 'удобно отвечать с телефона прямо через сайт' }
+    ],
+    dm: [
+      { kind: 'normal', globe: false, offline: false, text: '[ЛС] заходи на наш сервер, мы уже на месте' }
+    ]
+  };
+  const userPreviewLines = [];
+
+  function activePool() {
+    const out = [];
+    for (let i = 0; i < 4; i++) {
+      out.push(previewProfiles[i] || FALLBACK_PROFILES[i]);
+    }
+    return out;
+  }
 
   function appendTextWithMentions(parent, text) {
-    const parts = String(text || '').split(/(@[A-Za-z0-9_]+)/g);
+    const parts = String(text || '').split(/(@[A-Za-z0-9_А-Яа-яёЁ]+)/g);
     for (const part of parts) {
       if (part.startsWith('@') && part.length > 1) {
         const pill = document.createElement('span');
@@ -251,50 +57,99 @@
     }
   }
 
+  function appendPreviewIdentity(inline, p, opts) {
+    const o = opts || {};
+    if (o.globe) {
+      const gl = document.createElement('span');
+      gl.className = 'real-badge-inline';
+      gl.setAttribute('data-tip', 'Отправлено с браузера');
+      gl.appendChild(CO.createWebGlobeSvg(13));
+      inline.appendChild(gl);
+    }
+
+    const customPrefix = p.custom_prefix && p.custom_prefix.trim();
+    if (customPrefix) {
+      const pref = document.createElement('span');
+      pref.className = 'real-nick';
+      pref.textContent = customPrefix + ' ';
+      CO.applyNickColor(pref, p.custom_prefix_color || '#FFFFFF', customPrefix);
+      inline.appendChild(pref);
+    } else if (p.active_badge && p.active_badge !== 'verified') {
+      const bWrap = document.createElement('span');
+      bWrap.className = 'real-badge-inline';
+      bWrap.setAttribute('data-tip', 'Значок: ' + (CO.BADGE_LABELS[p.active_badge] || p.active_badge));
+      bWrap.appendChild(CO.createBadgeSvg(p.active_badge, 13));
+      inline.appendChild(bWrap);
+    }
+
+    const shown = (p.custom_nick && p.custom_nick.trim())
+      ? p.custom_nick.trim()
+      : (p.display_name || p.username || 'Player');
+    const nick = document.createElement('span');
+    nick.className = 'real-nick';
+    nick.textContent = shown;
+    CO.applyNickColor(nick, p.role_color, p.external_username || p.username || shown);
+    inline.appendChild(nick);
+
+    const customSuffix = p.custom_suffix && p.custom_suffix.trim();
+    if (customSuffix) {
+      const suf = document.createElement('span');
+      suf.className = 'real-nick';
+      suf.textContent = ' ' + customSuffix;
+      CO.applyNickColor(suf, p.custom_suffix_color || '#FFFFFF', customSuffix);
+      inline.appendChild(suf);
+    } else if (p.verified && !p.hide_verification) {
+      const v = document.createElement('span');
+      v.className = 'real-verified-inline';
+      v.setAttribute('data-tip', CO.verifiedTooltipText(p));
+      v.appendChild(CO.createBadgeSvg('verified', 13));
+      inline.appendChild(v);
+    }
+
+    return nick;
+  }
+
   function renderPreviewMessages() {
     const box = el('chatMessages');
     if (!box) return;
     while (box.firstChild) box.removeChild(box.firstChild);
 
-    const list = PREVIEW_MESSAGES[previewTab] || [];
-    for (const m of list) {
+    const pool = activePool();
+    const firstShown = (pool[0].custom_nick && pool[0].custom_nick.trim()) || pool[0].display_name || pool[0].username;
+    if (el('previewDmTab')) el('previewDmTab').textContent = '@' + firstShown;
+    if (el('chatTyping')) el('chatTyping').textContent = firstShown + ' печатает...';
+
+    const baseList = (PREVIEW_SCRIPTS[previewTab] || []).map((entry, idx) => ({
+      profile: pool[idx % pool.length],
+      kind: entry.kind,
+      globe: entry.globe,
+      offline: entry.offline,
+      mentioned: entry.mentionedIdx !== undefined,
+      text: entry.mentionedIdx !== undefined
+        ? ('@' + firstShown + ' ' + entry.text.replace(/^\/\/\s*/, '// '))
+        : entry.text
+    }));
+    const combined = previewTab === 'general' ? baseList.concat(userPreviewLines) : baseList;
+
+    for (const m of combined) {
       const row = document.createElement('div');
-      row.className = 'real-msg-line' + (m.mentioned ? ' is-mentioned' : '');
+      row.className = 'real-msg-line' + (m.mentioned ? ' is-mentioned' : '') + (m.offline ? ' is-offline' : '');
 
       const inline = document.createElement('div');
       inline.className = 'real-msg-inline';
 
-      if (m.globe) {
-        const gl = document.createElement('span');
-        gl.className = 'real-badge-inline';
-        gl.title = 'Отправлено с сайта';
-        gl.appendChild(createBadgeSvg('globe', 13));
-        inline.appendChild(gl);
+      if (m.offline) {
+        const off = document.createElement('span');
+        off.className = 'real-offline-icon';
+        off.appendChild(CO.createOfflineRingSvg(12));
+        inline.appendChild(off);
       }
 
-      if (m.badge) {
-        const b = document.createElement('span');
-        b.className = 'real-badge-inline';
-        b.appendChild(createBadgeSvg(m.badge, 13));
-        inline.appendChild(b);
-      }
-
-      const nick = document.createElement('span');
-      nick.className = 'real-nick';
-      nick.style.color = m.color || '#D6E7ED';
-      nick.textContent = m.nick;
-      inline.appendChild(nick);
-
-      if (m.verified) {
-        const v = document.createElement('span');
-        v.className = 'real-verified-inline';
-        v.appendChild(createBadgeSvg('verified', 13));
-        inline.appendChild(v);
-      }
+      const nickEl = appendPreviewIdentity(inline, m.profile, { globe: m.globe });
 
       const colon = document.createElement('span');
       colon.className = 'real-colon';
-      colon.style.color = m.color || '#D6E7ED';
+      colon.style.color = nickEl.style.color || '#d0d7e3';
       colon.textContent = ':';
       inline.appendChild(colon);
 
@@ -310,38 +165,49 @@
   }
 
   function renderPreviewSettingsProfile() {
+    const pool = activePool();
+    const p = pool[0];
+    if (el('previewSettingsRobloxId')) {
+      el('previewSettingsRobloxId').textContent = p.external_user_id ? ('Roblox ID: ' + p.external_user_id) : 'Профиль в игре';
+    }
     const line = el('previewSettingsProfileLine');
     if (line) {
       while (line.firstChild) line.removeChild(line.firstChild);
-      if (selectedPreviewBadge) {
-        const b = document.createElement('span');
-        b.className = 'real-badge-inline';
-        b.appendChild(createBadgeSvg(selectedPreviewBadge, 14));
-        line.appendChild(b);
-      }
-      const n = document.createElement('span');
-      n.style.color = '#39D8B0';
-      n.textContent = 'kaip0v';
-      line.appendChild(n);
-      const v = document.createElement('span');
-      v.className = 'real-verified-inline';
-      v.appendChild(createBadgeSvg('verified', 14));
-      line.appendChild(v);
+      appendPreviewIdentity(line, p);
+    }
+  }
+
+  function handleOverview(data) {
+    const inGame = data.in_game_online ?? 0;
+    const rooms = data.active_rooms ?? 0;
+    const total = data.total_online ?? 0;
+
+    if (el('liveInGameCount')) el('liveInGameCount').textContent = String(inGame);
+    if (el('liveRoomsCount')) el('liveRoomsCount').textContent = String(rooms);
+    if (el('liveTotalOnline')) el('liveTotalOnline').textContent = String(total);
+    if (el('previewServerCount')) el('previewServerCount').textContent = String(Math.max(1, inGame));
+
+    if (Array.isArray(data.preview_profiles) && data.preview_profiles.length > 0 && previewProfiles.length === 0) {
+      previewProfiles = data.preview_profiles;
+      renderPreviewMessages();
+      renderPreviewSettingsProfile();
     }
 
-    const picker = el('previewBadgePicker');
-    if (picker) {
-      while (picker.firstChild) picker.removeChild(picker.firstChild);
-      for (const bid of ['alpha_tester', 'developer', 'bug_hunter']) {
-        const tile = document.createElement('button');
-        tile.type = 'button';
-        tile.className = 'real-badge-tile' + (selectedPreviewBadge === bid ? ' is-selected' : '');
-        tile.appendChild(createBadgeSvg(bid, 16));
-        tile.addEventListener('click', () => {
-          selectedPreviewBadge = bid;
-          renderPreviewSettingsProfile();
-        });
-        picker.appendChild(tile);
+    if (data.github_releases_url && el('btnGithubReleases')) {
+      el('btnGithubReleases').href = data.github_releases_url;
+    }
+    if (data.latest_release) {
+      const rel = data.latest_release;
+      const verStr = 'v' + rel.version;
+      const sizeStr = formatBytes(rel.size_bytes);
+      if (el('relVersion')) el('relVersion').textContent = verStr;
+      if (el('relSize')) el('relSize').textContent = sizeStr;
+      if (el('footerReleaseMeta')) {
+        el('footerReleaseMeta').textContent = verStr + ' · ' + sizeStr + ' · Windows 10/11';
+      }
+      if (rel.download_url) {
+        if (el('btnDownloadExe')) el('btnDownloadExe').href = rel.download_url;
+        if (el('btnDownloadExeBottom')) el('btnDownloadExeBottom').href = rel.download_url;
       }
     }
   }
@@ -403,27 +269,29 @@
       } else if (val.startsWith('//') || val.startsWith('((')) {
         kind = 'ooc';
       }
-      PREVIEW_MESSAGES[previewTab].push({
-        badge: selectedPreviewBadge,
-        nick: 'kaip0v',
-        color: '#39D8B0',
-        verified: true,
+      const p = activePool()[0];
+      userPreviewLines.push({
+        profile: p,
         globe: true,
+        offline: false,
         kind,
         text: body
       });
       el('chatInput').value = '';
       el('previewCounter').textContent = '0';
+      if (previewTab !== 'general') {
+        previewTab = 'general';
+        document.querySelectorAll('.real-tab').forEach((t) => {
+          const active = t.dataset.tab === 'general';
+          t.classList.toggle('is-active', active);
+          t.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+      }
       renderPreviewMessages();
     });
   }
 
-  /* ================= REVEALS & PARALLAX ================= */
-  let revealsInited = false;
   function initPreviewReveals() {
-    if (revealsInited) return;
-    revealsInited = true;
-
     const prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const stepCards = document.querySelectorAll('.reveal-step');
     const downloadOrb = el('downloadOrb');
@@ -467,9 +335,9 @@
             const rect = previewFrame.getBoundingClientRect();
             const vh = window.innerHeight || 800;
             if (rect.bottom > 0 && rect.top < vh) {
-              const progress = (rect.top + rect.height * 0.5 - vh * 0.5) / vh;
-              const shift = Math.max(-36, Math.min(36, progress * -42));
-              previewBgWrap.style.transform = 'translate3d(0, ' + shift.toFixed(1) + 'px, 0)';
+              const offset = ((rect.top + rect.height * 0.5) - vh * 0.5) * 0.04;
+              const clamped = Math.max(-18, Math.min(18, offset));
+              previewBgWrap.style.transform = 'translate3d(0,' + clamped.toFixed(1) + 'px,0)';
             }
             ticking = false;
           });
@@ -479,64 +347,10 @@
     }
   }
 
-  /* ================= MOBILE MENU & ADMIN AUTH ================= */
-  if (menuToggleBtn && mobileMenuPanel) {
-    menuToggleBtn.addEventListener('click', () => {
-      const isHidden = mobileMenuPanel.classList.toggle('hidden');
-      menuToggleBtn.setAttribute('aria-expanded', isHidden ? 'false' : 'true');
-    });
-    mobileMenuPanel.querySelectorAll('a').forEach((link) => {
-      link.addEventListener('click', () => {
-        mobileMenuPanel.classList.add('hidden');
-        menuToggleBtn.setAttribute('aria-expanded', 'false');
-      });
-    });
-  }
-
-  async function init() {
-    renderPreviewMessages();
-    renderPreviewSettingsProfile();
-    try {
-      const me = await api('/api/web/me');
-      if (me.authenticated || me.admin_preview) {
-        if (me.csrf_token || me.admin_csrf_token) {
-          csrfToken = me.csrf_token || me.admin_csrf_token;
-          sessionStorage.setItem('co_csrf', csrfToken);
-        }
-        showAuthed(true);
-        await loadOverview();
-        return;
-      }
-    } catch (_) {}
-    showAuthed(false);
-    setStatus('Требуется вход');
-  }
-
-  const dropZone = el('keyDropZone');
-  const fileInput = el('keyFileInput');
-  dropZone.addEventListener('click', () => fileInput.click());
-  dropZone.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      fileInput.click();
-    }
+  renderPreviewMessages();
+  renderPreviewSettingsProfile();
+  initPreviewReveals();
+  CO.boot({
+    onOverview: handleOverview
   });
-  fileInput.addEventListener('change', (e) => {
-    if (e.target.files && e.target.files[0]) handleKeyFile(e.target.files[0]);
-  });
-  dropZone.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    dropZone.classList.add('dragover');
-  });
-  dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
-  dropZone.addEventListener('drop', (e) => {
-    e.preventDefault();
-    dropZone.classList.remove('dragover');
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
-      handleKeyFile(e.dataTransfer.files[0]);
-    }
-  });
-
-  btnLogout.addEventListener('click', logout);
-  init();
 })();

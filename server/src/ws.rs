@@ -513,7 +513,10 @@ async fn handle_socket(
                     }
                 }
             }
-            ClientPacket::SubscribeRoom { room_id } => {
+            ClientPacket::SubscribeRoom {
+                room_id,
+                is_private,
+            } => {
                 let Some(ref id) = identity else {
                     let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
                     continue;
@@ -547,9 +550,9 @@ async fn handle_socket(
                     } else {
                         Vec::new()
                     };
-                    let (mut rx, recent, count, member_ids, just_joined) = state
+                    let (mut rx, recent, count, member_ids, just_joined, visible_on_site) = state
                         .hub
-                        .subscribe(&hub_key, id.conn_id, &id.user_id, initial_history)
+                        .subscribe(&hub_key, id.conn_id, &id.user_id, initial_history, is_private)
                         .await;
                     let fwd_tx = out_tx.clone();
                     let rid = room_id.clone();
@@ -569,7 +572,7 @@ async fn handle_socket(
                         }
                     });
                     room_tasks.insert(room_id.clone(), (hub_key.clone(), handle));
-                    (recent, Some((count, member_ids, just_joined)))
+                    (recent, Some((count, member_ids, just_joined, visible_on_site)))
                 } else {
                     (Vec::new(), None)
                 };
@@ -591,7 +594,15 @@ async fn handle_socket(
                 )
                 .await;
 
-                if let Some((count, member_ids, just_joined)) = online_info {
+                if let Some((count, member_ids, just_joined, visible_on_site)) = online_info {
+                    let _ = send_packet(
+                        &out_tx,
+                        &ServerPacket::RoomVisibilityState {
+                            room_id: room_id.clone(),
+                            visible_on_site,
+                        },
+                    )
+                    .await;
                     let _ = send_packet(
                         &out_tx,
                         &ServerPacket::RoomMembers {
@@ -690,6 +701,43 @@ async fn handle_socket(
                     }
                 }
                 let _ = send_packet(&out_tx, &ServerPacket::Unsubscribed { room_id }).await;
+            }
+            ClientPacket::SetRoomVisibility {
+                room_id,
+                visible_on_site,
+            } => {
+                let Some(ref id) = identity else {
+                    let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
+                    continue;
+                };
+                if !validate_room_id(&room_id) || !room_tasks.contains_key(&room_id) {
+                    continue;
+                }
+                let is_verified = fetch_user_summary_with_admin(&state.pool, &state.config, &id.user_id, None)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(u, _)| u.verified)
+                    .unwrap_or(false);
+                if !is_verified {
+                    let _ = send_error(
+                        &out_tx,
+                        "forbidden",
+                        "Управление видимостью сервера доступно только верифицированным пользователям",
+                    )
+                    .await;
+                    continue;
+                }
+                let hub_key = scoped_room_key(&id.version_tag, &room_id);
+                if state.hub.set_room_site_visibility(&hub_key, visible_on_site).await {
+                    if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomVisibilityState {
+                        room_id,
+                        visible_on_site,
+                    }) {
+                        state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                    }
+                    state.emit_admin_event(AdminLiveEvent::RoomsChanged);
+                }
             }
             ClientPacket::SendMessage {
                 room_id,

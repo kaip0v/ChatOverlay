@@ -10,9 +10,11 @@ pub struct GameSessionState {
     pub game_user_id: Option<String>,
     pub game_username: Option<String>,
     pub game_display_name: Option<String>,
+    pub is_private_or_teleported: bool,
     active_network_clients: u32,
     seen_network_client_lifecycle: bool,
     teleported_pending_cleanup: bool,
+    pending_teleport: bool,
     last_join_uptime_ms: Option<i64>,
 }
 
@@ -325,6 +327,8 @@ fn clear_active_room(state: &mut GameSessionState) -> bool {
     let was_active = state.place_id.is_some() || state.job_id.is_some();
     state.place_id = None;
     state.job_id = None;
+    state.is_private_or_teleported = false;
+    state.pending_teleport = false;
     was_active
 }
 
@@ -336,8 +340,22 @@ pub fn parse_log_line(line: &str, state: &mut GameSessionState) -> bool {
         state.seen_network_client_lifecycle = true;
         state.active_network_clients = state.active_network_clients.saturating_add(1);
     }
+    if line.contains("launchUGCGameInternal") {
+        state.pending_teleport = false;
+    }
     if line.contains("SessionTransitionFSM] Teleported.") {
         state.teleported_pending_cleanup = true;
+        state.pending_teleport = true;
+    }
+    if line.contains("UgcExperienceController: doTeleport:")
+        || line.contains("\"IsTeleport\":true")
+        || line.contains("\"IsTeleport\"%3atrue")
+        || line.contains("privateServerLinkCode")
+        || line.contains("RequestPrivateGame")
+        || line.contains("ReservedServerAccessCode")
+        || line.contains("VipServerId")
+    {
+        state.pending_teleport = true;
     }
 
     // Example: "! Joining game '12345678-1234-1234-1234-1234567890ab' place 123456789 at 1.2.3.4"
@@ -346,7 +364,11 @@ pub fn parse_log_line(line: &str, state: &mut GameSessionState) -> bool {
             let job = job.trim();
             if !job.is_empty() && state.job_id.as_deref() != Some(job) {
                 state.job_id = Some(job.to_string());
+                state.is_private_or_teleported = state.pending_teleport;
+                state.pending_teleport = false;
                 changed = true;
+            } else if !job.is_empty() {
+                state.pending_teleport = false;
             }
             if let Some(after_place) = rest.split("place ").nth(1) {
                 let place: String = after_place
@@ -579,5 +601,30 @@ mod tests {
             &mut st,
         );
         assert_eq!(st.game_username.as_deref(), Some("kaip0v"));
+    }
+
+    #[test]
+    fn detects_teleported_custom_servers_without_false_positive_on_creator_warning() {
+        let mut st = GameSessionState::default();
+        parse_log_line("2026-12-14T19:03:05Z [FLog::SingleSurfaceApp] launchUGCGameInternal", &mut st);
+        parse_log_line("2026-12-14T19:03:06Z [FLog::Output] ! Joining game 'public-job' place 891852901 at 10.30.3.76", &mut st);
+        assert!(!st.is_private_or_teleported);
+
+        // Creator script warning occurs on public servers too and must NOT flag room as private
+        parse_log_line("Warning [FLog::CreatorWarning] Warning: PrivateServerId cannot be checked on the client, please check on the server.", &mut st);
+        assert!(!st.is_private_or_teleported);
+
+        // Teleport / custom server hop from inside public server -> marks new room as private/teleported
+        parse_log_line("2026-12-14T19:18:44Z [FLog::UgcExperienceController] UgcExperienceController: doTeleport: joinScriptUrl https://assetgame.roblox.com/Game/Join.ashx?ticket={\"GameId\":\"7e2e5b3f\",\"IsTeleport\":true,\"JoinTypeId\":4}", &mut st);
+        parse_log_line("2026-12-14T19:18:44Z [FLog::SessionTransitionFSM] Teleported.", &mut st);
+        parse_log_line("2026-12-14T19:18:44Z [FLog::Output] ! Joining game '7e2e5b3f-346e-43e0-b2d0-0ddcedd340cf' place 891852901 at 3.127.135.17", &mut st);
+        assert!(st.is_private_or_teleported);
+
+        // Leaving resets back to false on next normal app launch
+        parse_log_line("2026-12-14T19:20:00Z [FLog::SingleSurfaceApp] leaveUGCGameInternal", &mut st);
+        assert!(!st.is_private_or_teleported);
+        parse_log_line("2026-12-14T19:20:05Z [FLog::SingleSurfaceApp] launchUGCGameInternal", &mut st);
+        parse_log_line("2026-12-14T19:20:06Z [FLog::Output] ! Joining game 'public-job-2' place 891852901 at 10.30.3.76", &mut st);
+        assert!(!st.is_private_or_teleported);
     }
 }

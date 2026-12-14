@@ -144,12 +144,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = TcpListener::bind(&bind_addr).await?;
     tracing::info!(addr = %bind_addr, "ChatOverlay server listening");
-    axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    );
+    tokio::select! {
+        res = server => {
+            res?;
+        }
+        _ = shutdown_signal() => {}
+    }
 
     state.flush_message_logs().await;
     Ok(())

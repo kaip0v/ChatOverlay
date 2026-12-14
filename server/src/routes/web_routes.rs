@@ -3,21 +3,21 @@ use super::admin_routes::{
     parse_scoped_key, static_asset, SessionMessagesQuery,
 };
 use crate::auth::{
-    constant_time_eq, extract_cookie, hash_client_ip, hash_password, issue_oauth_state_token,
-    issue_web_session_token, verify_admin_session_token, verify_oauth_state_token,
-    verify_password, verify_web_session_token, AuthUser, OAUTH_STATE_COOKIE_NAME,
-    WEB_COOKIE_NAME, ADMIN_COOKIE_NAME, WebOrAdminViewer, WebUser,
+    constant_time_eq, extract_cookie, hash_client_ip, issue_manual_phrase_token,
+    issue_oauth_state_token, issue_web_session_token, verify_admin_session_token,
+    verify_manual_phrase_token, verify_oauth_state_token, verify_web_session_token, AuthUser,
+    ADMIN_COOKIE_NAME, OAUTH_STATE_COOKIE_NAME, WEB_COOKIE_NAME, WebUser,
 };
 use crate::db::{
-    authenticate_email_web_account, bind_roblox_profile_to_web_account, check_global_ban,
-    consume_overlay_to_web_ticket, create_bio_challenge, create_email_web_account,
-    create_overlay_to_web_ticket, create_web_to_overlay_code, fetch_web_admin_sender,
-    get_bio_challenge, get_linked_profile_for_web_send, get_web_account_by_id,
-    list_web_account_profiles, mark_bio_challenge_consumed, peek_overlay_to_web_ticket,
+    cancel_user_manual_link_request, check_global_ban, consume_overlay_to_web_ticket,
+    create_manual_link_request, create_overlay_to_web_ticket, create_web_to_overlay_code,
+    fetch_public_user_summaries, get_linked_profile_for_web_send, get_web_account_by_id,
+    list_user_manual_link_requests, list_web_account_profiles, peek_overlay_to_web_ticket,
     redeem_web_to_overlay_code, unlink_web_account_profile, upsert_google_web_account,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState};
+use crate::ws::broadcast_user_profile_refresh;
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -26,6 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chatoverlay_shared::sanitize_display_name;
 use rand::rngs::OsRng;
+use rand::seq::SliceRandom;
 use rand::Rng;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -35,35 +36,36 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
-const BIO_WORDS: &[&str] = &[
-    "apple", "basket", "beach", "bench", "berry", "bird", "boat", "bread", "brick", "bridge",
-    "brook", "cabin", "candle", "cedar", "chair", "chalk", "cloud", "clover", "comet", "coral",
-    "creek", "crown", "dawn", "door", "feather", "field", "flame", "flute", "forest", "frost",
-    "garden", "gate", "glass", "grass", "harbor", "hill", "honey", "island", "jade", "kettle",
-    "lake", "lamp", "lantern", "leaf", "lemon", "maple", "meadow", "melon",
-];
-
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 fn sha256_hex(input: &str) -> String {
     hex::encode(Sha256::digest(input.as_bytes()))
 }
 
-fn generate_bio_phrase() -> String {
-    let mut rng = OsRng;
-    let mut chosen = Vec::with_capacity(6);
-    for _ in 0..6 {
-        let idx = rng.gen_range(0..BIO_WORDS.len());
-        chosen.push(BIO_WORDS[idx]);
+fn base64url_nopad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4 + 2) / 3);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3f] as char);
+        }
     }
-    chosen.join(" ")
+    out
 }
 
 fn generate_link_code() -> String {
     let mut rng = OsRng;
-    let mut raw = String::with_capacity(9);
-    for i in 0..8 {
-        if i == 4 {
+    let mut raw = String::with_capacity(7);
+    for i in 0..6 {
+        if i == 3 {
             raw.push('-');
         }
         let idx = rng.gen_range(0..CODE_ALPHABET.len());
@@ -102,20 +104,6 @@ fn build_web_session_cookie(jwt: &str, https: bool) -> String {
     } else {
         format!("{WEB_COOKIE_NAME}={jwt}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800")
     }
-}
-
-fn normalize_email(raw: &str) -> Result<String, AppError> {
-    let email = raw.trim().to_ascii_lowercase();
-    if email.len() < 5 || email.len() > 120 || email.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(AppError::BadRequest("Введите корректный email".to_string()));
-    }
-    let Some((local, domain)) = email.split_once('@') else {
-        return Err(AppError::BadRequest("Введите корректный email".to_string()));
-    };
-    if local.is_empty() || domain.len() < 3 || !domain.contains('.') || domain.starts_with('.') || domain.ends_with('.') {
-        return Err(AppError::BadRequest("Введите корректный email".to_string()));
-    }
-    Ok(email)
 }
 
 fn sanitize_next_path(raw: Option<&str>) -> String {
@@ -166,12 +154,10 @@ pub async fn web_me_handler(
 
     let mut admin_preview = false;
     let mut admin_csrf_token = None;
-    let mut admin_web_sender = None;
     if let Some(admin_tok) = extract_cookie(&headers, ADMIN_COOKIE_NAME) {
         if let Some(claims) = verify_admin_session_token(&admin_tok, &state.config.jwt_secret) {
             admin_preview = true;
             admin_csrf_token = Some(claims.csrf);
-            admin_web_sender = fetch_web_admin_sender(&state.pool, &state.config).await.ok();
         }
     }
 
@@ -189,7 +175,6 @@ pub async fn web_me_handler(
                     "profiles": profiles,
                     "admin_preview": admin_preview,
                     "admin_csrf_token": admin_csrf_token,
-                    "admin_web_sender": admin_web_sender,
                 }))
                 .into_response();
                 resp.headers_mut()
@@ -204,7 +189,6 @@ pub async fn web_me_handler(
         "google_enabled": google_enabled,
         "admin_preview": admin_preview,
         "admin_csrf_token": admin_csrf_token,
-        "admin_web_sender": admin_web_sender,
     }))
     .into_response();
     resp.headers_mut()
@@ -212,109 +196,28 @@ pub async fn web_me_handler(
     resp
 }
 
-#[derive(Deserialize)]
-pub struct WebRegisterRequest {
-    pub email: String,
-    pub password: String,
-    pub display_name: Option<String>,
+pub async fn web_register_handler() -> Result<Response, AppError> {
+    Err(AppError::Forbidden(
+        "Регистрация по почте отключена — используйте «Войти через Google»".to_string(),
+    ))
 }
 
-pub async fn web_register_handler(
-    State(state): State<AppState>,
+pub async fn web_login_handler() -> Result<Response, AppError> {
+    Err(AppError::Forbidden(
+        "Вход по почте и паролю отключён — используйте «Войти через Google»".to_string(),
+    ))
+}
+
+pub async fn web_logout_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(req): Json<WebRegisterRequest>,
-) -> Result<Response, AppError> {
-    let ip_key = hash_client_ip(&headers, peer, &state.config.ip_hash_salt);
-    if state.auth_limiter.check(&format!("web_reg:{ip_key}")).await.is_err() {
-        return Err(AppError::TooManyRequests(
-            "Слишком много попыток регистрации. Подождите несколько минут.".to_string(),
-        ));
-    }
-
-    let email = normalize_email(&req.email)?;
-    if req.password.len() < 8 || req.password.len() > 128 {
-        return Err(AppError::BadRequest(
-            "Пароль должен содержать от 8 до 128 символов".to_string(),
-        ));
-    }
-    let default_name = email.split('@').next().unwrap_or("Player");
-    let display_name = req
-        .display_name
-        .as_deref()
-        .and_then(sanitize_display_name)
-        .unwrap_or_else(|| {
-            sanitize_display_name(default_name).unwrap_or_else(|| "Player".to_string())
-        });
-
-    let pw_hash = hash_password(&req.password)?;
-    let account = create_email_web_account(&state.pool, &email, &pw_hash, &display_name).await?;
-    let (jwt, csrf) = issue_web_session_token(&account.id, &state.config.jwt_secret)?;
-    let cookie = build_web_session_cookie(&jwt, is_https_request(peer, &headers));
-
-    let mut resp = Json(serde_json::json!({
-        "ok": true,
-        "csrf_token": csrf,
-        "account": account,
-    }))
-    .into_response();
-    resp.headers_mut()
-        .insert(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
-}
-
-#[derive(Deserialize)]
-pub struct WebLoginRequest {
-    pub email: String,
-    pub password: String,
-}
-
-pub async fn web_login_handler(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(req): Json<WebLoginRequest>,
-) -> Result<Response, AppError> {
-    let ip_key = hash_client_ip(&headers, peer, &state.config.ip_hash_salt);
-    if state.auth_limiter.check(&format!("web_login:{ip_key}")).await.is_err() {
-        return Err(AppError::TooManyRequests(
-            "Слишком много попыток входа. Попробуйте через 5 минут.".to_string(),
-        ));
-    }
-
-    let email = normalize_email(&req.email)?;
-    let (account, pw_hash) = authenticate_email_web_account(&state.pool, &email)
-        .await?
-        .ok_or_else(|| AppError::Unauthorized("Неверная почта или пароль".to_string()))?;
-
-    if !verify_password(&req.password, &pw_hash)? {
-        return Err(AppError::Unauthorized(
-            "Неверная почта или пароль".to_string(),
-        ));
-    }
-
-    let (jwt, csrf) = issue_web_session_token(&account.id, &state.config.jwt_secret)?;
-    let cookie = build_web_session_cookie(&jwt, is_https_request(peer, &headers));
-    let profiles = list_web_account_profiles(&state.pool, &state.config, &account.id).await?;
-
-    let mut resp = Json(serde_json::json!({
-        "ok": true,
-        "csrf_token": csrf,
-        "account": account,
-        "profiles": profiles,
-    }))
-    .into_response();
-    resp.headers_mut()
-        .insert(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
-}
-
-pub async fn web_logout_handler() -> Response {
-    let cookie = format!("{WEB_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+) -> Response {
+    let https = is_https_request(peer, &headers);
+    let cookie = if https {
+        format!("{WEB_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0")
+    } else {
+        format!("{WEB_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+    };
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     resp.headers_mut()
         .insert(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
@@ -343,22 +246,26 @@ pub async fn google_oauth_start(
     }
 
     let nonce = crate::auth::generate_refresh_token();
+    let code_verifier = crate::auth::generate_refresh_token();
+    let code_challenge = base64url_nopad(&Sha256::digest(code_verifier.as_bytes()));
     let Ok(state_jwt) = issue_oauth_state_token(&nonce, &next, &state.config.jwt_secret) else {
         return (StatusCode::FOUND, [(LOCATION, "/cabinet?auth_error=oauth_state")]).into_response();
     };
     let redirect_uri = format!("{}/api/web/auth/google/callback", state.config.public_base_url);
     let auth_url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email%20profile&state={}&prompt=select_account",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email%20profile&state={}&code_challenge={}&code_challenge_method=S256&prompt=select_account",
         url_encode(client_id),
         url_encode(&redirect_uri),
-        url_encode(&state_jwt)
+        url_encode(&state_jwt),
+        url_encode(&code_challenge)
     );
 
     let https = is_https_request(peer, &headers);
+    let state_cookie_val = format!("{nonce}.{code_verifier}");
     let state_cookie = if https {
-        format!("{OAUTH_STATE_COOKIE_NAME}={nonce}; HttpOnly; Secure; SameSite=Lax; Path=/api/web/auth/google; Max-Age=600")
+        format!("{OAUTH_STATE_COOKIE_NAME}={state_cookie_val}; HttpOnly; Secure; SameSite=Lax; Path=/api/web/auth/google; Max-Age=600")
     } else {
-        format!("{OAUTH_STATE_COOKIE_NAME}={nonce}; HttpOnly; SameSite=Lax; Path=/api/web/auth/google; Max-Age=600")
+        format!("{OAUTH_STATE_COOKIE_NAME}={state_cookie_val}; HttpOnly; SameSite=Lax; Path=/api/web/auth/google; Max-Age=600")
     };
 
     let mut resp = (StatusCode::FOUND, [(LOCATION, auth_url)]).into_response();
@@ -393,7 +300,12 @@ pub async fn google_oauth_callback(
     headers: HeaderMap,
     Query(query): Query<GoogleCallbackQuery>,
 ) -> Response {
-    let clear_oauth_cookie = format!("{OAUTH_STATE_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/api/web/auth/google; Max-Age=0");
+    let https = is_https_request(peer, &headers);
+    let clear_oauth_cookie = if https {
+        format!("{OAUTH_STATE_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/api/web/auth/google; Max-Age=0")
+    } else {
+        format!("{OAUTH_STATE_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/api/web/auth/google; Max-Age=0")
+    };
     let redirect_err = |next: &str, code: &str, clr: &str| -> Response {
         let mut resp = (StatusCode::FOUND, [(LOCATION, format!("{next}?auth_error={code}"))]).into_response();
         resp.headers_mut()
@@ -411,10 +323,13 @@ pub async fn google_oauth_callback(
         return redirect_err("/cabinet", "invalid_state", &clear_oauth_cookie);
     };
     let next = sanitize_next_path(Some(&claims.next));
-    let Some(cookie_nonce) = extract_cookie(&headers, OAUTH_STATE_COOKIE_NAME) else {
+    let Some(cookie_state) = extract_cookie(&headers, OAUTH_STATE_COOKIE_NAME) else {
         return redirect_err(&next, "missing_nonce", &clear_oauth_cookie);
     };
-    if !constant_time_eq(&cookie_nonce, &claims.nonce) {
+    let Some((cookie_nonce, code_verifier)) = cookie_state.split_once('.') else {
+        return redirect_err(&next, "nonce_mismatch", &clear_oauth_cookie);
+    };
+    if code_verifier.len() < 43 || !constant_time_eq(cookie_nonce, &claims.nonce) {
         return redirect_err(&next, "nonce_mismatch", &clear_oauth_cookie);
     }
     let Some(code) = query.code.as_deref() else {
@@ -442,6 +357,7 @@ pub async fn google_oauth_callback(
             ("client_id", client_id),
             ("client_secret", client_secret),
             ("redirect_uri", redirect_uri.as_str()),
+            ("code_verifier", code_verifier),
             ("grant_type", "authorization_code"),
         ])
         .send()
@@ -500,6 +416,10 @@ pub async fn google_oauth_callback(
         return redirect_err(&next, "db_error", &clear_oauth_cookie);
     };
 
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(account.id.clone()),
+    });
+
     let Ok((jwt, _)) = issue_web_session_token(&account.id, &state.config.jwt_secret) else {
         return redirect_err(&next, "jwt_error", &clear_oauth_cookie);
     };
@@ -525,223 +445,16 @@ fn url_encode(raw: &str) -> String {
     out
 }
 
-#[derive(Deserialize)]
-struct RobloxUserLookupResp {
-    id: u64,
-    name: String,
-    #[serde(rename = "displayName")]
-    display_name: Option<String>,
-    description: Option<String>,
+pub async fn bio_link_start_handler() -> Result<Json<serde_json::Value>, AppError> {
+    Err(AppError::BadRequest(
+        "Привязка без запуска оверлея временно отключена: используйте кнопку или код в настройках ChatOverlay".to_string(),
+    ))
 }
 
-#[derive(Deserialize)]
-struct RobloxUsernameSearchEntry {
-    id: u64,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct RobloxUsernameSearchResp {
-    data: Vec<RobloxUsernameSearchEntry>,
-}
-
-async fn fetch_roblox_profile_by_input(raw_input: &str) -> Result<RobloxUserLookupResp, AppError> {
-    let trimmed = raw_input.trim().trim_start_matches('@');
-    if trimmed.is_empty() || trimmed.len() > 36 {
-        return Err(AppError::BadRequest(
-            "Укажите корректный никнейм или User ID Roblox".to_string(),
-        ));
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("ChatOverlay/0.1 (+https://chatoverlay.online)")
-        .build()
-        .map_err(|e| AppError::Internal(format!("HTTP client init failed: {e}")))?;
-
-    let target_id: u64 = if trimmed.chars().all(|c| c.is_ascii_digit()) {
-        trimmed
-            .parse::<u64>()
-            .map_err(|_| AppError::BadRequest("Некорректный Roblox User ID".to_string()))?
-    } else {
-        if !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return Err(AppError::BadRequest(
-                "Ник Roblox может содержать только латинские буквы, цифры и '_'".to_string(),
-            ));
-        }
-        let resp = client
-            .post("https://users.roblox.com/v1/usernames/users")
-            .json(&serde_json::json!({
-                "usernames": [trimmed],
-                "excludeBannedUsers": false,
-            }))
-            .send()
-            .await
-            .map_err(|_| {
-                AppError::Internal("Не удалось связаться с Roblox API".to_string())
-            })?;
-        if !resp.status().is_success() {
-            return Err(AppError::Internal(
-                "Roblox API временно недоступен, попробуйте позже".to_string(),
-            ));
-        }
-        let parsed: RobloxUsernameSearchResp = resp.json().await.map_err(|_| {
-            AppError::Internal("Не удалось разобрать ответ Roblox API".to_string())
-        })?;
-        let first = parsed
-            .data
-            .into_iter()
-            .find(|u| u.name.eq_ignore_ascii_case(trimmed))
-            .ok_or_else(|| AppError::NotFound("Пользователь с таким ником в Roblox не найден".to_string()))?;
-        first.id
-    };
-
-    let detail_url = format!("https://users.roblox.com/v1/users/{target_id}");
-    let detail_resp = client.get(&detail_url).send().await.map_err(|_| {
-        AppError::Internal("Не удалось получить профиль Roblox".to_string())
-    })?;
-    if detail_resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(AppError::NotFound("Профиль Roblox не найден".to_string()));
-    }
-    if !detail_resp.status().is_success() {
-        return Err(AppError::Internal(
-            "Roblox API временно ограничил запросы — попробуйте через пару секунд".to_string(),
-        ));
-    }
-    let profile: RobloxUserLookupResp = detail_resp.json().await.map_err(|_| {
-        AppError::Internal("Некорректный ответ профиля Roblox".to_string())
-    })?;
-    Ok(profile)
-}
-
-#[derive(Deserialize)]
-pub struct BioStartRequest {
-    pub roblox_input: String,
-}
-
-pub async fn bio_link_start_handler(
-    State(state): State<AppState>,
-    web: WebUser,
-    Json(req): Json<BioStartRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    if state
-        .auth_limiter
-        .check(&format!("bio_start:{}", web.account_id))
-        .await
-        .is_err()
-    {
-        return Err(AppError::TooManyRequests(
-            "Слишком много запросов проверки. Подождите пару минут.".to_string(),
-        ));
-    }
-
-    let profile = fetch_roblox_profile_by_input(&req.roblox_input).await?;
-    let rbx_id = profile.id.to_string();
-    let phrase = generate_bio_phrase();
-    let challenge = create_bio_challenge(
-        &state.pool,
-        &web.account_id,
-        &rbx_id,
-        &profile.name,
-        &phrase,
-        15 * 60 * 1000,
-    )
-    .await?;
-
-    Ok(Json(serde_json::json!({
-        "challenge_id": challenge.id,
-        "roblox_user_id": rbx_id,
-        "roblox_username": profile.name,
-        "roblox_display_name": profile.display_name.unwrap_or(challenge.roblox_username),
-        "phrase": challenge.phrase,
-        "expires_at": challenge.expires_at,
-    })))
-}
-
-#[derive(Deserialize)]
-pub struct BioVerifyRequest {
-    pub challenge_id: String,
-}
-
-fn description_contains_phrase(description: &str, phrase: &str) -> bool {
-    let norm_desc: String = description
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    let norm_phrase: String = phrase
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    !norm_phrase.is_empty() && norm_desc.contains(&norm_phrase)
-}
-
-pub async fn bio_link_verify_handler(
-    State(state): State<AppState>,
-    web: WebUser,
-    Json(req): Json<BioVerifyRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    if state
-        .auth_limiter
-        .check(&format!("bio_verify:{}", web.account_id))
-        .await
-        .is_err()
-    {
-        return Err(AppError::TooManyRequests(
-            "Слишком много попыток проверки описания. Подождите минуту.".to_string(),
-        ));
-    }
-
-    let challenge = get_bio_challenge(&state.pool, &web.account_id, req.challenge_id.trim())
-        .await?
-        .ok_or_else(|| AppError::NotFound("Запрос проверки не найден".to_string()))?;
-    if challenge.consumed || challenge.expires_at < chrono::Utc::now().timestamp_millis() {
-        return Err(AppError::BadRequest(
-            "Срок действия фразы истёк — сгенерируйте новую".to_string(),
-        ));
-    }
-
-    let profile = fetch_roblox_profile_by_input(&challenge.roblox_user_id).await?;
-    let desc = profile.description.as_deref().unwrap_or("");
-    if !description_contains_phrase(desc, &challenge.phrase) {
-        return Err(AppError::BadRequest(
-            "Фраза ещё не найдена в описании (About) вашего профиля Roblox. Сохраните изменения на roblox.com и повторите через 5–10 секунд.".to_string(),
-        ));
-    }
-
-    if let Some(reason) =
-        check_global_ban(&state.pool, None, Some(&challenge.roblox_user_id), None, None).await?
-    {
-        return Err(AppError::Forbidden(format!(
-            "Этот Roblox-аккаунт заблокирован: {reason}"
-        )));
-    }
-
-    let display_name = profile
-        .display_name
-        .unwrap_or_else(|| profile.name.clone());
-    bind_roblox_profile_to_web_account(
-        &state.pool,
-        &web.account_id,
-        &challenge.roblox_user_id,
-        &profile.name,
-        &display_name,
-        "bio",
-        None,
-    )
-    .await?;
-
-    let _ = mark_bio_challenge_consumed(&state.pool, &challenge.id).await;
-    let profiles = list_web_account_profiles(&state.pool, &state.config, &web.account_id).await?;
-
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "profiles": profiles,
-    })))
+pub async fn bio_link_verify_handler() -> Result<Json<serde_json::Value>, AppError> {
+    Err(AppError::BadRequest(
+        "Привязка без запуска оверлея временно отключена: используйте кнопку или код в настройках ChatOverlay".to_string(),
+    ))
 }
 
 pub async fn client_create_link_ticket_handler(
@@ -777,6 +490,14 @@ pub async fn client_create_link_ticket_handler(
             )
         })?
         .to_string();
+
+    if let Some(reason) =
+        check_global_ban(&state.pool, Some(&auth.user_id), Some(&rbx_id), None, None).await?
+    {
+        return Err(AppError::Forbidden(format!(
+            "Этот профиль заблокирован: {reason}"
+        )));
+    }
 
     let ext_name: Option<String> = row.try_get("ext_name")?;
     let username: String = row.try_get("username")?;
@@ -839,7 +560,11 @@ pub async fn web_confirm_ticket_handler(
     Json(req): Json<ConfirmTicketRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let hash = sha256_hex(req.ticket.trim());
-    consume_overlay_to_web_ticket(&state.pool, &hash, &web.account_id).await?;
+    let bound_uid = consume_overlay_to_web_ticket(&state.pool, &hash, &web.account_id).await?;
+    broadcast_user_profile_refresh(&state, &bound_uid).await;
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(web.account_id.clone()),
+    });
     let profiles = list_web_account_profiles(&state.pool, &state.config, &web.account_id).await?;
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -898,7 +623,7 @@ pub async fn client_redeem_link_code_handler(
     let norm = normalize_link_code(&req.code);
     if norm.len() < 6 || norm.len() > 16 {
         return Err(AppError::BadRequest(
-            "Введите 8-значный код из личного кабинета".to_string(),
+            "Введите 6-значный код из личного кабинета".to_string(),
         ));
     }
 
@@ -931,6 +656,13 @@ pub async fn client_redeem_link_code_handler(
             )
         })?
         .to_string();
+    if let Some(reason) =
+        check_global_ban(&state.pool, Some(&auth.user_id), Some(&rbx_id), None, None).await?
+    {
+        return Err(AppError::Forbidden(format!(
+            "Этот профиль заблокирован: {reason}"
+        )));
+    }
     let ext_name: Option<String> = row.try_get("ext_name")?;
     let username: String = row.try_get("username")?;
     let display_name: String = row.try_get("display_name")?;
@@ -949,6 +681,9 @@ pub async fn client_redeem_link_code_handler(
     )
     .await?;
 
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged { account_id: None });
+    broadcast_user_profile_refresh(&state, &auth.user_id).await;
+
     Ok(Json(serde_json::json!({
         "ok": true,
         "roblox_username": rbx_name,
@@ -966,7 +701,14 @@ pub async fn web_unlink_profile_handler(
     web: WebUser,
     Json(req): Json<UnlinkProfileRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    unlink_web_account_profile(&state.pool, &web.account_id, req.roblox_user_id.trim()).await?;
+    let unlinked_uid =
+        unlink_web_account_profile(&state.pool, &web.account_id, req.roblox_user_id.trim()).await?;
+    if let Some(uid) = unlinked_uid {
+        broadcast_user_profile_refresh(&state, &uid).await;
+    }
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(web.account_id.clone()),
+    });
     let profiles = list_web_account_profiles(&state.pool, &state.config, &web.account_id).await?;
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -976,47 +718,98 @@ pub async fn web_unlink_profile_handler(
 
 pub async fn web_overview_handler(
     State(state): State<AppState>,
-    _viewer: WebOrAdminViewer,
 ) -> Result<Json<super::admin_routes::AdminOverviewResponse>, AppError> {
     let (total_online, in_game_online, active_rooms) = state.hub.presence_counts().await;
     let latest_release = state.latest_manifest.read().await.clone();
+
+    let mut candidate_ids: Vec<String> = state.hub.online_user_ids().await.into_iter().collect();
+    candidate_ids.shuffle(&mut OsRng);
+
+    if candidate_ids.len() < 5 {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Ok(mut db_ids) = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT u.id
+            FROM users u
+            WHERE u.last_seen_at IS NOT NULL
+              AND (u.log_external_user_id IS NOT NULL OR EXISTS (SELECT 1 FROM external_links el WHERE el.user_id = u.id))
+              AND NOT EXISTS (
+                  SELECT 1 FROM bans b
+                  WHERE b.revoked_at IS NULL
+                    AND (b.expires_at IS NULL OR b.expires_at > ?1)
+                    AND b.user_id = u.id
+              )
+            ORDER BY COALESCE(u.last_seen_at, u.created_at) DESC
+            LIMIT 20
+            "#,
+        )
+        .bind(now_ms)
+        .fetch_all(&state.pool)
+        .await
+        {
+            db_ids.shuffle(&mut OsRng);
+            for uid in db_ids {
+                if !candidate_ids.contains(&uid) {
+                    candidate_ids.push(uid);
+                }
+                if candidate_ids.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+
+    candidate_ids.truncate(5);
+    let preview_profiles = if candidate_ids.is_empty() {
+        Vec::new()
+    } else {
+        fetch_public_user_summaries(&state.pool, &state.config, &candidate_ids, None)
+            .await
+            .unwrap_or_default()
+    };
+
     Ok(Json(super::admin_routes::AdminOverviewResponse {
         in_game_online,
         total_online,
         active_rooms,
         latest_release,
         github_releases_url: "https://github.com/kaip0v/ChatOverlay/releases/latest",
+        preview_profiles,
     }))
 }
 
 pub async fn web_sessions_handler(
     State(state): State<AppState>,
-    viewer: WebOrAdminViewer,
+    web: WebUser,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let base = build_active_sessions_response(&state).await?;
-    let profiles = match viewer {
-        WebOrAdminViewer::Web(web) => {
-            list_web_account_profiles(&state.pool, &state.config, &web.account_id).await?
-        }
-        WebOrAdminViewer::Admin(_) => Vec::new(),
-    };
+    let visible_rooms: Vec<_> = base
+        .active_rooms
+        .into_iter()
+        .filter(|r| !r.hidden_on_site)
+        .collect();
+    let profiles = list_web_account_profiles(&state.pool, &state.config, &web.account_id).await?;
     Ok(Json(serde_json::json!({
-        "active_rooms": base.active_rooms,
+        "active_rooms": visible_rooms,
         "recent_rooms": [],
-        "web_sender": base.web_sender,
         "profiles": profiles,
     })))
 }
 
 pub async fn web_session_messages_handler(
     State(state): State<AppState>,
-    viewer: WebOrAdminViewer,
+    _web: WebUser,
     Query(query): Query<SessionMessagesQuery>,
 ) -> Result<Json<super::admin_routes::AdminSessionMessagesResponse>, AppError> {
     let (_, room_id) = parse_scoped_key(&query.scoped_key)?;
-    if room_id.starts_with("dm:") && !matches!(viewer, WebOrAdminViewer::Admin(_)) {
+    if room_id.starts_with("dm:") {
         return Err(AppError::Forbidden(
             "Личные переписки недоступны через общий список комнат".to_string(),
+        ));
+    }
+    if state.hub.is_room_hidden_on_site(&query.scoped_key).await {
+        return Err(AppError::Forbidden(
+            "Этот приватный сервер скрыт из списка сессий".to_string(),
         ));
     }
     Ok(Json(
@@ -1033,54 +826,50 @@ pub struct WebChatSendRequest {
 
 pub async fn web_session_send_handler(
     State(state): State<AppState>,
-    viewer: WebOrAdminViewer,
+    web: WebUser,
     Json(req): Json<WebChatSendRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let (_, room_id) = parse_scoped_key(&req.scoped_key)?;
-    if room_id.starts_with("dm:") && !matches!(viewer, WebOrAdminViewer::Admin(_)) {
+    if room_id.starts_with("dm:") {
         return Err(AppError::Forbidden(
             "Отправка в чужие личные сообщения запрещена".to_string(),
         ));
     }
+    if state.hub.is_room_hidden_on_site(&req.scoped_key).await {
+        return Err(AppError::Forbidden(
+            "Этот приватный сервер скрыт из списка сессий".to_string(),
+        ));
+    }
 
-    let author = match viewer {
-        WebOrAdminViewer::Web(web) => {
-            let pid = req
-                .profile_user_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::BadRequest(
-                        "Выберите привязанный Roblox-профиль (или привяжите его в личном кабинете)"
-                            .to_string(),
-                    )
-                })?;
-            let summary =
-                get_linked_profile_for_web_send(&state.pool, &state.config, &web.account_id, pid)
-                    .await?
-                    .ok_or_else(|| {
-                        AppError::Forbidden("Выбранный профиль не привязан к вашему кабинету".to_string())
-                    })?;
-            if let Some(reason) = check_global_ban(
-                &state.pool,
-                Some(&summary.id),
-                summary.external_user_id.as_deref(),
-                None,
-                None,
+    let pid = req
+        .profile_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "Выберите привязанный Roblox-профиль (или привяжите его в личном кабинете)"
+                    .to_string(),
             )
-            .await?
-            {
-                return Err(AppError::Forbidden(format!(
-                    "Выбранный профиль заблокирован: {reason}"
-                )));
-            }
-            summary
-        }
-        WebOrAdminViewer::Admin(_) => {
-            fetch_web_admin_sender(&state.pool, &state.config).await?
-        }
-    };
+        })?;
+    let author = get_linked_profile_for_web_send(&state.pool, &state.config, &web.account_id, pid)
+        .await?
+        .ok_or_else(|| {
+            AppError::Forbidden("Выбранный профиль не привязан к вашему кабинету".to_string())
+        })?;
+    if let Some(reason) = check_global_ban(
+        &state.pool,
+        Some(&summary_id(&author)),
+        author.external_user_id.as_deref(),
+        None,
+        None,
+    )
+    .await?
+    {
+        return Err(AppError::Forbidden(format!(
+            "Выбранный профиль заблокирован: {reason}"
+        )));
+    }
 
     let chat_msg = dispatch_web_chat_message(&state, &req.scoped_key, &req.text, author).await?;
     Ok(Json(serde_json::json!({
@@ -1089,31 +878,226 @@ pub async fn web_session_send_handler(
     })))
 }
 
+const MANUAL_PHRASE_WORDS: &[&str] = &[
+    "apple", "basket", "beach", "bench", "berry", "bird", "boat", "bread", "brick", "bridge",
+    "brook", "cabin", "candle", "cedar", "chair", "chalk", "cloud", "clover", "comet", "coral",
+    "creek", "crown", "dawn", "door", "feather", "field", "flame", "flute", "forest", "frost",
+    "garden", "gate", "glass", "grass", "harbor", "hill", "honey", "island", "jade", "kettle",
+    "lake", "lamp", "lantern", "leaf", "lemon", "maple", "meadow", "melon",
+];
+
+fn generate_manual_phrase() -> String {
+    let mut words: Vec<&str> = MANUAL_PHRASE_WORDS.to_vec();
+    words.shuffle(&mut OsRng);
+    words.into_iter().take(6).collect::<Vec<_>>().join(" ")
+}
+
+fn validate_manual_roblox_username(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim().trim_start_matches('@');
+    if !(3..=20).contains(&trimmed.len()) {
+        return Err(AppError::BadRequest(
+            "Никнейм Roblox должен содержать от 3 до 20 символов".to_string(),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(AppError::BadRequest(
+            "Никнейм Roblox может содержать только латинские буквы, цифры и _".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub async fn web_manual_link_status_handler(
+    State(state): State<AppState>,
+    web: WebUser,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let phrase = generate_manual_phrase();
+    let phrase_token =
+        issue_manual_phrase_token(&web.account_id, &phrase, &state.config.jwt_secret)?;
+    let requests = list_user_manual_link_requests(&state.pool, &web.account_id).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "phrase": phrase,
+        "phrase_token": phrase_token,
+        "requests": requests,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ManualLinkSubmitRequest {
+    pub roblox_username: String,
+    pub phrase_token: String,
+    #[serde(default)]
+    pub contact: Option<String>,
+}
+
+pub async fn web_manual_link_submit_handler(
+    State(state): State<AppState>,
+    web: WebUser,
+    Json(req): Json<ManualLinkSubmitRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    if state
+        .auth_limiter
+        .check(&format!("manual_link:{}", web.account_id))
+        .await
+        .is_err()
+    {
+        return Err(AppError::TooManyRequests(
+            "Слишком много заявок за короткое время. Подождите немного.".to_string(),
+        ));
+    }
+
+    let username = validate_manual_roblox_username(&req.roblox_username)?;
+    let phrase = verify_manual_phrase_token(
+        req.phrase_token.trim(),
+        &web.account_id,
+        &state.config.jwt_secret,
+    )
+    .ok_or_else(|| {
+        AppError::BadRequest(
+            "Кодовые слова устарели. Нажмите «Обновить слова» и попробуйте снова.".to_string(),
+        )
+    })?;
+
+    let contact_clean = req
+        .contact
+        .as_deref()
+        .and_then(sanitize_display_name)
+        .map(|s| s.trim().chars().take(64).collect::<String>())
+        .filter(|s| !s.is_empty());
+
+    let created = create_manual_link_request(
+        &state.pool,
+        &web.account_id,
+        &username,
+        &phrase,
+        contact_clean.as_deref(),
+    )
+    .await?;
+
+    state.emit_admin_event(AdminLiveEvent::ManualLinksChanged);
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(web.account_id.clone()),
+    });
+
+    let next_phrase = generate_manual_phrase();
+    let next_token =
+        issue_manual_phrase_token(&web.account_id, &next_phrase, &state.config.jwt_secret)?;
+    let requests = list_user_manual_link_requests(&state.pool, &web.account_id).await?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "request": created,
+        "phrase": next_phrase,
+        "phrase_token": next_token,
+        "requests": requests,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ManualLinkCancelRequest {
+    pub id: String,
+}
+
+pub async fn web_manual_link_cancel_handler(
+    State(state): State<AppState>,
+    web: WebUser,
+    Json(req): Json<ManualLinkCancelRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let req_id = req.id.trim();
+    if req_id.is_empty() {
+        return Err(AppError::BadRequest("Не указан идентификатор заявки".to_string()));
+    }
+    cancel_user_manual_link_request(&state.pool, &web.account_id, req_id).await?;
+    state.emit_admin_event(AdminLiveEvent::ManualLinksChanged);
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(web.account_id.clone()),
+    });
+    let requests = list_user_manual_link_requests(&state.pool, &web.account_id).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "requests": requests,
+    })))
+}
+
+fn summary_id(s: &chatoverlay_shared::UserSummary) -> &str {
+    &s.id
+}
+
 pub async fn web_events_sse(
     State(state): State<AppState>,
-    _viewer: WebOrAdminViewer,
+    headers: HeaderMap,
 ) -> Response {
+    let is_web_authed = match extract_cookie(&headers, WEB_COOKIE_NAME) {
+        Some(tok) => match verify_web_session_token(&tok, &state.config.jwt_secret) {
+            Some(claims) => get_web_account_by_id(&state.pool, &claims.sub)
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            None => false,
+        },
+        None => false,
+    };
+
     let rx = state.admin_tx.subscribe();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(evt) => {
-                    let safe_evt = match &evt {
-                        AdminLiveEvent::RoomsChanged
-                        | AdminLiveEvent::PresenceChanged { .. }
-                        | AdminLiveEvent::UserChanged { .. }
-                        | AdminLiveEvent::RoomAnnouncement { .. } => Some(&evt),
-                        AdminLiveEvent::RoomMessage { scoped_key, .. } => {
-                            if scoped_key.contains("|dm:") {
-                                None
-                            } else {
-                                Some(&evt)
+    let hub = state.hub.clone();
+    let stream = futures_util::stream::unfold(rx, move |mut rx| {
+        let hub = hub.clone();
+        async move {
+            loop {
+                match rx.recv().await {
+                    Ok(evt) => {
+                        let safe_evt: Option<AdminLiveEvent> = if is_web_authed {
+                            match evt {
+                                AdminLiveEvent::RoomsChanged
+                                | AdminLiveEvent::PresenceChanged { .. }
+                                | AdminLiveEvent::UserChanged { .. } => Some(evt),
+                                AdminLiveEvent::RoomAnnouncement { ref scoped_key, .. } => {
+                                    let hidden = match scoped_key {
+                                        Some(sk) => {
+                                            sk.contains("|dm:") || hub.is_room_hidden_on_site(sk).await
+                                        }
+                                        None => false,
+                                    };
+                                    if hidden { None } else { Some(evt) }
+                                }
+                                AdminLiveEvent::RoomMessage { ref scoped_key, .. } => {
+                                    if scoped_key.contains("|dm:")
+                                        || hub.is_room_hidden_on_site(scoped_key).await
+                                    {
+                                        None
+                                    } else {
+                                        Some(evt)
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            match evt {
+                                AdminLiveEvent::RoomsChanged
+                                | AdminLiveEvent::PresenceChanged { .. } => {
+                                    Some(AdminLiveEvent::RoomsChanged)
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(e) = safe_evt {
+                            if let Ok(json) = serde_json::to_string(&e) {
+                                return Some((
+                                    Ok::<Event, Infallible>(
+                                        Event::default().event("web_update").data(json),
+                                    ),
+                                    rx,
+                                ));
                             }
                         }
-                        _ => None,
-                    };
-                    if let Some(e) = safe_evt {
-                        if let Ok(json) = serde_json::to_string(e) {
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        if let Ok(json) = serde_json::to_string(&AdminLiveEvent::RoomsChanged) {
                             return Some((
                                 Ok::<Event, Infallible>(
                                     Event::default().event("web_update").data(json),
@@ -1122,18 +1106,8 @@ pub async fn web_events_sse(
                             ));
                         }
                     }
+                    Err(RecvError::Closed) => return None,
                 }
-                Err(RecvError::Lagged(_)) => {
-                    if let Ok(json) = serde_json::to_string(&AdminLiveEvent::RoomsChanged) {
-                        return Some((
-                            Ok::<Event, Infallible>(
-                                Event::default().event("web_update").data(json),
-                            ),
-                            rx,
-                        ));
-                    }
-                }
-                Err(RecvError::Closed) => return None,
             }
         }
     });
@@ -1153,18 +1127,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bio_phrase_uses_six_safe_english_words_and_matches_case_insensitively() {
-        let phrase = generate_bio_phrase();
-        let words: Vec<&str> = phrase.split_whitespace().collect();
-        assert_eq!(words.len(), 6);
-        for w in &words {
-            assert!(BIO_WORDS.contains(w));
-            assert!(w.chars().all(|c| c.is_ascii_lowercase()));
-        }
-        assert!(description_contains_phrase(
-            &format!("Hello!\n  {}  \nRoblox fan", phrase.to_ascii_uppercase()),
-            &phrase
-        ));
-        assert!(!description_contains_phrase("only one word apple", &phrase));
+    fn base64url_nopad_encodes_pkce_challenge() {
+        let digest = Sha256::digest(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+        assert_eq!(
+            base64url_nopad(&digest),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
     }
 }

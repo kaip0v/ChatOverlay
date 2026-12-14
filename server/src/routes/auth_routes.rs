@@ -551,6 +551,11 @@ pub async fn login(
     let password_hash: String = row.try_get("password_hash")?;
     let log_ext_id: Option<String> = row.try_get("log_external_user_id")?;
 
+    if password_hash == "!auto" || !password_hash.starts_with("$argon2") {
+        return Err(AppError::Unauthorized(
+            "Invalid username or password".to_string(),
+        ));
+    }
     if !verify_password(&req.password, &password_hash)? {
         return Err(AppError::Unauthorized(
             "Invalid username or password".to_string(),

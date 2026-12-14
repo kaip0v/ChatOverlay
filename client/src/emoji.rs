@@ -5,7 +5,9 @@ const ATLAS_PNG: &[u8] = include_bytes!("../assets/emojis/twemoji_32.png");
 const ATLAS_TSV: &str = include_str!("../assets/emojis/twemoji_map.tsv");
 const ATLAS_COLS: usize = 44;
 const ATLAS_ROWS: usize = 43;
-const ATLAS_CELL: f32 = 32.0;
+const ATLAS_CELL: f32 = 36.0;
+const ATLAS_SPRITE: f32 = 32.0;
+const ATLAS_PAD: f32 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct EmojiEntry {
@@ -111,10 +113,12 @@ impl EmojiRegistry {
         let row = (index as usize) / ATLAS_COLS;
         let aw = self.atlas_size.x.max(1.0);
         let ah = self.atlas_size.y.max(1.0);
-        let x0 = (col as f32 * ATLAS_CELL + 0.5) / aw;
-        let y0 = (row as f32 * ATLAS_CELL + 0.5) / ah;
-        let x1 = ((col + 1) as f32 * ATLAS_CELL - 0.5) / aw;
-        let y1 = ((row + 1) as f32 * ATLAS_CELL - 0.5) / ah;
+        // Sample 0.5px into the 2px transparent cell gutter on every side so GL_LINEAR
+        // anti-aliases full-bleed round emojis smoothly without squaring off rims or neighbor bleed.
+        let x0 = (col as f32 * ATLAS_CELL + ATLAS_PAD - 0.5) / aw;
+        let y0 = (row as f32 * ATLAS_CELL + ATLAS_PAD - 0.5) / ah;
+        let x1 = (col as f32 * ATLAS_CELL + ATLAS_PAD + ATLAS_SPRITE + 0.5) / aw;
+        let y1 = (row as f32 * ATLAS_CELL + ATLAS_PAD + ATLAS_SPRITE + 0.5) / ah;
         Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
     }
 
@@ -297,5 +301,9 @@ mod tests {
         let q = active_emoji_query("Hello there! :s", None).unwrap();
         assert_eq!(q.2, "s");
         assert!(active_emoji_query("https://example.com", None).is_none());
+
+        let uv0 = reg.uv_for(0);
+        assert!(uv0.min.x > 0.0 && uv0.max.x < (36.0 / (44.0 * 36.0)));
+        assert!(uv0.min.y > 0.0 && uv0.max.y < (36.0 / (43.0 * 36.0)));
     }
 }

@@ -58,17 +58,19 @@ pub struct OAuthStateClaims {
     pub iat: usize,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ManualPhraseClaims {
+    pub sub: String,
+    pub phrase: String,
+    pub exp: usize,
+    pub iat: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct WebUser {
     pub account_id: String,
     #[allow(dead_code)]
     pub csrf: String,
-}
-
-#[derive(Debug, Clone)]
-pub enum WebOrAdminViewer {
-    Web(WebUser),
-    Admin(#[allow(dead_code)] AdminUser),
 }
 
 pub fn hash_password(password: &str) -> Result<String, AppError> {
@@ -318,6 +320,42 @@ pub fn verify_oauth_state_token(token: &str, secret: &str) -> Option<OAuthStateC
     .map(|d| d.claims)
 }
 
+pub fn issue_manual_phrase_token(
+    account_id: &str,
+    phrase: &str,
+    secret: &str,
+) -> Result<String, AppError> {
+    let now = chrono::Utc::now().timestamp() as usize;
+    let claims = ManualPhraseClaims {
+        sub: account_id.to_string(),
+        phrase: phrase.to_string(),
+        iat: now,
+        exp: now + 3600,
+    };
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(format!("manual-phrase:{secret}").as_bytes()),
+    )
+    .map_err(|e| AppError::Internal(format!("Manual phrase encode failed: {e}")))
+}
+
+pub fn verify_manual_phrase_token(token: &str, account_id: &str, secret: &str) -> Option<String> {
+    let validation = Validation::default();
+    let claims = decode::<ManualPhraseClaims>(
+        token,
+        &DecodingKey::from_secret(format!("manual-phrase:{secret}").as_bytes()),
+        &validation,
+    )
+    .ok()
+    .map(|d| d.claims)?;
+    if claims.sub == account_id && !claims.phrase.trim().is_empty() {
+        Some(claims.phrase)
+    } else {
+        None
+    }
+}
+
 pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
     for part in cookie_hdr.split(';') {
@@ -502,23 +540,6 @@ impl FromRequestParts<AppState> for WebUser {
             account_id,
             csrf: claims.csrf,
         })
-    }
-}
-
-impl FromRequestParts<AppState> for WebOrAdminViewer {
-    type Rejection = AppError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
-        if let Ok(web) = WebUser::from_request_parts(parts, state).await {
-            return Ok(Self::Web(web));
-        }
-        if let Ok(admin) = AdminUser::from_request_parts(parts, state).await {
-            return Ok(Self::Admin(admin));
-        }
-        Err(AppError::Unauthorized("Требуется авторизация".to_string()))
     }
 }
 

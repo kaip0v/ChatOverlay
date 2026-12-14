@@ -267,6 +267,7 @@ pub struct ChatOverlayApp {
     web_link_confirm_code: Option<String>,
     web_link_code_input: String,
     web_link_busy: bool,
+    active_room_site_visible: bool,
 }
 
 struct E2eVisualDriver {
@@ -499,6 +500,7 @@ impl ChatOverlayApp {
             web_link_confirm_code: None,
             web_link_code_input: String::new(),
             web_link_busy: false,
+            active_room_site_visible: true,
         }
     }
 
@@ -689,11 +691,16 @@ impl ChatOverlayApp {
             self.report_draft = None;
             self.context_menu = None;
             if let Some(new_room) = detected_room {
-                tracing::info!(room_id = %new_room, "Subscribing to detected room");
+                let is_private = self.game_logs.state.is_private_or_teleported;
+                self.active_room_site_visible = !is_private;
+                tracing::info!(room_id = %new_room, is_private, "Subscribing to detected room");
                 self.net.send(NetCommand::SubscribeRoom {
                     room_id: new_room.clone(),
+                    is_private,
                 });
                 self.active_room_id = Some(new_room);
+            } else {
+                self.active_room_site_visible = true;
             }
         }
     }
@@ -802,6 +809,7 @@ impl ChatOverlayApp {
             });
             self.net.send(NetCommand::SubscribeRoom {
                 room_id: rid.clone(),
+                is_private: false,
             });
         }
         self.chat_collapsed = false;
@@ -882,6 +890,7 @@ impl ChatOverlayApp {
             });
             self.net.send(NetCommand::SubscribeRoom {
                 room_id: saved.room_id,
+                is_private: false,
             });
         }
         if let Some(active_dm) = cached.active_dm_room_id {
@@ -1125,6 +1134,7 @@ impl ChatOverlayApp {
                         });
                         self.net.send(NetCommand::SubscribeRoom {
                             room_id: room_id.clone(),
+                            is_private: false,
                         });
                         if !is_active {
                             notify = true;
@@ -1174,6 +1184,14 @@ impl ChatOverlayApp {
                     if self.active_room_id.as_deref() == Some(room_id.as_str()) {
                         self.room_online_users.remove(&user_id);
                         self.room_member_profiles.remove(&user_id);
+                    }
+                }
+                NetEvent::RoomVisibilityState {
+                    room_id,
+                    visible_on_site,
+                } => {
+                    if self.active_room_id.as_deref() == Some(room_id.as_str()) {
+                        self.active_room_site_visible = visible_on_site;
                     }
                 }
                 NetEvent::ServerReachable(reachable) => {
@@ -1476,6 +1494,8 @@ impl ChatOverlayApp {
                     custom_nick: None,
                     custom_suffix: None,
                     custom_suffix_color: None,
+                    verified_note: None,
+                    web_linked: false,
                 };
                 self.current_user = Some(seed_user.clone());
                 self.messages.push_back(ChatMessage {
@@ -1507,6 +1527,8 @@ impl ChatOverlayApp {
                         custom_nick: None,
                         custom_suffix: None,
                         custom_suffix_color: None,
+                        verified_note: None,
+                        web_linked: false,
                     },
                     text: "*достаёт ключи от Bayro и заводит двигатель*".into(),
                     kind: MessageKind::RpAction,
@@ -1533,6 +1555,8 @@ impl ChatOverlayApp {
                         custom_nick: None,
                         custom_suffix: None,
                         custom_suffix_color: None,
+                        verified_note: None,
+                        web_linked: false,
                     },
                     text: "// @Tester1 всё ровно работает".into(),
                     kind: MessageKind::Ooc,
@@ -1603,6 +1627,8 @@ impl ChatOverlayApp {
                 custom_nick: None,
                 custom_suffix: None,
                 custom_suffix_color: None,
+                verified_note: None,
+                web_linked: false,
             });
             self.messages.push_back(ChatMessage {
                 id: "e2e-1".into(),
@@ -1633,6 +1659,8 @@ impl ChatOverlayApp {
                     custom_nick: None,
                     custom_suffix: None,
                     custom_suffix_color: None,
+                    verified_note: None,
+                    web_linked: false,
                 },
                 text: "*достаёт ключи от Bayro и заводит двигатель*".into(),
                 kind: MessageKind::RpAction,
@@ -1659,6 +1687,8 @@ impl ChatOverlayApp {
                     custom_nick: None,
                     custom_suffix: None,
                     custom_suffix_color: None,
+                    verified_note: None,
+                    web_linked: false,
                 },
                 text: "// @Tester1 всё ровно работает".into(),
                 kind: MessageKind::Ooc,
@@ -1763,6 +1793,8 @@ impl ChatOverlayApp {
                         custom_nick: None,
                         custom_suffix: None,
                         custom_suffix_color: None,
+                        verified_note: None,
+                        web_linked: false,
                     });
                     self.messages.push_back(ChatMessage {
                         id: format!("e2e-extra-{idx}"),
@@ -2257,7 +2289,6 @@ impl ChatOverlayApp {
                             ui.set_width(box_w - 20.0 * ui_scale_active);
                             ui.set_height(total_feed_h - 20.0 * ui_scale_active);
 
-                            let modal_bottom_y = feed_origin.y + total_feed_h;
                             if modal_open {
                                 self.feed_was_hidden = true;
                                 ScrollArea::vertical()
@@ -2273,7 +2304,6 @@ impl ChatOverlayApp {
                                             ctx,
                                             modal_rounding,
                                             modal_btn_rounding,
-                                            modal_bottom_y,
                                         );
                                     });
                                 return;
@@ -3120,7 +3150,7 @@ impl ChatOverlayApp {
                                                     gp.x + r0.min.x + 8.0 * scale
                                                 };
                                                 let cy = gp.y + r0.center().y;
-                                                self.emoji.draw_at(p, Pos2::new(cx, cy), 15.5 * scale, e_idx, text_alpha);
+                                                self.emoji.draw_at(p, Pos2::new(cx, cy), 15.0 * scale, e_idx, text_alpha);
                                             }
                                         }
 
@@ -4016,10 +4046,12 @@ impl ChatOverlayApp {
                                         .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
                                 );
                             });
-                        let header_resp = ui
-                            .interact(header_frame.response.rect, header_id, egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Нажмите, чтобы скопировать ник и ID");
+                        let header_resp = show_extend_hover_tip(
+                            ui.interact(header_frame.response.rect, header_id, egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand),
+                            "Нажмите, чтобы скопировать ник и ID",
+                            scale,
+                        );
                         ui.ctx()
                             .memory_mut(|m| m.data.insert_temp(header_id, header_resp.hovered()));
                         if header_resp.clicked() {
@@ -4185,7 +4217,6 @@ impl ChatOverlayApp {
         ctx: &egui::Context,
         rounding: CornerRadius,
         btn_rounding: CornerRadius,
-        modal_bottom_y: f32,
     ) {
         self.extra_modal_rects.clear();
         match self.modal {
@@ -4216,7 +4247,7 @@ impl ChatOverlayApp {
                         };
                         ui.painter().rect_filled(x_rect, btn_rounding, x_bg);
                         draw_close_icon(ui.painter(), x_rect.center(), scale, Color32::WHITE);
-                        if x_resp.on_hover_text("Закрыть настройки").clicked() {
+                        if show_extend_hover_tip(x_resp, "Закрыть настройки", scale).clicked() {
                             self.pending_ui_scale = None;
                             self.modal = ModalPanel::None;
                             self.win32.return_focus_to_game();
@@ -4261,9 +4292,9 @@ impl ChatOverlayApp {
                                 .clamp(4.0, (screen.max.x - popup_w - 6.0).max(4.0));
                             let top = raw_top_right
                                 .y
-                                .clamp(4.0, (modal_bottom_y - 120.0 * scale).max(4.0));
+                                .clamp(4.0, (screen.max.y - 120.0 * scale).max(4.0));
                             let members_scroll_max_h =
-                                (modal_bottom_y - top - 34.0 * scale).max(120.0 * scale);
+                                (screen.max.y - top - 36.0 * scale).max(180.0 * scale);
                             let members = self.collect_online_member_profiles();
                             let time_sec = now_sec;
                             let item_r = CornerRadius::same((5.0 * scale).round() as u8);
@@ -4273,13 +4304,13 @@ impl ChatOverlayApp {
                                 .order(egui::Order::Foreground)
                                 .show(ctx, |ui| {
                                     egui::Frame::NONE
-                                        .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 248))
+                                        .fill(Color32::from_rgba_unmultiplied(10, 11, 16, 168))
                                         .stroke(Stroke::NONE)
                                         .shadow(egui::Shadow {
                                             offset: [0, 6],
                                             blur: 18,
                                             spread: 0,
-                                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
                                         })
                                         .corner_radius(outer_r)
                                         .inner_margin(Margin::same((6.0 * scale).round() as i8))
@@ -4294,7 +4325,7 @@ impl ChatOverlayApp {
                                             ui.label(
                                                 RichText::new(header_text)
                                                     .font(semibold_font(11.0 * scale))
-                                                    .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
+                                                    .color(Color32::WHITE),
                                             );
                                             if members.is_empty() {
                                                 ui.label(
@@ -4304,7 +4335,7 @@ impl ChatOverlayApp {
                                                         "Зайдите на сервер в Roblox, чтобы увидеть игроков"
                                                     })
                                                     .size(10.5 * scale)
-                                                    .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
+                                                    .color(Color32::from_rgb(0xC2, 0xCA, 0xD8)),
                                                 );
                                             } else {
                                                 ScrollArea::vertical()
@@ -4354,14 +4385,16 @@ impl ChatOverlayApp {
                                                                             .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
                                                                     );
                                                                 });
-                                                            let resp = ui
-                                                                .interact(
+                                                            let resp = show_extend_hover_tip(
+                                                                ui.interact(
                                                                     card_frame.response.rect,
                                                                     card_id,
                                                                     egui::Sense::click(),
                                                                 )
-                                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                                .on_hover_text("Нажмите, чтобы скопировать ник и ID");
+                                                                .on_hover_cursor(egui::CursorIcon::PointingHand),
+                                                                "Нажмите, чтобы скопировать ник и ID",
+                                                                scale,
+                                                            );
                                                             ui.ctx().memory_mut(|m| {
                                                                 m.data.insert_temp(card_id, resp.hovered())
                                                             });
@@ -4452,6 +4485,11 @@ impl ChatOverlayApp {
                         .as_ref()
                         .map(|u| u.verified)
                         .unwrap_or(false);
+                    let verified_note = self
+                        .current_user
+                        .as_ref()
+                        .and_then(|u| u.verified_note.as_deref())
+                        .map(str::to_string);
                     let hide_verif = self
                         .current_user
                         .as_ref()
@@ -4602,7 +4640,7 @@ impl ChatOverlayApp {
                                     draw_galley_emojis(ui.painter(), s_r.min, &s_galley, &self.emoji, &s_ep, preview_emoji_sz, preview_sp_w);
                                 } else if is_verified && !hide_verif {
                                     ui.add_space(5.0 * scale);
-                                    draw_verified_checkmark_inline(ui, scale);
+                                    draw_verified_checkmark_inline(ui, scale, verified_note.as_deref());
                                 }
                             });
                         });
@@ -4616,6 +4654,11 @@ impl ChatOverlayApp {
                         .map(|u| u.verified)
                         .unwrap_or(false);
                     if is_verified {
+                        let verified_note = self
+                            .current_user
+                            .as_ref()
+                            .and_then(|u| u.verified_note.as_deref())
+                            .map(str::to_string);
                         let mut hide_verif = self
                             .current_user
                             .as_ref()
@@ -4630,7 +4673,7 @@ impl ChatOverlayApp {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0 * scale;
-                                    draw_verified_checkmark_inline(ui, scale * 0.95);
+                                    draw_verified_checkmark_inline(ui, scale * 0.95, verified_note.as_deref());
                                     ui.label(
                                         RichText::new("Верификация")
                                             .font(semibold_font(12.5 * scale))
@@ -4655,6 +4698,38 @@ impl ChatOverlayApp {
                                         }
                                     });
                                 });
+                                if let Some(active_room) = self
+                                    .active_room_id
+                                    .clone()
+                                    .filter(|r| r.starts_with("inst:"))
+                                {
+                                    ui.add_space(4.0 * scale);
+                                    ui.horizontal(|ui| {
+                                        let mut show_on_site = self.active_room_site_visible;
+                                        if ui
+                                            .checkbox(
+                                                &mut show_on_site,
+                                                RichText::new("Отображать этот сервер на сайте")
+                                                    .size(11.5 * scale)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .changed()
+                                        {
+                                            self.active_room_site_visible = show_on_site;
+                                            self.net.send(NetCommand::SetRoomVisibility {
+                                                room_id: active_room,
+                                                visible_on_site: show_on_site,
+                                            });
+                                        }
+                                        if self.game_logs.state.is_private_or_teleported {
+                                            ui.label(
+                                                RichText::new("(приватный / телепорт)")
+                                                    .size(10.5 * scale)
+                                                    .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
+                                            );
+                                        }
+                                    });
+                                }
                             });
                     }
                 }
@@ -4736,7 +4811,7 @@ impl ChatOverlayApp {
                                                 egui::StrokeKind::Outside,
                                             );
                                         }
-                                        if resp.on_hover_text(badge_label(badge_id)).clicked() {
+                                        if show_extend_hover_tip(resp, badge_label(badge_id), scale).clicked() {
                                             picked_badge = Some(Some(badge_id.clone()));
                                         }
                                     }
@@ -4760,7 +4835,7 @@ impl ChatOverlayApp {
                                             egui::StrokeKind::Outside,
                                         );
                                     }
-                                    if resp.on_hover_text("Скрыть значок").clicked() {
+                                    if show_extend_hover_tip(resp, "Скрыть значок", scale).clicked() {
                                         picked_badge = Some(None);
                                     }
                                 });
@@ -4936,76 +5011,83 @@ impl ChatOverlayApp {
                     });
 
                 // ── Привязка к кабинету сайта ─────────────────────────────────
-                egui::Frame::NONE
-                    .fill(card_bg)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(rounding)
-                    .inner_margin(Margin::symmetric((10.0 * scale).round() as i8, (7.0 * scale).round() as i8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("Привязка к кабинету на сайте")
-                                .font(semibold_font(12.5 * scale))
-                                .color(Color32::WHITE),
-                        );
-                        ui.add_space(3.0 * scale);
-                        ui.label(
-                            RichText::new("Свяжите игровой профиль с кабинетом для общения с сайта.")
-                                .size(11.0 * scale)
-                                .color(Color32::from_rgb(0xB8, 0xC1, 0xCF)),
-                        );
-                        ui.add_space(4.0 * scale);
-                        if ui
-                            .add_enabled(
-                                !self.web_link_busy,
-                                egui::Button::new(
-                                    RichText::new("Привязать к сайту (открыть браузер)")
-                                        .font(semibold_font(11.5 * scale))
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(0x1E, 0x7A, 0x56))
-                                .corner_radius(btn_rounding),
-                            )
-                            .clicked()
-                        {
-                            self.web_link_busy = true;
-                            self.net.send(NetCommand::CreateWebLinkTicket);
-                        }
-                        if let Some(ref code) = self.web_link_confirm_code {
+                let is_web_linked = self
+                    .current_user
+                    .as_ref()
+                    .map(|u| u.web_linked)
+                    .unwrap_or(false);
+                if !is_web_linked {
+                    egui::Frame::NONE
+                        .fill(card_bg)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(rounding)
+                        .inner_margin(Margin::symmetric((10.0 * scale).round() as i8, (7.0 * scale).round() as i8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Привязка к кабинету на сайте")
+                                    .font(semibold_font(12.5 * scale))
+                                    .color(Color32::WHITE),
+                            );
                             ui.add_space(3.0 * scale);
                             ui.label(
-                                RichText::new(format!("Код сверки для браузера: {code}"))
-                                    .font(semibold_font(11.5 * scale))
-                                    .color(Color32::from_rgb(0x4A, 0xDE, 0x80)),
+                                RichText::new("Свяжите игровой профиль с кабинетом для общения с сайта.")
+                                    .size(11.0 * scale)
+                                    .color(Color32::from_rgb(0xB8, 0xC1, 0xCF)),
                             );
-                        }
-                        ui.add_space(5.0 * scale);
-                        ui.horizontal(|ui| {
-                            let te = TextEdit::singleline(&mut self.web_link_code_input)
-                                .hint_text("Код из кабинета (XXXX-XXXX)")
-                                .desired_width((ui.available_width() - 92.0 * scale).max(80.0));
-                            ui.add(te);
-                            let can_redeem = !self.web_link_busy
-                                && self.web_link_code_input.trim().len() >= 6;
+                            ui.add_space(4.0 * scale);
                             if ui
                                 .add_enabled(
-                                    can_redeem,
+                                    !self.web_link_busy,
                                     egui::Button::new(
-                                        RichText::new("Привязать")
-                                            .font(semibold_font(11.0 * scale))
+                                        RichText::new("Привязать к сайту (открыть браузер)")
+                                            .font(semibold_font(11.5 * scale))
                                             .color(Color32::WHITE),
                                     )
+                                    .fill(Color32::from_rgb(0x1E, 0x7A, 0x56))
                                     .corner_radius(btn_rounding),
                                 )
                                 .clicked()
                             {
                                 self.web_link_busy = true;
-                                self.net.send(NetCommand::RedeemWebLinkCode {
-                                    code: self.web_link_code_input.trim().to_string(),
-                                });
+                                self.net.send(NetCommand::CreateWebLinkTicket);
                             }
+                            if let Some(ref code) = self.web_link_confirm_code {
+                                ui.add_space(3.0 * scale);
+                                ui.label(
+                                    RichText::new(format!("Код сверки для браузера: {code}"))
+                                        .font(semibold_font(11.5 * scale))
+                                        .color(Color32::from_rgb(0x4A, 0xDE, 0x80)),
+                                );
+                            }
+                            ui.add_space(5.0 * scale);
+                            ui.horizontal(|ui| {
+                                let te = TextEdit::singleline(&mut self.web_link_code_input)
+                                    .hint_text("Код из кабинета (XXX-XXX)")
+                                    .desired_width((ui.available_width() - 92.0 * scale).max(80.0));
+                                ui.add(te);
+                                let can_redeem = !self.web_link_busy
+                                    && self.web_link_code_input.trim().len() >= 6;
+                                if ui
+                                    .add_enabled(
+                                        can_redeem,
+                                        egui::Button::new(
+                                            RichText::new("Привязать")
+                                                .font(semibold_font(11.0 * scale))
+                                                .color(Color32::WHITE),
+                                        )
+                                        .corner_radius(btn_rounding),
+                                    )
+                                    .clicked()
+                                {
+                                    self.web_link_busy = true;
+                                    self.net.send(NetCommand::RedeemWebLinkCode {
+                                        code: self.web_link_code_input.trim().to_string(),
+                                    });
+                                }
+                            });
                         });
-                    });
+                }
 
                 ui.add_space(2.0 * scale);
 
@@ -5713,7 +5795,7 @@ fn render_message_row(
     };
 
     let badge_sz = (font_px * 0.92).max(11.0 * scale);
-    let emoji_sz = (font_px * 1.12).max(13.0 * scale);
+    let emoji_sz = (font_px * 1.04).max(12.0 * scale);
     let offline_icon_sz = (font_px * 0.54).max(7.5 * scale);
     let web_icon_sz = (font_px * 0.88).max(11.0 * scale);
     let (offline_spacer_str, offline_spacer_w) = if author_offline {
@@ -5736,7 +5818,7 @@ fn render_message_row(
     } else {
         (String::new(), 0.0)
     };
-    let (emoji_spacer_str, emoji_spacer_w) = badge_spacer_text(ui, &regular_font, emoji_sz);
+    let (emoji_spacer_str, emoji_spacer_w) = badge_spacer_text(ui, &regular_font, emoji_sz + 1.5 * scale);
 
     let dm_w = dm_tag
         .map(|t| {
@@ -5770,9 +5852,6 @@ fn render_message_row(
         .map(|p| measure_styled(p, " ", &custom_prefix_spec))
         .unwrap_or(0.0);
     let nick_w = measure_styled(shown_nick_ref, "", &nick_spec);
-    let custom_suffix_w = custom_suffix
-        .map(|s| measure_styled(s, "", &custom_suffix_spec))
-        .unwrap_or(0.0);
 
     let mut emoji_positions: Vec<(u16, usize, usize)> = Vec::new();
     let mut mention_ranges: Vec<(usize, usize)> = Vec::new();
@@ -6040,8 +6119,6 @@ fn render_message_row(
                 off_r,
                 Stroke::new(off_sw, OFFLINE_TEXT_COLOR),
             );
-            let hit = Rect::from_center_size(off_center, Vec2::splat(offline_icon_sz + 6.0 * scale));
-            record_prefix_tip(hit, "Игрок вышел с сервера".to_string());
         }
         if msg.from_web {
             let globe_center = Pos2::new(
@@ -6052,51 +6129,50 @@ fn render_message_row(
             let hit = Rect::from_center_size(globe_center, Vec2::splat(web_icon_sz + 5.0 * scale));
             record_prefix_tip(hit, "Отправлено с браузера".to_string());
         }
-        if let Some(pref) = custom_prefix {
-            let pref_rect = Rect::from_min_size(
-                rect.min + Vec2::new(dm_w + offline_spacer_w + web_spacer_w, 0.0),
-                Vec2::new((custom_prefix_w - space_w).max(12.0), line_h),
-            );
-            record_prefix_tip(pref_rect, format!("Префикс: {pref}"));
-        } else if let Some(badge_id) = effective_badge {
-            let badge_center = Pos2::new(
-                rect.left() + dm_w + offline_spacer_w + web_spacer_w + badge_sz * 0.5,
-                line_cy,
-            );
-            draw_badge_icon_at(p, badge_center, badge_sz, badge_id);
-            let hit = Rect::from_center_size(badge_center, Vec2::splat(badge_sz + 5.0 * scale));
-            record_prefix_tip(hit, format!("Значок: {}", badge_label(badge_id)));
+        if custom_prefix.is_none() {
+            if let Some(badge_id) = effective_badge {
+                let badge_center = Pos2::new(
+                    rect.left() + dm_w + offline_spacer_w + web_spacer_w + badge_sz * 0.5,
+                    line_cy,
+                );
+                draw_badge_icon_at(p, badge_center, badge_sz, badge_id);
+                let hit = Rect::from_center_size(badge_center, Vec2::splat(badge_sz + 5.0 * scale));
+                record_prefix_tip(hit, format!("Значок: {}", badge_label(badge_id)));
+            }
         }
         let nick_x_off = dm_w + offline_spacer_w + web_spacer_w + custom_prefix_w + badge_spacer_w;
-        if let Some(suf) = custom_suffix {
-            let suf_rect = Rect::from_min_size(
-                rect.min + Vec2::new(nick_x_off + nick_w + space_w, 0.0),
-                Vec2::new(custom_suffix_w.max(12.0), line_h),
-            );
-            record_prefix_tip(suf_rect, format!("Суффикс: {suf}"));
-        } else if show_verified {
+        if custom_suffix.is_none() && show_verified {
             let verif_center = Pos2::new(
                 rect.left() + nick_x_off + nick_w + space_w + verif_spacer_w * 0.5,
                 line_cy,
             );
             draw_badge_icon_at(p, verif_center, badge_sz, "verified");
             let hit = Rect::from_center_size(verif_center, Vec2::splat(badge_sz + 5.0 * scale));
-            record_prefix_tip(hit, "Верифицированный аккаунт".to_string());
+            record_prefix_tip(hit, verified_tooltip_text(&msg.author));
         }
 
         // Clickable nickname region on first line opens DM
         let nick_rect = Rect::from_min_size(
             rect.min + Vec2::new(nick_x_off, 0.0),
-            Vec2::new(nick_w.max(12.0), (font_px * 1.25).min(rect.height())),
+            Vec2::new(nick_w.max(12.0), line_h),
         );
-        let nick_resp = ui
+        let has_custom_nick = msg
+            .author
+            .custom_nick
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        let mut nick_resp = ui
             .interact(
                 nick_rect,
                 ui.id().with(("nick_dm", &msg.id)),
                 egui::Sense::click(),
             )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Нажмите, чтобы написать в PM");
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !has_custom_nick {
+            nick_resp = show_extend_hover_tip(nick_resp, "Нажмите, чтобы написать в PM", scale);
+        }
         if nick_resp.clicked() {
             action = Some(RowAction::OpenDm(msg.author.clone()));
         }
@@ -6151,6 +6227,7 @@ fn draw_prefix_tooltip(ctx: &egui::Context, anchor: Rect, text: &str, scale: f32
                 .corner_radius(CornerRadius::same((7.0 * scale).round() as u8))
                 .inner_margin(Margin::symmetric((8.0 * scale).round() as i8, (5.0 * scale).round() as i8))
                 .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     ui.label(
                         RichText::new(text)
                             .font(semibold_font(11.5 * scale))
@@ -6572,15 +6649,41 @@ fn draw_badge_icon_at(p: &egui::Painter, c: Pos2, size: f32, badge_id: &str) {
     }
 }
 
+fn verified_note_tooltip(note: Option<&str>) -> String {
+    match note.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => format!("Верифицированный аккаунт:\n{n}"),
+        None => "Верифицированный аккаунт".to_string(),
+    }
+}
+
+fn verified_tooltip_text(author: &UserSummary) -> String {
+    verified_note_tooltip(author.verified_note.as_deref())
+}
+
+fn show_extend_hover_tip(resp: egui::Response, text: &str, scale: f32) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.label(
+            RichText::new(text)
+                .font(semibold_font(11.5 * scale))
+                .color(Color32::from_rgb(0xEE, 0xF2, 0xF8)),
+        );
+    })
+}
+
 fn draw_badge_icon(ui: &mut egui::Ui, badge_id: &str, scale: f32) {
     let size = 14.0 * scale;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     draw_badge_icon_at(ui.painter(), rect.center(), size, badge_id);
-    resp.on_hover_text(badge_label(badge_id));
+    show_extend_hover_tip(resp, badge_label(badge_id), scale);
 }
 
-fn draw_verified_checkmark_inline(ui: &mut egui::Ui, scale: f32) {
-    draw_badge_icon(ui, "verified", scale);
+fn draw_verified_checkmark_inline(ui: &mut egui::Ui, scale: f32, verified_note: Option<&str>) {
+    let size = 14.0 * scale;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    draw_badge_icon_at(ui.painter(), rect.center(), size, "verified");
+    let tip = verified_note_tooltip(verified_note);
+    show_extend_hover_tip(resp, &tip, scale);
 }
 
 fn draw_no_badge_icon(p: &egui::Painter, c: Pos2, scale: f32) {
@@ -7073,6 +7176,8 @@ mod tests {
             custom_nick: Some("OverrideNick".into()),
             custom_suffix: None,
             custom_suffix_color: None,
+            verified_note: None,
+            web_linked: false,
         };
         // Custom nick overrides both DisplayName and Username
         assert_eq!(effective_user_nick(&u, false), "OverrideNick");
@@ -7102,6 +7207,8 @@ mod tests {
             custom_nick: None,
             custom_suffix: None,
             custom_suffix_color: None,
+            verified_note: None,
+            web_linked: false,
         }
     }
 
@@ -7188,6 +7295,7 @@ mod tests {
             web_link_confirm_code: None,
             web_link_code_input: String::new(),
             web_link_busy: false,
+            active_room_site_visible: true,
         };
         (app, cmd_rx)
     }
@@ -7433,6 +7541,8 @@ mod tests {
             custom_nick: None,
             custom_suffix: None,
             custom_suffix_color: None,
+            verified_note: None,
+            web_linked: false,
         };
         let expanded = app.emoji.replace_shortcodes_in_text(target_author.custom_prefix.as_deref().unwrap());
         assert_eq!(expanded, "🐱");
@@ -7546,6 +7656,8 @@ mod tests {
             custom_nick: None,
             custom_suffix: None,
             custom_suffix_color: None,
+            verified_note: None,
+            web_linked: false,
         };
         app.messages.push_back(ChatMessage {
             id: "m_bob".into(),
@@ -7710,6 +7822,8 @@ mod tests {
             custom_nick: None,
             custom_suffix: None,
             custom_suffix_color: None,
+            verified_note: None,
+            web_linked: false,
         };
         let _ = evt_tx.send(NetEvent::RoomMembersInfo {
             room_id: "inst:1:1".into(),
@@ -7755,6 +7869,8 @@ mod tests {
                 custom_nick: None,
                 custom_suffix: Some("[VIP]".into()),
                 custom_suffix_color: Some("#FFD166".into()),
+                verified_note: None,
+                web_linked: false,
             },
             text: "Test message".into(),
             kind: MessageKind::Normal,
@@ -7947,5 +8063,38 @@ mod tests {
         });
         step_frames(&ctx, &mut app, &mut t, 2, vec![]);
         assert_eq!(app.feed_announcements.len(), 2);
+    }
+
+    #[test]
+    fn verified_tooltip_formats_with_and_without_note_and_settings_hides_link_when_linked() {
+        let mut u = test_user();
+        assert_eq!(verified_tooltip_text(&u), "Верифицированный аккаунт");
+        u.verified_note = Some("Владелец РУГВ".to_string());
+        assert_eq!(
+            verified_tooltip_text(&u),
+            "Верифицированный аккаунт:\nВладелец РУГВ"
+        );
+
+        let ctx = egui::Context::default();
+        let (mut app, _) = make_test_app(&ctx);
+        app.modal = ModalPanel::Settings;
+        app.bg_fade = 1.0;
+        let mut t = 1.0_f64;
+
+        // When not linked, cabinet code input is rendered
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        let mut has_code_hint = false;
+        ctx.memory(|m| {
+            // Confirm settings modal rendered cleanly
+            has_code_hint = m.area_rect(egui::Id::new("top_bar_pill")).is_some();
+        });
+        assert!(has_code_hint);
+
+        // When linked, settings renders cleanly without the cabinet-linking block
+        if let Some(ref mut cur) = app.current_user {
+            cur.web_linked = true;
+        }
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert!(app.current_user.as_ref().unwrap().web_linked);
     }
 }

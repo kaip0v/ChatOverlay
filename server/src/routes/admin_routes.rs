@@ -3,14 +3,19 @@ use crate::auth::{
     issue_admin_session_token, verify_admin_session_token, AdminUser, ADMIN_COOKIE_NAME,
 };
 use crate::db::{
-    apply_global_ban, approve_security_alert, block_device_from_alert, create_chat_announcement,
+    admin_create_or_link_roblox_account, apply_global_ban, approve_manual_link_request,
+    approve_security_alert, block_device_from_alert, create_chat_announcement,
     delete_chat_announcement, dismiss_report, fetch_public_user_summaries, fetch_user_detail,
-    fetch_web_admin_sender, get_chat_announcement_by_id, grant_badge, grant_verification,
-    ignore_security_alert, list_active_bans, list_chat_announcements, list_open_reports,
-    list_open_security_alerts, list_player_diagnostics, list_user_ids_for_target,
-    list_users_paginated, load_recent_room_messages, load_report_chat_transcript,
-    purge_user_messages_from_db, revoke_badge, revoke_global_ban, revoke_verification,
-    set_user_custom_tags, set_user_role_color, toggle_chat_announcement, ActiveBanRow,
+    fetch_web_account_detail, fetch_web_admin_sender, find_local_roblox_profile,
+    get_chat_announcement_by_id, grant_badge, grant_verification, ignore_security_alert,
+    list_active_bans, list_chat_announcements, list_existing_profile_prefixes,
+    list_open_reports, list_open_security_alerts, list_pending_manual_link_requests,
+    list_player_diagnostics, list_user_ids_for_target, list_users_paginated,
+    list_web_accounts_paginated, load_recent_room_messages, load_report_chat_transcript,
+    purge_user_messages_from_db, reject_manual_link_request, revoke_badge, revoke_global_ban,
+    revoke_verification, set_user_custom_tags, set_user_role_color, toggle_chat_announcement,
+    unlink_web_account_profile, update_web_account_display_name, ActiveBanRow,
+    ManualLinkRequestAdminView,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState, KickSignal};
@@ -24,9 +29,12 @@ use axum::Json;
 use chatoverlay_shared::{
     classify_and_format_message, encode_server_packet, sanitize_message_text, validate_room_id,
     AdminAnnouncementRequest, AdminAnnouncementView, AdminBadgeRequest, AdminBanRequest,
-    AdminColorRequest, AdminCustomTagsRequest, AdminPlayerDiagnosticView, AdminReportView,
-    AdminSecurityAlertView, AdminUserDetailView, AdminUsersPage, AdminVerifyRequest,
-    ChatAnnouncement, ChatMessage, ServerPacket, UpdateManifest, UserSummary,
+    AdminColorRequest, AdminCreateRobloxAccountRequest, AdminCustomTagsRequest,
+    AdminLinkWebAccountProfileRequest, AdminPlayerDiagnosticView, AdminProfilePrefixPreset,
+    AdminReportView, AdminSecurityAlertView, AdminUnlinkWebAccountRequest,
+    AdminUpdateWebAccountRequest, AdminUserDetailView, AdminUsersPage, AdminVerifyRequest,
+    AdminWebAccountDetail, AdminWebAccountsPage, ChatAnnouncement, ChatMessage, ServerPacket,
+    UpdateManifest, UserSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -106,6 +114,10 @@ pub async fn report_chat_css() -> Response {
 
 pub async fn web_common_css() -> Response {
     static_asset("text/css; charset=utf-8", include_str!("../web_common.css"))
+}
+
+pub async fn web_common_js() -> Response {
+    static_asset("application/javascript; charset=utf-8", include_str!("../web_common.js"))
 }
 
 pub async fn home_page() -> Response {
@@ -233,8 +245,21 @@ pub async fn create_admin_session(
     Ok(resp)
 }
 
-pub async fn logout_admin_session() -> Response {
-    let cookie = format!("{ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+pub async fn logout_admin_session(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let is_https = peer.ip().is_loopback()
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(|p| p.eq_ignore_ascii_case("https"))
+            .unwrap_or(false);
+    let cookie = if is_https {
+        format!("{ADMIN_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0")
+    } else {
+        format!("{ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+    };
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     resp.headers_mut()
         .insert(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
@@ -891,6 +916,8 @@ pub struct AdminOverviewResponse {
     pub active_rooms: usize,
     pub latest_release: Option<UpdateManifest>,
     pub github_releases_url: &'static str,
+    #[serde(default)]
+    pub preview_profiles: Vec<UserSummary>,
 }
 
 pub async fn admin_overview_handler(
@@ -905,6 +932,7 @@ pub async fn admin_overview_handler(
         active_rooms,
         latest_release,
         github_releases_url: "https://github.com/kaip0v/ChatOverlay/releases/latest",
+        preview_profiles: Vec::new(),
     }))
 }
 
@@ -913,12 +941,16 @@ pub struct AdminSessionRoomView {
     pub scoped_key: String,
     pub version_tag: String,
     pub room_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub game_name: Option<String>,
     pub online_count: u32,
     pub members: Vec<UserSummary>,
     pub last_message_at: Option<i64>,
     pub last_preview: Option<String>,
     pub recent_count: usize,
     pub message_count: i64,
+    #[serde(default)]
+    pub hidden_on_site: bool,
 }
 
 #[derive(Serialize)]
@@ -945,15 +977,20 @@ pub(super) async fn build_active_sessions_response(
         .into_iter()
         .filter(|s| s.online_count > 0 && !s.room_id.starts_with("dm:"))
         .collect();
+    let mut place_ids = Vec::new();
     let mut all_member_ids = Vec::new();
     let mut seen = HashSet::new();
     for s in &snapshots {
+        if let Some(pid) = extract_place_id(&s.room_id) {
+            place_ids.push(pid.to_string());
+        }
         for uid in &s.member_ids {
             if seen.insert(uid.clone()) {
                 all_member_ids.push(uid.clone());
             }
         }
     }
+    let place_names = state.resolve_place_names(&place_ids).await;
     let member_summaries =
         fetch_public_user_summaries(&state.pool, &state.config, &all_member_ids, None)
             .await
@@ -965,6 +1002,7 @@ pub(super) async fn build_active_sessions_response(
 
     let mut active_rooms = Vec::with_capacity(snapshots.len());
     for s in snapshots {
+        let game_name = extract_place_id(&s.room_id).and_then(|pid| place_names.get(pid).cloned());
         let members = s
             .member_ids
             .iter()
@@ -974,12 +1012,14 @@ pub(super) async fn build_active_sessions_response(
             scoped_key: s.scoped_key,
             version_tag: s.version_tag,
             room_id: s.room_id,
+            game_name,
             online_count: s.online_count,
             members,
             last_message_at: s.last_message_at,
             last_preview: s.last_preview,
             recent_count: s.recent_count,
             message_count: s.recent_count as i64,
+            hidden_on_site: s.hidden_on_site,
         });
     }
 
@@ -1000,9 +1040,26 @@ pub struct SessionMessagesQuery {
 pub struct AdminSessionMessagesResponse {
     pub scoped_key: String,
     pub room_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub game_name: Option<String>,
     pub version_tag: String,
     pub messages: Vec<ChatMessage>,
+    pub announcements: Vec<ChatAnnouncement>,
     pub online_members: Vec<UserSummary>,
+}
+
+fn extract_place_id(room_id: &str) -> Option<&str> {
+    if let Some(rest) = room_id.strip_prefix("inst:") {
+        let pid = rest.split(':').next()?;
+        if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+            return Some(pid);
+        }
+    } else if let Some(pid) = room_id.strip_prefix("world:") {
+        if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+            return Some(pid);
+        }
+    }
+    None
 }
 
 pub(super) fn parse_scoped_key(scoped_key: &str) -> Result<(String, String), AppError> {
@@ -1058,12 +1115,28 @@ pub(super) async fn build_session_messages_response(
             .await
             .unwrap_or_default()
     };
+    let game_name = if let Some(pid) = extract_place_id(&room_id) {
+        state
+            .resolve_place_names(&[pid.to_string()])
+            .await
+            .remove(pid)
+    } else {
+        None
+    };
+
+    let announcements = if room_id.starts_with("dm:") {
+        Vec::new()
+    } else {
+        state.get_room_announcements(&scoped_key).await
+    };
 
     Ok(AdminSessionMessagesResponse {
         scoped_key,
         room_id,
+        game_name,
         version_tag,
         messages,
+        announcements,
         online_members,
     })
 }
@@ -1165,6 +1238,7 @@ async fn broadcast_announcement_global(state: &AppState, view: &AdminAnnouncemen
     }) {
         state.hub.broadcast_to_all_online(Arc::new(encoded)).await;
     }
+    state.record_room_announcement(None, ann.clone()).await;
     state.emit_admin_event(AdminLiveEvent::RoomAnnouncement {
         scoped_key: None,
         announcement: ann,
@@ -1223,8 +1297,404 @@ pub async fn delete_announcement_handler(
 ) -> Result<Json<serde_json::Value>, AppError> {
     delete_chat_announcement(&state.pool, &id).await?;
     state.refresh_announcements_cache().await;
+    state.remove_announcement_by_id(&id).await;
     state.emit_admin_event(AdminLiveEvent::AnnouncementsChanged);
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct ApproveManualLinkRequest {
+    pub roblox_user_id: String,
+    #[serde(default)]
+    pub roblox_username: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RobloxUserLookup {
+    name: Option<String>,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+}
+
+pub async fn get_manual_links_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> Result<Json<Vec<ManualLinkRequestAdminView>>, AppError> {
+    let list = list_pending_manual_link_requests(&state.pool).await?;
+    Ok(Json(list))
+}
+
+pub async fn approve_manual_link_handler(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<String>,
+    Json(req): Json<ApproveManualLinkRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let rbx_id = req.roblox_user_id.trim();
+    if rbx_id.is_empty()
+        || rbx_id.len() > 20
+        || !rbx_id.bytes().all(|b| b.is_ascii_digit())
+        || rbx_id.parse::<u64>().ok().filter(|n| *n > 0).is_none()
+    {
+        return Err(AppError::BadRequest(
+            "Введите корректный числовой Roblox User ID".to_string(),
+        ));
+    }
+
+    let mut resolved_username = req
+        .roblox_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut resolved_display: Option<String> = None;
+
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        let url = format!("https://users.roblox.com/v1/users/{rbx_id}");
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(info) = resp.json::<RobloxUserLookup>().await {
+                    if let Some(name) = info.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                        resolved_username = Some(name);
+                    }
+                    if let Some(disp) = info.display_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                        resolved_display = Some(disp);
+                    }
+                }
+            }
+        }
+    }
+
+    let (web_id, linked_user_id) = approve_manual_link_request(
+        &state.pool,
+        &id,
+        rbx_id,
+        resolved_username.as_deref(),
+        resolved_display.as_deref(),
+        &admin.username,
+    )
+    .await?;
+
+    state.emit_admin_event(AdminLiveEvent::ManualLinksChanged);
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(web_id),
+    });
+    state.emit_admin_event(AdminLiveEvent::UserChanged {
+        user_id: Some(linked_user_id.clone()),
+    });
+    broadcast_user_profile_refresh(&state, &linked_user_id).await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "user_id": linked_user_id,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct RejectManualLinkRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+pub async fn reject_manual_link_handler(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<String>,
+    Json(req): Json<RejectManualLinkRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    reject_manual_link_request(&state.pool, &id, req.reason.as_deref(), &admin.username).await?;
+    state.emit_admin_event(AdminLiveEvent::ManualLinksChanged);
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged { account_id: None });
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn list_accounts_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Query(query): Query<LookupQuery>,
+) -> Result<Json<AdminWebAccountsPage>, AppError> {
+    let (online_ids, in_game_ids) = state.hub.online_presence().await;
+    let page = list_web_accounts_paginated(
+        &state.pool,
+        query.q.as_deref().unwrap_or(""),
+        query.sort.as_deref().unwrap_or("last_login"),
+        query.page.unwrap_or(1),
+        query.limit.unwrap_or(50),
+        &online_ids,
+        &in_game_ids,
+    )
+    .await?;
+    Ok(Json(page))
+}
+
+pub async fn get_account_detail_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(account_id): Path<String>,
+) -> Result<Json<AdminWebAccountDetail>, AppError> {
+    let (online_ids, in_game_ids) = state.hub.online_presence().await;
+    let detail = fetch_web_account_detail(&state.pool, &account_id, &online_ids, &in_game_ids)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Аккаунт не найден".to_string()))?;
+    Ok(Json(detail))
+}
+
+pub async fn update_account_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(account_id): Path<String>,
+    Json(req): Json<AdminUpdateWebAccountRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let display_name = update_web_account_display_name(&state.pool, &account_id, &req.display_name).await?;
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(account_id),
+    });
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "display_name": display_name,
+    })))
+}
+
+pub async fn unlink_account_profile_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(account_id): Path<String>,
+    Json(req): Json<AdminUnlinkWebAccountRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let unlinked_uid =
+        unlink_web_account_profile(&state.pool, &account_id, req.roblox_user_id.trim()).await?;
+    if let Some(uid) = unlinked_uid {
+        broadcast_user_profile_refresh(&state, &uid).await;
+    }
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(account_id),
+    });
+    state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: None });
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RobloxUsernameLookupResp {
+    #[serde(default)]
+    data: Vec<RobloxUsernameLookupItem>,
+}
+
+#[derive(Deserialize)]
+struct RobloxUsernameLookupItem {
+    id: Option<u64>,
+    name: Option<String>,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+}
+
+async fn resolve_roblox_identity_from_inputs(
+    pool: &sqlx::SqlitePool,
+    existing_user_id: Option<&str>,
+    raw_id: Option<&str>,
+    raw_username: Option<&str>,
+    raw_display_name: Option<&str>,
+) -> Result<(Option<String>, String, String, String), AppError> {
+    if let Some((uid, rbx_id, rbx_name, rbx_disp)) =
+        find_local_roblox_profile(pool, raw_username, existing_user_id).await?
+    {
+        return Ok((Some(uid), rbx_id, rbx_name, rbx_disp));
+    }
+
+    let mut rbx_id = raw_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref id_str) = rbx_id {
+        if id_str.len() > 20
+            || !id_str.bytes().all(|b| b.is_ascii_digit())
+            || id_str.parse::<u64>().ok().filter(|n| *n > 0).is_none()
+        {
+            return Err(AppError::BadRequest(
+                "Введите корректный числовой Roblox User ID".to_string(),
+            ));
+        }
+    }
+
+    let mut rbx_username = raw_username
+        .map(str::trim)
+        .map(|s| s.trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut rbx_display = raw_display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        if let Some(ref id_str) = rbx_id {
+            let url = format!("https://users.roblox.com/v1/users/{id_str}");
+            if let Ok(resp) = client.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(info) = resp.json::<RobloxUserLookup>().await {
+                        if rbx_username.is_none() {
+                            rbx_username = info
+                                .name
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
+                        if rbx_display.is_none() {
+                            rbx_display = info
+                                .display_name
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
+                    }
+                }
+            }
+        } else if let Some(ref uname) = rbx_username {
+            let body = serde_json::json!({
+                "usernames": [uname],
+                "excludeBannedUsers": false
+            });
+            if let Ok(resp) = client
+                .post("https://users.roblox.com/v1/usernames/users")
+                .json(&body)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(parsed) = resp.json::<RobloxUsernameLookupResp>().await {
+                        if let Some(first) = parsed.data.into_iter().next() {
+                            if let Some(num) = first.id.filter(|n| *n > 0) {
+                                rbx_id = Some(num.to_string());
+                            }
+                            if let Some(nm) = first.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                                rbx_username = Some(nm);
+                            }
+                            if rbx_display.is_none() {
+                                rbx_display = first
+                                    .display_name
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let final_id = rbx_id.ok_or_else(|| {
+        AppError::BadRequest(
+            "Укажите Roblox ID (или существующий ник, который удаётся найти в Roblox)"
+                .to_string(),
+        )
+    })?;
+    let final_username = rbx_username.unwrap_or_else(|| format!("rbx_{final_id}"));
+    let final_display = rbx_display.unwrap_or_else(|| final_username.clone());
+    Ok((None, final_id, final_username, final_display))
+}
+
+pub async fn get_profile_prefixes_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> Result<Json<Vec<AdminProfilePrefixPreset>>, AppError> {
+    Ok(Json(list_existing_profile_prefixes(&state.pool).await?))
+}
+
+pub async fn create_roblox_account_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Json(req): Json<AdminCreateRobloxAccountRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (local_uid, rbx_id, rbx_username, rbx_display) = resolve_roblox_identity_from_inputs(
+        &state.pool,
+        None,
+        req.roblox_user_id.as_deref(),
+        req.roblox_username.as_deref(),
+        req.display_name.as_deref(),
+    )
+    .await?;
+
+    let (user_id, bound_web_id) = admin_create_or_link_roblox_account(
+        &state.pool,
+        &rbx_id,
+        &rbx_username,
+        &rbx_display,
+        req.web_account_id.as_deref(),
+        local_uid.as_deref(),
+        req.custom_prefix.as_deref(),
+        req.custom_prefix_color.as_deref(),
+        req.custom_nick.as_deref(),
+        req.role_color.as_deref(),
+    )
+    .await?;
+
+    state.hub.invalidate_cached_user(&user_id).await;
+    broadcast_user_profile_refresh(&state, &user_id).await;
+    state.emit_admin_event(AdminLiveEvent::UserChanged {
+        user_id: Some(user_id.clone()),
+    });
+    if let Some(wid) = bound_web_id {
+        state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+            account_id: Some(wid),
+        });
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "user_id": user_id,
+        "roblox_user_id": rbx_id,
+        "roblox_username": rbx_username,
+        "display_name": rbx_display,
+    })))
+}
+
+pub async fn link_account_profile_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(account_id): Path<String>,
+    Json(req): Json<AdminLinkWebAccountProfileRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (local_uid, rbx_id, rbx_username, rbx_display) = resolve_roblox_identity_from_inputs(
+        &state.pool,
+        req.existing_user_id.as_deref(),
+        req.roblox_user_id.as_deref(),
+        req.roblox_username.as_deref(),
+        req.display_name.as_deref(),
+    )
+    .await?;
+
+    let (user_id, _) = admin_create_or_link_roblox_account(
+        &state.pool,
+        &rbx_id,
+        &rbx_username,
+        &rbx_display,
+        Some(&account_id),
+        local_uid.as_deref(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+
+    state.hub.invalidate_cached_user(&user_id).await;
+    broadcast_user_profile_refresh(&state, &user_id).await;
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(account_id),
+    });
+    state.emit_admin_event(AdminLiveEvent::UserChanged {
+        user_id: Some(user_id.clone()),
+    });
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "user_id": user_id,
+        "roblox_user_id": rbx_id,
+        "roblox_username": rbx_username,
+    })))
 }
 
 #[cfg(test)]
@@ -1292,9 +1762,9 @@ mod tests {
             .register_online_user("u_p1", 1, "ver1".to_string(), tx)
             .await;
         let scoped = crate::state::scoped_room_key("ver1", "inst:555:abc");
-        let (mut room_rx, _, _, _, _) = state
+        let (mut room_rx, _, _, _, _, _) = state
             .hub
-            .subscribe(&scoped, 1, "u_p1", Vec::new())
+            .subscribe(&scoped, 1, "u_p1", Vec::new(), false)
             .await;
 
         let admin = AdminUser {
@@ -1349,5 +1819,175 @@ mod tests {
         .unwrap();
         assert_eq!(msgs_resp.messages.len(), 1);
         assert!(msgs_resp.messages[0].from_web);
+    }
+
+    #[tokio::test]
+    async fn room_and_global_announcements_both_persist_and_delete() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+        let state = AppState::new(pool.clone(), cfg);
+        let scoped = crate::state::scoped_room_key("ver1", "inst:777:xyz");
+        let _sub = state
+            .hub
+            .subscribe(&scoped, 1, "u_ann", Vec::new(), false)
+            .await;
+
+        let ad = crate::db::create_chat_announcement(
+            &pool,
+            &chatoverlay_shared::AdminAnnouncementRequest {
+                kind: chatoverlay_shared::AnnouncementKind::Ad,
+                title: "Реклама".to_string(),
+                subtitle: "Подпись".to_string(),
+                url: None,
+                every_n_messages: Some(1),
+                send_now: false,
+            },
+            "admin-web",
+        )
+        .await
+        .unwrap();
+        let notice = crate::db::create_chat_announcement(
+            &pool,
+            &chatoverlay_shared::AdminAnnouncementRequest {
+                kind: chatoverlay_shared::AnnouncementKind::AdminNotice,
+                title: "Важно".to_string(),
+                subtitle: String::new(),
+                url: None,
+                every_n_messages: Some(1),
+                send_now: true,
+            },
+            "admin-web",
+        )
+        .await
+        .unwrap();
+
+        state.refresh_announcements_cache().await;
+        broadcast_announcement_global(&state, &notice).await;
+        state
+            .maybe_inject_room_announcement(&scoped, "inst:777:xyz")
+            .await;
+
+        let resp = build_session_messages_response(&state, scoped.clone())
+            .await
+            .unwrap();
+        assert!(resp
+            .announcements
+            .iter()
+            .any(|a| a.kind == chatoverlay_shared::AnnouncementKind::Ad));
+        assert!(resp
+            .announcements
+            .iter()
+            .any(|a| a.kind == chatoverlay_shared::AnnouncementKind::AdminNotice));
+
+        state.remove_announcement_by_id(&ad.id).await;
+        let resp_after = build_session_messages_response(&state, scoped)
+            .await
+            .unwrap();
+        assert!(!resp_after
+            .announcements
+            .iter()
+            .any(|a| a.kind == chatoverlay_shared::AnnouncementKind::Ad));
+        assert!(resp_after
+            .announcements
+            .iter()
+            .any(|a| a.kind == chatoverlay_shared::AnnouncementKind::AdminNotice));
+    }
+
+    #[tokio::test]
+    async fn admin_create_roblox_with_prefix_and_hidden_private_room_toggle() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+        let state = AppState::new(pool.clone(), cfg);
+
+        let cab = crate::db::create_email_web_account(&pool, "adm-test@example.com", "pw", "AdmCab")
+            .await
+            .unwrap();
+
+        let (uid1, _) = admin_create_or_link_roblox_account(
+            &pool,
+            "111222333",
+            "FirstRbx",
+            "First Display",
+            None,
+            None,
+            Some("[РУГВ]"),
+            Some("#39D8B0"),
+            None,
+            Some("#60A5FA"),
+        )
+        .await
+        .unwrap();
+
+        let prefixes = list_existing_profile_prefixes(&pool).await.unwrap();
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(prefixes[0].custom_prefix, "[РУГВ]");
+        assert_eq!(prefixes[0].custom_prefix_color.as_deref(), Some("#39D8B0"));
+
+        let (uid2, wid) = admin_create_or_link_roblox_account(
+            &pool,
+            "111222333",
+            "FirstRbx",
+            "First Display",
+            Some(&cab.id),
+            Some(&uid1),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(uid1, uid2);
+        assert_eq!(wid.as_deref(), Some(cab.id.as_str()));
+
+        let detail = fetch_web_account_detail(&pool, &cab.id, &HashSet::new(), &HashSet::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.account.linked_profiles.len(), 1);
+        assert_eq!(detail.account.linked_profiles[0].custom_prefix.as_deref(), Some("[РУГВ]"));
+        assert!(!detail.account.linked_profiles[0].verified);
+
+        // Pre-linked profile without any actual Roblox login must NOT show up in Users tab,
+        // yet CAN send messages from the web cabinet!
+        let users_before = list_users_paginated(&pool, "", "last_seen", 1, 50, &HashSet::new(), &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(users_before.total, 0);
+        assert!(
+            crate::db::get_linked_profile_for_web_send(&pool, &state.config, &cab.id, &uid1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        crate::db::record_user_telemetry(&pool, &uid1, Some("ip:test"), Some("hw:test"), Some("111222333"), Some("FirstRbx"))
+            .await
+            .unwrap();
+        let users_after = list_users_paginated(&pool, "", "last_seen", 1, 50, &HashSet::new(), &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(users_after.total, 1);
+
+        let scoped_priv = crate::state::scoped_room_key("ver1", "inst:891852901:priv-job");
+        let (_, _, _, _, _, visible_initial) = state
+            .hub
+            .subscribe(&scoped_priv, 77, &uid1, Vec::new(), true)
+            .await;
+        assert!(!visible_initial);
+        assert!(state.hub.is_room_hidden_on_site(&scoped_priv).await);
+
+        let admin = AdminUser {
+            username: "admin-web".to_string(),
+        };
+        let sess_hidden = build_active_sessions_response(&state).await.unwrap();
+        assert_eq!(sess_hidden.active_rooms.len(), 1);
+        assert!(sess_hidden.active_rooms[0].hidden_on_site);
+
+        assert!(state.hub.set_room_site_visibility(&scoped_priv, true).await);
+        assert!(!state.hub.is_room_hidden_on_site(&scoped_priv).await);
+        let sess_visible = build_active_sessions_response(&state).await.unwrap();
+        assert!(!sess_visible.active_rooms[0].hidden_on_site);
+        let _ = admin;
     }
 }

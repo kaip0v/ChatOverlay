@@ -1,22 +1,23 @@
-(function () {
+(() => {
   'use strict';
 
+  const CO = window.CO;
   const tabs = document.querySelectorAll('.legal-tab');
   const panels = document.querySelectorAll('[data-legal-panel]');
 
   function switchDoc(docKey) {
-    tabs.forEach(function (t) {
+    tabs.forEach((t) => {
       const active = t.dataset.legalTab === docKey;
       t.classList.toggle('is-active', active);
       t.setAttribute('aria-selected', active ? 'true' : 'false');
     });
-    panels.forEach(function (p) {
+    panels.forEach((p) => {
       p.classList.toggle('hidden', p.dataset.legalPanel !== docKey);
     });
   }
 
-  tabs.forEach(function (t) {
-    t.addEventListener('click', function () {
+  tabs.forEach((t) => {
+    t.addEventListener('click', () => {
       const key = t.dataset.legalTab || 'privacy';
       switchDoc(key);
       if (history.replaceState) {
@@ -29,12 +30,5 @@
     switchDoc('rules');
   }
 
-  const menuToggleBtn = document.getElementById('menuToggleBtn');
-  const mobileMenuPanel = document.getElementById('mobileMenuPanel');
-  if (menuToggleBtn && mobileMenuPanel) {
-    menuToggleBtn.addEventListener('click', function () {
-      const h = mobileMenuPanel.classList.toggle('hidden');
-      menuToggleBtn.setAttribute('aria-expanded', h ? 'false' : 'true');
-    });
-  }
+  CO.boot();
 })();

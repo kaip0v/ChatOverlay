@@ -26,22 +26,27 @@
 
           <nav class="nav-pills" aria-label="Основная навигация">
             <a href="/" class="nav-pill">Главная</a>
+            <a href="/privacy" class="nav-pill is-active" aria-current="page">Приватность</a>
             <a href="/sessions" class="nav-pill">Сессии и чат</a>
-            <a href="/cabinet" class="nav-pill">Кабинет</a>
-            <a href="/privacy" class="nav-pill is-active" aria-current="page">Приватность и правила</a>
           </nav>
 
           <div class="topbar-right">
-            <a href="https://github.com/kaip0v/ChatOverlay/releases/latest" class="btn-top-action" target="_blank" rel="noopener noreferrer">Скачать</a>
+            <div id="topLivePill" class="live-pill tabular" title="В игре / всего запущено клиентов">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="topOnlineCount">0 в игре · 0 онлайн</span>
+            </div>
+            <a href="/cabinet" class="btn-cabinet-nav">Личный кабинет</a>
+            <button id="btnLogout" class="btn-top-action hidden" type="button">Выйти</button>
             <button type="button" class="menu-toggle" id="menuToggleBtn" aria-expanded="false" aria-controls="mobileMenuPanel">Меню</button>
           </div>
         </div>
 
         <nav id="mobileMenuPanel" class="mobile-menu-panel hidden" aria-label="Мобильное меню">
           <a href="/" class="mobile-menu-link">Главная</a>
+          <a href="/privacy" class="mobile-menu-link is-active">Приватность</a>
           <a href="/sessions" class="mobile-menu-link">Сессии и чат</a>
-          <a href="/cabinet" class="mobile-menu-link">Кабинет</a>
-          <a href="/privacy" class="mobile-menu-link is-active">Приватность и правила</a>
+          <a href="/cabinet" class="mobile-menu-link">Личный кабинет</a>
+          <button id="btnMobileLogout" type="button" class="mobile-menu-link mobile-logout-btn hidden">Выйти</button>
         </nav>
       </div>
     </header>
@@ -83,7 +88,7 @@
           <section id="priv-collected" class="prose-section">
             <h2>2. Какие данные собираются при входе на сайт и в оверлее</h2>
             <ul class="prose-list">
-              <li><strong>Кабинет на сайте (Google OAuth или почта):</strong> идентификатор Google (<code>sub</code>) либо e-mail и хеш пароля (<code>Argon2id</code>), отображаемое имя и привязанные игровые профили — хранятся до отвязки или удаления кабинета.</li>
+              <li><strong>Кабинет на сайте (Google OAuth):</strong> идентификатор Google (<code>sub</code>), e-mail, отображаемое имя и привязанные игровые профили — хранятся до отвязки или удаления кабинета.</li>
               <li><strong>Сессии и технические cookies:</strong> <code>HttpOnly</code>-cookie авторизации в браузере и зашифрованные токены в Windows DPAPI / Credential Manager — хранятся до выхода или истечения срока.</li>
               <li><strong>Игровой профиль Roblox:</strong> публичный <code>Roblox User ID</code> и <code>username / displayName</code> (для подтверждения владения профилем, значков и защиты от твинков).</li>
               <li><strong>Технические идентификаторы безопасности:</strong> односторонние криптографические хеши (<code>SHA-256</code> с солью) IP-адреса и устройства (<code>HWID</code>) — для предотвращения обхода блокировок и восстановления сессий.</li>
@@ -104,7 +109,7 @@
                 </thead>
                 <tbody>
                   <tr>
-                    <td>Google sub / Email и хеш пароля (Argon2)</td>
+                    <td>Google sub / Email</td>
                     <td>Авторизация в личном кабинете на сайте</td>
                     <td>До удаления аккаунта</td>
                   </tr>
@@ -135,7 +140,7 @@
 
           <section id="priv-third-party" class="prose-section">
             <h2>4. Передача третьим лицам</h2>
-            <p>Данные и хеши пользователей не продаются, не сдаются в аренду и не передаются рекламным сетям или брокерам данных. Вход через Google использует только базовые разрешения (<code>openid</code>, <code>email</code>, <code>profile</code>) для идентификации вашего кабинета. При верификации профиля по описанию сервер обращается только к публичному Users API Roblox.</p>
+            <p>Данные и хеши пользователей не продаются, не сдаются в аренду и не передаются рекламным сетям или брокерам данных. Вход через Google использует только базовые разрешения (<code>openid</code>, <code>email</code>, <code>profile</code>) для идентификации вашего кабинета.</p>
           </section>
 
           <section id="priv-rights" class="prose-section">
@@ -219,6 +224,7 @@
     </footer>
   </div>
 
+  <script src="/web-common.js"></script>
   <script src="/legal.js"></script>
 </body>
 </html>

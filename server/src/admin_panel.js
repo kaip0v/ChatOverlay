@@ -3,20 +3,32 @@
 
   let csrfToken = sessionStorage.getItem('co_csrf') || '';
   let currentDetail = null;
+  let currentAccountDetail = null;
+  let cachedPrefixPresets = [];
+  let cachedUsersSample = [];
   let activeDashboardTab = 'moderation';
   let usersPage = 1;
   let usersTotal = 0;
+  let accountsPage = 1;
+  let accountsTotal = 0;
   let adminEventSource = null;
+  let webEventSource = null;
+  let overviewTimer = null;
+  let toastTimer = null;
   const livePending = {
     reports: false,
     alerts: false,
     bans: false,
     users: false,
+    accounts: false,
     announcements: false,
-    modal: false
+    manualLinks: false,
+    modal: false,
+    accountModal: false
   };
   let liveFlushTimer = null;
   const USERS_PAGE_SIZE = 100;
+  const ACCOUNTS_PAGE_SIZE = 50;
 
   const BADGE_META = {
     verified: { label: 'Верифицирован', color: '#0066FF' },
@@ -29,25 +41,93 @@
   const BADGE_PRESETS = ['alpha_tester', 'developer', 'bug_hunter', 'mod', 'vip'];
 
   const el = (id) => document.getElementById(id);
-  const statusEl = el('status');
   const loginBox = el('loginBox');
   const appBody = el('appBody');
   const modalBackdrop = el('userModalBackdrop');
+  const accountModalBackdrop = el('accountModalBackdrop');
 
-  function setStatus(msg, isError) {
-    statusEl.textContent = msg;
-    statusEl.style.color = isError ? '#fa777c' : '#8c95a6';
+  function setStatus(msg, isError, quiet) {
+    const loginBanner = el('loginStatusBanner');
+    const toast = el('adminToast');
+    const isAuthed = appBody && !appBody.classList.contains('hidden');
+    if (!isAuthed) {
+      if (loginBanner && msg) {
+        loginBanner.textContent = msg;
+        loginBanner.classList.toggle('is-error', Boolean(isError));
+        loginBanner.classList.remove('hidden');
+      }
+      if (toast) toast.classList.add('hidden');
+      return;
+    }
+    if (loginBanner) loginBanner.classList.add('hidden');
+    if (quiet || !toast || !msg) return;
+    toast.textContent = msg;
+    toast.classList.toggle('is-error', Boolean(isError));
+    toast.classList.remove('hidden');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.add('hidden'), isError ? 4200 : 2800);
+  }
+
+  function updateTopbarCounts(data) {
+    const pill = el('topOnlineCount');
+    if (!pill || !data) return;
+    const inGame = data.in_game_online ?? 0;
+    const total = data.total_online ?? 0;
+    pill.textContent = inGame + ' в игре · ' + total + ' онлайн';
+  }
+
+  async function loadOverviewCounts() {
+    try {
+      const res = await fetch('/api/web/overview', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (data) updateTopbarCounts(data);
+    } catch (_) {}
+  }
+
+  function scheduleOverview() {
+    if (overviewTimer) return;
+    overviewTimer = setTimeout(() => {
+      overviewTimer = null;
+      loadOverviewCounts();
+    }, 180);
+  }
+
+  function connectWebOverviewEvents() {
+    if (webEventSource || typeof EventSource === 'undefined') return;
+    const es = new EventSource('/api/web/events');
+    webEventSource = es;
+    es.addEventListener('web_update', (ev) => {
+      try {
+        const evt = JSON.parse(ev.data || '{}');
+        if (evt.type === 'presence_changed' || evt.type === 'rooms_changed') {
+          scheduleOverview();
+        }
+      } catch (_) {}
+    });
+  }
+
+  function disconnectWebOverviewEvents() {
+    if (webEventSource) {
+      webEventSource.close();
+      webEventSource = null;
+    }
   }
 
   function showAuthed(authed) {
     loginBox.classList.toggle('hidden', authed);
     appBody.classList.toggle('hidden', !authed);
-    const topNav = el('topNav');
-    if (topNav) topNav.classList.toggle('hidden', !authed);
+    if (el('btnLogout')) el('btnLogout').classList.toggle('hidden', !authed);
+    if (el('btnMobileLogout')) el('btnMobileLogout').classList.toggle('hidden', !authed);
+    if (el('navAdminPill')) el('navAdminPill').classList.toggle('hidden', !authed);
+    if (el('mobileAdminLink')) el('mobileAdminLink').classList.toggle('hidden', !authed);
     if (authed) {
+      if (el('loginStatusBanner')) el('loginStatusBanner').classList.add('hidden');
+      disconnectWebOverviewEvents();
       connectAdminEvents();
     } else {
       disconnectAdminEvents();
+      connectWebOverviewEvents();
     }
   }
 
@@ -212,15 +292,20 @@
     activeDashboardTab = tab;
     const isMod = tab === 'moderation';
     const isUsers = tab === 'users';
+    const isAcc = tab === 'accounts';
     const isAnn = tab === 'announcements';
     el('moderationPane').classList.toggle('hidden', !isMod);
     el('usersPane').classList.toggle('hidden', !isUsers);
+    el('accountsPane').classList.toggle('hidden', !isAcc);
     el('announcementsPane').classList.toggle('hidden', !isAnn);
     el('btnTabModeration').classList.toggle('primary', isMod);
     el('btnTabUsers').classList.toggle('primary', isUsers);
+    el('btnTabAccounts').classList.toggle('primary', isAcc);
     el('btnTabAnnouncements').classList.toggle('primary', isAnn);
     if (isUsers) {
       loadUsersPage(usersPage);
+    } else if (isAcc) {
+      loadAccountsPage(accountsPage);
     } else if (isAnn) {
       loadAnnouncements();
     }
@@ -240,8 +325,8 @@
       csrfToken = data.csrf_token || '';
       sessionStorage.setItem('co_csrf', csrfToken);
       showAuthed(true);
-      setStatus('Сессия активна');
       await loadAll();
+      setStatus('Вход выполнен');
     } catch (e) {
       setStatus('Ошибка входа: ' + e.message, true);
     }
@@ -269,8 +354,9 @@
     csrfToken = '';
     sessionStorage.removeItem('co_csrf');
     closeUserModal();
+    closeAccountModal();
     showAuthed(false);
-    setStatus('Сессия завершена');
+    setStatus('Сессия админ-панели завершена');
   }
 
   function disconnectAdminEvents() {
@@ -303,14 +389,28 @@
       livePending.users = false;
       tasks.push(loadUsersPage(usersPage));
     }
+    if (livePending.accounts) {
+      livePending.accounts = false;
+      tasks.push(loadAccountsPage(accountsPage));
+    }
     if (livePending.announcements) {
       livePending.announcements = false;
       tasks.push(loadAnnouncements());
+    }
+    if (livePending.manualLinks) {
+      livePending.manualLinks = false;
+      tasks.push(loadManualLinks());
     }
     if (livePending.modal) {
       livePending.modal = false;
       if (currentDetail) {
         tasks.push(refreshModalIfOpen(true));
+      }
+    }
+    if (livePending.accountModal) {
+      livePending.accountModal = false;
+      if (currentAccountDetail) {
+        tasks.push(refreshAccountModalIfOpen(true));
       }
     }
     await Promise.all(tasks);
@@ -328,7 +428,6 @@
     adminEventSource = es;
     let openedOnce = false;
     es.onopen = () => {
-      setStatus('Подключено (Live)');
       if (openedOnce) {
         loadAll();
       }
@@ -344,13 +443,29 @@
       if (!evt || !evt.type) return;
       if (evt.type === 'presence_changed') {
         livePending.users = true;
+        livePending.accounts = true;
+        scheduleOverview();
         if (currentDetail && (!evt.user_id || evt.user_id === currentDetail.id)) {
           livePending.modal = true;
         }
+        if (currentAccountDetail) {
+          livePending.accountModal = true;
+        }
+      } else if (evt.type === 'rooms_changed') {
+        scheduleOverview();
       } else if (evt.type === 'user_changed') {
         livePending.users = true;
+        livePending.accounts = true;
         if (currentDetail && (!evt.user_id || evt.user_id === currentDetail.id)) {
           livePending.modal = true;
+        }
+        if (currentAccountDetail) {
+          livePending.accountModal = true;
+        }
+      } else if (evt.type === 'web_accounts_changed') {
+        livePending.accounts = true;
+        if (currentAccountDetail && (!evt.account_id || evt.account_id === currentAccountDetail.account.id)) {
+          livePending.accountModal = true;
         }
       } else if (evt.type === 'reports_changed') {
         livePending.reports = true;
@@ -360,9 +475,13 @@
       } else if (evt.type === 'bans_changed') {
         livePending.bans = true;
         livePending.users = true;
+        livePending.accounts = true;
         if (currentDetail) livePending.modal = true;
+        if (currentAccountDetail) livePending.accountModal = true;
       } else if (evt.type === 'announcements_changed') {
         livePending.announcements = true;
+      } else if (evt.type === 'manual_links_changed') {
+        livePending.manualLinks = true;
       }
       scheduleLiveFlush();
     });
@@ -394,6 +513,8 @@
 
   function renderUsersList(pageData) {
     const items = pageData.items || [];
+    cachedUsersSample = items.slice();
+    populateExistingUserSelect();
     const total = pageData.total || 0;
     const totalPages = Math.max(1, Math.ceil(total / (pageData.page_size || USERS_PAGE_SIZE)));
     el('usersPageStats').textContent = items.length + ' / ' + total;
@@ -470,26 +591,499 @@
     }
   }
 
+  function linkMethodLabel(method) {
+    if (method === 'overlay_ticket') return 'Оверлей';
+    if (method === 'overlay_code') return 'Код';
+    if (method === 'manual') return 'Заявка';
+    return method || '—';
+  }
+
+  function manualStatusLabel(status) {
+    if (status === 'pending') return ['Ожидает', 'tag tag-amber'];
+    if (status === 'approved') return ['Одобрена', 'tag tag-mint'];
+    if (status === 'rejected') return ['Отклонена', 'tag tag-red'];
+    return [status || '—', 'tag'];
+  }
+
+  async function loadAccountsPage(page) {
+    accountsPage = Math.max(1, page || 1);
+    const q = (el('accountsFilterInput').value || '').trim();
+    const sort = el('accountsSortSelect').value || 'last_login';
+    try {
+      const data = await api(
+        '/api/admin/accounts?page=' + accountsPage +
+        '&limit=' + ACCOUNTS_PAGE_SIZE +
+        '&sort=' + encodeURIComponent(sort) +
+        '&q=' + encodeURIComponent(q)
+      );
+      accountsTotal = data.total || 0;
+      el('accountTotalCount').textContent = String(accountsTotal);
+      renderAccountsList(data);
+    } catch (e) {
+      setStatus('Ошибка загрузки аккаунтов: ' + e.message, true);
+    }
+  }
+
+  function renderAccountsList(pageData) {
+    const items = pageData.items || [];
+    const total = pageData.total || 0;
+    const totalPages = Math.max(1, Math.ceil(total / (pageData.page_size || ACCOUNTS_PAGE_SIZE)));
+    el('accountsPageStats').textContent = items.length + ' / ' + total;
+    el('accountsPageInfo').textContent = 'Страница ' + pageData.page + ' из ' + totalPages + ' (всего: ' + total + ')';
+    el('btnAccountsPrev').disabled = pageData.page <= 1;
+    el('btnAccountsNext').disabled = pageData.page >= totalPages;
+
+    const root = el('accountsList');
+    clearNode(root);
+    if (!items.length) {
+      root.appendChild(mk('div', { className: 'subcard muted' }, 'Зарегистрированных аккаунтов не найдено.'));
+      return;
+    }
+
+    for (const acc of items) {
+      const card = mk('div', { className: 'account-card' });
+
+      const head = mk('div', { className: 'account-card-head' });
+      const info = mk('div');
+      const title = mk('div', { className: 'account-card-title' });
+      title.appendChild(mk('span', null, acc.display_name || 'Без имени'));
+      if (acc.has_google) {
+        title.appendChild(mk('span', { className: 'tag tag-mint' }, 'Google'));
+      }
+      if (acc.pending_requests_count > 0) {
+        title.appendChild(mk('span', { className: 'tag tag-amber' }, 'Заявки: ' + acc.pending_requests_count));
+      }
+      info.appendChild(title);
+      info.appendChild(mk('div', { className: 'account-card-email' }, acc.email || 'Email не указан'));
+      info.appendChild(mk(
+        'div',
+        { className: 'account-card-meta tabular' },
+        'Рег: ' + fmtTime(acc.created_at) + ' • Вход: ' + fmtTime(acc.last_login_at) + ' • ID: ' + acc.id.slice(0, 8)
+      ));
+      head.appendChild(info);
+
+      const editBtn = mk('button', { className: 'sm', type: 'button' }, 'Редактировать');
+      editBtn.addEventListener('click', () => openAccountModal(acc.id));
+      head.appendChild(editBtn);
+      card.appendChild(head);
+
+      const linkedBox = mk('div', { className: 'account-linked-list' });
+      const profs = acc.linked_profiles || [];
+      if (!profs.length) {
+        linkedBox.appendChild(mk('div', { className: 'muted' }, 'Привязанных профилей Roblox нет'));
+      } else {
+        for (const lp of profs) {
+          const chip = mk('div', { className: 'account-linked-chip' });
+          const main = mk('div', { className: 'account-linked-main' });
+          if (lp.in_game) {
+            main.appendChild(mk('span', { className: 'online-emoji', title: 'На сервере Roblox' }, '🟢'));
+          } else if (lp.is_online) {
+            main.appendChild(mk('span', { className: 'online-emoji', title: 'Запущен оверлей' }, '🟠'));
+          }
+          if (lp.custom_prefix) {
+            const pSpan = mk('span', { className: 'nick-preview' }, lp.custom_prefix);
+            applyColorSpecToSpan(pSpan, lp.custom_prefix_color || '#FFFFFF', lp.roblox_username, '#FFFFFF');
+            main.appendChild(pSpan);
+          }
+          const nameSpan = mk('span', { className: 'account-linked-name' }, lp.roblox_display_name || lp.roblox_username);
+          if (lp.role_color) {
+            applyColorSpecToSpan(nameSpan, lp.role_color, lp.roblox_username);
+          }
+          main.appendChild(nameSpan);
+          if (lp.verified) {
+            main.appendChild(createBadgeSvg('verified', 13));
+          }
+          main.appendChild(mk('span', { className: 'muted tabular' }, '@' + lp.roblox_username + ' • ID: ' + lp.roblox_user_id));
+          if (lp.is_banned) {
+            main.appendChild(mk('span', { className: 'user-status-pill banned' }, 'БАН'));
+          }
+          chip.appendChild(main);
+
+          const right = mk('div', { className: 'row' });
+          right.appendChild(mk('span', { className: 'user-status-pill' }, linkMethodLabel(lp.link_method)));
+          const openProfBtn = mk('button', { className: 'sm', type: 'button' }, 'Профиль');
+          openProfBtn.addEventListener('click', () => openUserModal(lp.user_id || lp.roblox_user_id));
+          right.appendChild(openProfBtn);
+          chip.appendChild(right);
+          linkedBox.appendChild(chip);
+        }
+      }
+      card.appendChild(linkedBox);
+      root.appendChild(card);
+    }
+  }
+
+  async function openAccountModal(accountId, preserveInputs) {
+    const id = String(accountId || '').trim();
+    if (!id) return;
+    try {
+      const detail = await api('/api/admin/accounts/' + encodeURIComponent(id));
+      currentAccountDetail = detail;
+      renderAccountModal(detail, Boolean(preserveInputs));
+      accountModalBackdrop.classList.remove('hidden');
+    } catch (e) {
+      if (!preserveInputs) {
+        setStatus('Не удалось открыть аккаунт: ' + e.message, true);
+      }
+    }
+  }
+
+  function closeAccountModal() {
+    if (accountModalBackdrop) accountModalBackdrop.classList.add('hidden');
+    currentAccountDetail = null;
+  }
+
+  async function refreshAccountModalIfOpen(preserveInputs) {
+    if (currentAccountDetail) {
+      await openAccountModal(currentAccountDetail.account.id, preserveInputs);
+    }
+  }
+
+  function renderAccountModal(detail, preserveInputs) {
+    const acc = detail.account;
+    el('accModalTitle').textContent = (acc.display_name || 'Аккаунт') + (acc.email ? (' — ' + acc.email) : '');
+    el('accModalMeta').textContent = 'Привязано профилей: ' + (acc.linked_profiles || []).length + ' • Заявок в ожидании: ' + acc.pending_requests_count;
+    el('accModalAuthMethod').textContent = acc.has_google ? 'Google OAuth' : (acc.has_password ? 'Email' : 'Веб-кабинет');
+    el('accModalEmail').textContent = acc.email || 'Не указан';
+    el('accModalId').textContent = acc.id;
+    el('accModalCreated').textContent = fmtTime(acc.created_at);
+    el('accModalLastLogin').textContent = fmtTime(acc.last_login_at);
+    if (!preserveInputs) {
+      el('accEditDisplayName').value = acc.display_name || '';
+    }
+
+    const profs = acc.linked_profiles || [];
+    el('accModalLinkedCount').textContent = String(profs.length);
+    const profList = el('accModalProfilesList');
+    clearNode(profList);
+    if (!profs.length) {
+      profList.appendChild(mk('div', { className: 'muted' }, 'Нет привязанных профилей Roblox'));
+    } else {
+      for (const lp of profs) {
+        const row = mk('div', { className: 'dev-row row between' });
+        const left = mk('div');
+        const title = mk('div', { className: 'account-linked-main' });
+        if (lp.in_game) title.appendChild(mk('span', { className: 'online-emoji' }, '🟢'));
+        else if (lp.is_online) title.appendChild(mk('span', { className: 'online-emoji' }, '🟠'));
+        if (lp.custom_prefix) {
+          const pSpan = mk('span', { className: 'nick-preview' }, lp.custom_prefix);
+          applyColorSpecToSpan(pSpan, lp.custom_prefix_color || '#FFFFFF', lp.roblox_username, '#FFFFFF');
+          title.appendChild(pSpan);
+        }
+        const lpName = mk('strong', null, lp.roblox_display_name || lp.roblox_username);
+        if (lp.role_color) applyColorSpecToSpan(lpName, lp.role_color, lp.roblox_username);
+        title.appendChild(lpName);
+        if (lp.verified) title.appendChild(createBadgeSvg('verified', 13));
+        if (lp.is_banned) title.appendChild(mk('span', { className: 'user-status-pill banned' }, 'БАН'));
+        left.appendChild(title);
+        left.appendChild(mk(
+          'div',
+          { className: 'muted tabular' },
+          '@' + lp.roblox_username + ' • Roblox ID: ' + lp.roblox_user_id + ' • ' + linkMethodLabel(lp.link_method) + ' • ' + fmtTime(lp.linked_at)
+        ));
+        row.appendChild(left);
+
+        const acts = mk('div', { className: 'row' });
+        const profBtn = mk('button', { className: 'sm', type: 'button' }, 'Профиль');
+        profBtn.addEventListener('click', () => {
+          closeAccountModal();
+          openUserModal(lp.user_id || lp.roblox_user_id);
+        });
+        acts.appendChild(profBtn);
+
+        const unlinkBtn = mk('button', { className: 'danger sm', type: 'button' }, 'Отвязать');
+        unlinkBtn.addEventListener('click', () => adminUnlinkAccountProfile(acc.id, lp.roblox_user_id, lp.roblox_username));
+        acts.appendChild(unlinkBtn);
+
+        row.appendChild(acts);
+        profList.appendChild(row);
+      }
+    }
+
+    const reqs = detail.manual_requests || [];
+    el('accModalRequestsCount').textContent = reqs.length ? ('Всего: ' + reqs.length) : 'Нет заявок';
+    const reqList = el('accModalRequestsList');
+    clearNode(reqList);
+    if (!reqs.length) {
+      reqList.appendChild(mk('div', { className: 'muted' }, 'Ручных заявок с этого аккаунта не было'));
+    } else {
+      for (const r of reqs) {
+        const row = mk('div', { className: 'dev-row row between' });
+        const left = mk('div');
+        left.appendChild(mk('strong', null, '@' + r.roblox_username));
+        left.appendChild(mk(
+          'span',
+          { className: 'muted tabular' },
+          (r.resolved_roblox_user_id ? (' • ID: ' + r.resolved_roblox_user_id) : '') +
+          ' • ' + fmtTime(r.created_at) +
+          (r.admin_note ? (' • ' + r.admin_note) : '')
+        ));
+        row.appendChild(left);
+        const [stLabel, stCls] = manualStatusLabel(r.status);
+        row.appendChild(mk('span', { className: stCls }, stLabel));
+        reqList.appendChild(row);
+      }
+    }
+  }
+
+  async function saveAccountDisplayName() {
+    if (!currentAccountDetail) return;
+    const accId = currentAccountDetail.account.id;
+    const name = (el('accEditDisplayName').value || '').trim();
+    if (!name) {
+      setStatus('Введите отображаемое имя', true);
+      return;
+    }
+    try {
+      await api('/api/admin/accounts/' + encodeURIComponent(accId) + '/update', {
+        method: 'POST',
+        body: JSON.stringify({ display_name: name })
+      });
+      setStatus('Данные аккаунта сохранены');
+      await Promise.all([loadAccountsPage(accountsPage), openAccountModal(accId, false)]);
+    } catch (e) {
+      setStatus('Ошибка: ' + e.message, true);
+    }
+  }
+
+  async function adminUnlinkAccountProfile(accountId, robloxUserId, robloxUsername) {
+    try {
+      await api('/api/admin/accounts/' + encodeURIComponent(accountId) + '/unlink', {
+        method: 'POST',
+        body: JSON.stringify({ roblox_user_id: robloxUserId })
+      });
+      setStatus('Профиль @' + robloxUsername + ' отвязан от аккаунта');
+      await Promise.all([loadAccountsPage(accountsPage), openAccountModal(accountId, true)]);
+    } catch (e) {
+      setStatus('Ошибка отвязки: ' + e.message, true);
+    }
+  }
+
+  function renderPrefixPresetsInto(containerEl, onPick) {
+    if (!containerEl) return;
+    clearNode(containerEl);
+    if (!cachedPrefixPresets.length) {
+      containerEl.appendChild(mk('span', { className: 'muted' }, 'Префиксов в профилях пока нет'));
+      return;
+    }
+    for (const p of cachedPrefixPresets) {
+      const btn = mk('button', {
+        className: 'prefix-preset-chip',
+        type: 'button',
+        title: (p.sample_username ? ('Пример: @' + p.sample_username + ' • ') : '') + 'Использован: ' + p.count
+      });
+      const label = mk('span', null, p.custom_prefix);
+      applyColorSpecToSpan(label, p.custom_prefix_color || '#FFFFFF', p.sample_username || p.custom_prefix, '#FFFFFF');
+      btn.appendChild(label);
+      btn.addEventListener('click', () => onPick(p));
+      containerEl.appendChild(btn);
+    }
+  }
+
+  function populateExistingUserSelect() {
+    const sel = el('accLinkExistingSelect');
+    if (!sel) return;
+    const prev = sel.value || '';
+    clearNode(sel);
+    sel.appendChild(mk('option', { value: '' }, 'Выбрать из существующих профилей (с префиксами)...'));
+    for (const u of cachedUsersSample) {
+      if (!u.external_user_id) continue;
+      const pref = u.custom_prefix ? ('[' + u.custom_prefix + '] ') : '';
+      const nick = u.custom_nick || u.display_name || u.username;
+      const rbx = u.external_username ? ('@' + u.external_username) : ('@' + u.username);
+      sel.appendChild(mk('option', { value: u.id }, pref + nick + ' (' + rbx + ' • ID: ' + u.external_user_id + ')'));
+    }
+    if (prev) sel.value = prev;
+  }
+
+  async function loadPrefixPresets() {
+    try {
+      const list = await api('/api/admin/profile-prefixes');
+      cachedPrefixPresets = Array.isArray(list) ? list : [];
+      renderPrefixPresetsInto(el('modalPrefixPresets'), (p) => {
+        el('modalPrefixInput').value = p.custom_prefix || '';
+        const col = parseNickSpec(p.custom_prefix_color || '#FFFFFF', 'Tag').stops[0];
+        el('modalPrefixColor').value = col;
+        if (p.role_color && !el('modalColorHex').value.trim()) {
+          loadColorIntoEditor(
+            p.role_color,
+            currentDetail ? (currentDetail.custom_nick || currentDetail.display_name || currentDetail.username) : 'Player',
+            currentDetail ? (currentDetail.external_username || currentDetail.username) : 'Player'
+          );
+        }
+        renderLiveChatPreview();
+      });
+    } catch (_) {}
+  }
+
+  async function adminLinkAccountProfile() {
+    if (!currentAccountDetail) return;
+    const accId = currentAccountDetail.account.id;
+    const existingUid = (el('accLinkExistingSelect').value || '').trim();
+    const rbxId = (el('accLinkRobloxId').value || '').trim();
+    const rbxName = (el('accLinkRobloxName').value || '').trim();
+    if (!existingUid && !rbxId && !rbxName) {
+      setStatus('Выберите профиль из списка либо введите Roblox ID / ник', true);
+      return;
+    }
+    try {
+      const res = await api('/api/admin/accounts/' + encodeURIComponent(accId) + '/link', {
+        method: 'POST',
+        body: JSON.stringify({
+          existing_user_id: existingUid || null,
+          roblox_user_id: rbxId || null,
+          roblox_username: rbxName || null
+        })
+      });
+      el('accLinkExistingSelect').value = '';
+      el('accLinkRobloxId').value = '';
+      el('accLinkRobloxName').value = '';
+      setStatus('Профиль @' + (res.roblox_username || rbxId || 'Roblox') + ' привязан к кабинету без верификации');
+      await Promise.all([loadAccountsPage(accountsPage), openAccountModal(accId, true)]);
+    } catch (e) {
+      setStatus('Ошибка привязки: ' + e.message, true);
+    }
+  }
+
   async function loadAll() {
     try {
-      const [reports, alerts, bans, usersMeta, anns] = await Promise.all([
+      const [reports, alerts, bans, usersMeta, accountsMeta, anns, manualLinks] = await Promise.all([
         api('/api/admin/reports'),
         api('/api/admin/alerts'),
         api('/api/admin/bans'),
         api('/api/admin/users?page=' + usersPage + '&limit=' + USERS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('usersSortSelect').value || 'online') + '&q=' + encodeURIComponent((el('usersFilterInput').value || '').trim())),
-        api('/api/admin/announcements')
+        api('/api/admin/accounts?page=' + accountsPage + '&limit=' + ACCOUNTS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('accountsSortSelect').value || 'last_login') + '&q=' + encodeURIComponent((el('accountsFilterInput').value || '').trim())),
+        api('/api/admin/announcements'),
+        api('/api/admin/manual-links')
       ]);
       showAuthed(true);
-      setStatus(adminEventSource && adminEventSource.readyState === 1 ? 'Подключено (Live)' : 'Подключено');
       renderReports(reports);
       renderAlerts(alerts);
       renderBans(bans);
       renderAnnouncements(anns);
+      renderManualLinks(manualLinks);
       usersTotal = usersMeta.total || 0;
       el('userTotalCount').textContent = String(usersTotal);
       renderUsersList(usersMeta);
+      accountsTotal = accountsMeta.total || 0;
+      el('accountTotalCount').textContent = String(accountsTotal);
+      renderAccountsList(accountsMeta);
+      loadPrefixPresets();
+      loadOverviewCounts();
     } catch (e) {
       setStatus('Ошибка: ' + e.message, true);
+    }
+  }
+
+  async function loadManualLinks() {
+    try {
+      const list = await api('/api/admin/manual-links');
+      renderManualLinks(list);
+    } catch (e) {
+      setStatus('Ошибка заявок: ' + e.message, true);
+    }
+  }
+
+  function renderManualLinks(list) {
+    const arr = Array.isArray(list) ? list : [];
+    if (el('manualLinkCount')) el('manualLinkCount').textContent = String(arr.length);
+    if (el('manualLinksPaneCount')) el('manualLinksPaneCount').textContent = String(arr.length);
+    const root = el('manualLinksList');
+    if (!root) return;
+    clearNode(root);
+    if (!arr.length) {
+      root.appendChild(mk('div', { className: 'subcard muted' }, 'Новых заявок на привязку нет.'));
+      return;
+    }
+    for (const r of arr) {
+      const card = mk('div', { className: 'subcard manual-admin-card' });
+
+      const top = mk('div', { className: 'row between' });
+      const titleGroup = mk('div', { className: 'row' });
+      titleGroup.appendChild(mk('strong', {}, 'Roblox: @' + r.roblox_username));
+      const searchLink = mk('a', {
+        className: 'manual-admin-link',
+        href: 'https://www.roblox.com/search/users?keyword=' + encodeURIComponent(r.roblox_username),
+        target: '_blank',
+        rel: 'noopener noreferrer'
+      }, 'Поиск в Roblox ↗');
+      titleGroup.appendChild(searchLink);
+      top.appendChild(titleGroup);
+      top.appendChild(mk('span', { className: 'muted tabular' }, fmtTime(r.created_at)));
+      card.appendChild(top);
+
+      const emailRow = mk('div', { className: 'muted' });
+      const emailText = r.cabinet_email || 'почта не указана';
+      emailRow.textContent = 'Почта кабинета: ' + emailText + ' (' + (r.cabinet_display_name || 'Кабинет') + ', привязано профилей: ' + (r.linked_profiles_count || 0) + ')';
+      card.appendChild(emailRow);
+
+      if (r.contact) {
+        card.appendChild(mk('div', { className: 'muted' }, 'Контакт: ' + r.contact));
+      }
+
+      const phraseRow = mk('div', { className: 'row between' });
+      phraseRow.appendChild(mk('div', { className: 'manual-admin-phrase' }, r.phrase));
+      const copyPhraseBtn = mk('button', { className: 'sm', type: 'button' }, 'Копировать');
+      copyPhraseBtn.addEventListener('click', () => {
+        navigator.clipboard.writeText(r.phrase || '').then(() => setStatus('Кодовые слова скопированы'));
+      });
+      phraseRow.appendChild(copyPhraseBtn);
+      card.appendChild(phraseRow);
+
+      const approveRow = mk('div', { className: 'manual-admin-actions' });
+      const idInput = mk('input', { placeholder: 'Введите найденный Roblox User ID (цифры)' });
+      idInput.inputMode = 'numeric';
+      const approveBtn = mk('button', { className: 'primary sm', type: 'button' }, 'Подтвердить и привязать');
+      approveBtn.addEventListener('click', async () => {
+        const val = idInput.value.trim();
+        if (!/^\d+$/.test(val)) {
+          setStatus('Введите корректный числовой Roblox User ID', true);
+          return;
+        }
+        approveBtn.disabled = true;
+        try {
+          await api('/api/admin/manual-links/' + encodeURIComponent(r.id) + '/approve', {
+            method: 'POST',
+            body: JSON.stringify({
+              roblox_user_id: val,
+              roblox_username: r.roblox_username
+            })
+          });
+          setStatus('Профиль @' + r.roblox_username + ' (ID ' + val + ') привязан без галочки');
+          await loadManualLinks();
+        } catch (e) {
+          setStatus('Ошибка подтверждения: ' + e.message, true);
+        } finally {
+          approveBtn.disabled = false;
+        }
+      });
+      approveRow.appendChild(idInput);
+      approveRow.appendChild(approveBtn);
+      card.appendChild(approveRow);
+
+      const rejectRow = mk('div', { className: 'manual-admin-reject-row' });
+      const reasonInput = mk('input', { placeholder: 'Причина отклонения (необязательно)' });
+      const rejectBtn = mk('button', { className: 'danger sm', type: 'button' }, 'Отклонить');
+      rejectBtn.addEventListener('click', async () => {
+        rejectBtn.disabled = true;
+        try {
+          await api('/api/admin/manual-links/' + encodeURIComponent(r.id) + '/reject', {
+            method: 'POST',
+            body: JSON.stringify({ reason: reasonInput.value.trim() || null })
+          });
+          setStatus('Заявка @' + r.roblox_username + ' отклонена');
+          await loadManualLinks();
+        } catch (e) {
+          setStatus('Ошибка отклонения: ' + e.message, true);
+        } finally {
+          rejectBtn.disabled = false;
+        }
+      });
+      rejectRow.appendChild(reasonInput);
+      rejectRow.appendChild(rejectBtn);
+      card.appendChild(rejectRow);
+
+      root.appendChild(card);
     }
   }
 
@@ -514,23 +1108,24 @@
     }
     for (const a of arr) {
       const isNotice = a.kind === 'admin_notice';
-      const card = mk('div', { className: 'subcard ann-card ' + (isNotice ? 'is-notice' : 'is-ad') });
+      const isManualOnly = !a.every_n_messages || a.every_n_messages <= 0;
+      const card = mk('div', { className: 'subcard broadcast-card ' + (isNotice ? 'kind-staff' : 'kind-partner') });
       const top = mk('div', { className: 'row between' });
-      const badge = mk('span', { className: 'ann-kind-pill ' + (isNotice ? 'is-notice' : 'is-ad') }, isNotice ? 'Уведомление админа' : 'Партнёрская реклама');
+      const badge = mk('span', { className: 'broadcast-pill ' + (isNotice ? 'kind-staff' : 'kind-partner') }, isNotice ? 'Уведомление админа' : 'Партнёрская реклама');
       top.appendChild(badge);
-      top.appendChild(mk('span', { className: 'muted tabular' }, a.every_n_messages > 0 ? ('каждые ' + a.every_n_messages + ' сообщ.') : 'только вручную'));
+      top.appendChild(mk('span', { className: 'muted tabular' }, isManualOnly ? 'только вручную (0)' : ('каждые ' + a.every_n_messages + ' сообщ.')));
       card.appendChild(top);
 
-      card.appendChild(mk('div', { className: 'ann-title' }, a.title));
+      card.appendChild(mk('div', { className: 'broadcast-title' }, a.title));
       if (a.subtitle) {
         card.appendChild(mk('div', { className: 'muted' }, a.subtitle));
       }
       if (a.url) {
-        card.appendChild(mk('div', { className: 'muted ann-url' }, a.url));
+        card.appendChild(mk('div', { className: 'muted broadcast-url' }, a.url));
       }
 
       const actions = mk('div', { className: 'row top-gap' });
-      const btnSend = mk('button', { className: 'primary sm', type: 'button' }, 'Отправить сейчас');
+      const btnSend = mk('button', { className: 'primary sm', type: 'button' }, 'Отправить сейчас в чаты');
       btnSend.addEventListener('click', async () => {
         try {
           await api('/api/admin/announcements/' + encodeURIComponent(a.id) + '/send', { method: 'POST' });
@@ -539,21 +1134,28 @@
       });
       actions.appendChild(btnSend);
 
-      const btnToggle = mk('button', { className: (a.enabled ? 'ok ' : '') + 'sm', type: 'button' }, a.enabled ? 'Вкл' : 'Выкл');
-      btnToggle.addEventListener('click', async () => {
-        try {
-          await api('/api/admin/announcements/' + encodeURIComponent(a.id) + '/toggle', { method: 'POST' });
-          await loadAnnouncements();
-        } catch (e) { setStatus('Ошибка: ' + e.message, true); }
-      });
-      actions.appendChild(btnToggle);
+      if (!isManualOnly) {
+        const btnToggle = mk('button', { className: (a.enabled ? 'ok ' : '') + 'sm', type: 'button' }, a.enabled ? 'Авто: Вкл' : 'Авто: Выкл');
+        btnToggle.addEventListener('click', async () => {
+          try {
+            await api('/api/admin/announcements/' + encodeURIComponent(a.id) + '/toggle', { method: 'POST' });
+            await loadAnnouncements();
+          } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+        });
+        actions.appendChild(btnToggle);
+      }
 
       const btnDel = mk('button', { className: 'danger sm', type: 'button' }, 'Удалить');
       btnDel.addEventListener('click', async () => {
+        btnDel.disabled = true;
         try {
           await api('/api/admin/announcements/' + encodeURIComponent(a.id) + '/delete', { method: 'POST' });
           await loadAnnouncements();
-        } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+          setStatus('Вставка удалена');
+        } catch (e) {
+          btnDel.disabled = false;
+          setStatus('Ошибка: ' + e.message, true);
+        }
       });
       actions.appendChild(btnDel);
 
@@ -734,10 +1336,24 @@
     try {
       const d = await api('/api/admin/user-detail?q=' + encodeURIComponent(q));
       currentDetail = d;
-      renderUserModal(d, Boolean(preserveInputs));
+      const modal = renderUserModal(currentDetail);
+    void modal;
+    renderPrefixPresetsInto(el('modalPrefixPresets'), (p) => {
+      el('modalPrefixInput').value = p.custom_prefix || '';
+      const col = parseNickSpec(p.custom_prefix_color || '#FFFFFF', 'Tag').stops[0];
+      el('modalPrefixColor').value = col;
+      if (p.role_color && !el('modalColorHex').value.trim()) {
+        loadColorIntoEditor(
+          p.role_color,
+          currentDetail ? (currentDetail.custom_nick || currentDetail.display_name || currentDetail.username) : 'Player',
+          currentDetail ? (currentDetail.external_username || currentDetail.username) : 'Player'
+        );
+      }
+      renderLiveChatPreview();
+    });
       modalBackdrop.classList.remove('hidden');
       if (!preserveInputs) {
-        setStatus('Открыт профиль ' + (d.custom_nick || d.display_name));
+        setStatus('Открыт профиль ' + (d.custom_nick || d.display_name), false, true);
       }
     } catch (e) {
       if (!preserveInputs) {
@@ -934,14 +1550,20 @@
 
     const verStatus = el('modalVerifiedStatus');
     const verBtn = el('btnModalToggleVerify');
+    const noteSaveBtn = el('btnModalSaveVerifyNote');
     if (d.verified) {
       verStatus.textContent = 'Синяя галочка: выдана' + (d.hide_verification ? ' (скрыта пользователем)' : '');
       verBtn.textContent = 'Снять галочку';
       verBtn.className = 'sm danger';
+      if (noteSaveBtn) noteSaveBtn.classList.remove('hidden');
     } else {
       verStatus.textContent = 'Синяя галочка: не выдана';
       verBtn.textContent = 'Выдать галочку';
       verBtn.className = 'sm ok';
+      if (noteSaveBtn) noteSaveBtn.classList.add('hidden');
+    }
+    if (!preserveInputs && el('modalVerifyNoteInput')) {
+      el('modalVerifyNoteInput').value = d.verified_note || '';
     }
 
     const ownedWrap = el('modalBadgesOwned');
@@ -1030,6 +1652,37 @@
       }
     }
 
+    const cabBox = el('modalWebCabinetBox');
+    if (cabBox) {
+      clearNode(cabBox);
+      if (!d.web_cabinet) {
+        cabBox.appendChild(mk('div', { className: 'muted' }, 'Не привязан к веб-кабинету (почте)'));
+      } else {
+        const wc = d.web_cabinet;
+        const headRow = mk('div', { className: 'dev-row' });
+        headRow.appendChild(mk('strong', null, wc.email || 'Без email'));
+        headRow.appendChild(mk('span', { className: 'muted' }, ' • Кабинет: ' + wc.display_name + (wc.has_google ? ' (Google)' : '')));
+        cabBox.appendChild(headRow);
+
+        const profs = wc.linked_profiles || [];
+        for (const lp of profs) {
+          const pRow = mk('div', { className: 'dev-row row between' });
+          const isCurrent = lp.user_id === d.id;
+          pRow.appendChild(mk(
+            'span',
+            null,
+            lp.roblox_display_name + ' (@' + lp.roblox_username + ', Roblox ID: ' + lp.roblox_user_id + ')' + (isCurrent ? ' • текущий' : '')
+          ));
+          if (!isCurrent) {
+            const openBtn = mk('button', { className: 'sm', type: 'button' }, 'Открыть');
+            openBtn.addEventListener('click', () => openUserModal(lp.user_id));
+            pRow.appendChild(openBtn);
+          }
+          cabBox.appendChild(pRow);
+        }
+      }
+    }
+
     const alList = el('modalAlertsList');
     clearNode(alList);
     if (!d.open_alerts || !d.open_alerts.length) {
@@ -1050,16 +1703,35 @@
   async function modalToggleVerify() {
     if (!currentDetail) return;
     const path = currentDetail.verified ? '/api/admin/unverify' : '/api/admin/verify';
+    const noteVal = el('modalVerifyNoteInput') ? el('modalVerifyNoteInput').value.trim() : '';
     try {
       await api(path, {
         method: 'POST',
         body: JSON.stringify({
           user_id: currentDetail.id,
           external_user_id: currentDetail.external_user_id,
-          note: 'admin-panel'
+          note: currentDetail.verified ? null : (noteVal || null)
         })
       });
       setStatus(currentDetail.verified ? 'Верификация снята' : 'Верификация выдана');
+      await refreshModalIfOpen();
+      if (activeDashboardTab === 'users') await loadUsersPage(usersPage);
+    } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+  }
+
+  async function modalSaveVerifyNote() {
+    if (!currentDetail || !currentDetail.verified) return;
+    const noteVal = el('modalVerifyNoteInput') ? el('modalVerifyNoteInput').value.trim() : '';
+    try {
+      await api('/api/admin/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          user_id: currentDetail.id,
+          external_user_id: currentDetail.external_user_id,
+          note: noteVal || null
+        })
+      });
+      setStatus(noteVal ? 'Пояснение к галочке сохранено' : 'Пояснение к галочке очищено');
       await refreshModalIfOpen();
       if (activeDashboardTab === 'users') await loadUsersPage(usersPage);
     } catch (e) { setStatus('Ошибка: ' + e.message, true); }
@@ -1186,6 +1858,7 @@
       });
       setStatus('Оформление пользователя сохранено');
       await refreshModalIfOpen();
+      loadPrefixPresets();
       if (activeDashboardTab === 'users') await loadUsersPage(usersPage);
     } catch (e) { setStatus('Ошибка: ' + e.message, true); }
   }
@@ -1285,18 +1958,63 @@
     }
   });
 
+  const menuToggleBtn = el('menuToggleBtn');
+  const mobileMenuPanel = el('mobileMenuPanel');
+  if (menuToggleBtn && mobileMenuPanel) {
+    menuToggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const hidden = mobileMenuPanel.classList.toggle('hidden');
+      menuToggleBtn.setAttribute('aria-expanded', hidden ? 'false' : 'true');
+    });
+    mobileMenuPanel.querySelectorAll('a, button').forEach((node) => {
+      node.addEventListener('click', () => {
+        mobileMenuPanel.classList.add('hidden');
+        menuToggleBtn.setAttribute('aria-expanded', 'false');
+      });
+    });
+    document.addEventListener('click', (e) => {
+      if (!mobileMenuPanel.contains(e.target) && !menuToggleBtn.contains(e.target)) {
+        mobileMenuPanel.classList.add('hidden');
+        menuToggleBtn.setAttribute('aria-expanded', 'false');
+      }
+    });
+  }
+
   el('btnLogout').addEventListener('click', logout);
-  el('btnRefresh').addEventListener('click', loadAll);
+  if (el('btnMobileLogout')) el('btnMobileLogout').addEventListener('click', logout);
+  el('btnRefresh').addEventListener('click', async () => {
+    await loadAll();
+    setStatus('Данные обновлены');
+  });
   el('btnTabModeration').addEventListener('click', () => switchDashboardTab('moderation'));
   el('btnTabUsers').addEventListener('click', () => switchDashboardTab('users'));
+  el('btnTabAccounts').addEventListener('click', () => switchDashboardTab('accounts'));
   el('btnTabAnnouncements').addEventListener('click', () => switchDashboardTab('announcements'));
+  if (el('annManualOnly') && el('annFreq')) {
+    el('annManualOnly').addEventListener('change', () => {
+      if (el('annManualOnly').checked) {
+        el('annFreq').value = '0';
+        el('annFreq').disabled = true;
+      } else {
+        el('annFreq').disabled = false;
+        if (el('annFreq').value === '0') el('annFreq').value = '45';
+      }
+    });
+    el('annFreq').addEventListener('input', () => {
+      if (el('annFreq').value.trim() === '0') {
+        el('annManualOnly').checked = true;
+      }
+    });
+  }
   el('announcementForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const kind = el('annKind').value;
     const title = el('annTitle').value.trim();
     const subtitle = el('annSub').value.trim();
     const url = el('annUrl').value.trim();
-    const freq = parseInt(el('annFreq').value, 10);
+    const manualOnly = Boolean(el('annManualOnly') && el('annManualOnly').checked);
+    const parsedFreq = parseInt(el('annFreq').value, 10);
+    const freq = manualOnly ? 0 : (Number.isFinite(parsedFreq) && parsedFreq >= 0 ? parsedFreq : 45);
     const sendNow = Boolean(el('annSendNow').checked);
     try {
       await api('/api/admin/announcements', {
@@ -1306,11 +2024,12 @@
           title,
           subtitle,
           url: url || null,
-          every_n_messages: Number.isFinite(freq) ? freq : 45,
+          every_n_messages: freq,
           send_now: sendNow
         })
       });
       el('announcementForm').reset();
+      el('annFreq').disabled = false;
       el('annFreq').value = '45';
       await loadAnnouncements();
       setStatus(sendNow ? 'Вставка создана и отправлена в чаты' : 'Вставка создана');
@@ -1324,23 +2043,42 @@
   el('btnUsersPrev').addEventListener('click', () => loadUsersPage(usersPage - 1));
   el('btnUsersNext').addEventListener('click', () => loadUsersPage(usersPage + 1));
 
-  el('btnOpenUser').addEventListener('click', () => openUserModal(el('userSearchInput').value));
-  el('userSearchInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') openUserModal(el('userSearchInput').value);
-  });
+  el('btnAccountsFilter').addEventListener('click', () => loadAccountsPage(1));
+  el('accountsFilterInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadAccountsPage(1); });
+  el('accountsSortSelect').addEventListener('change', () => loadAccountsPage(1));
+  el('btnAccountsPrev').addEventListener('click', () => loadAccountsPage(accountsPage - 1));
+  el('btnAccountsNext').addEventListener('click', () => loadAccountsPage(accountsPage + 1));
 
-  el('btnToggleBans').addEventListener('click', () => el('bansDrawer').classList.toggle('hidden'));
-  el('btnCloseBans').addEventListener('click', () => el('bansDrawer').classList.add('hidden'));
+  el('btnCloseAccountModal').addEventListener('click', closeAccountModal);
+  el('btnSaveAccount').addEventListener('click', saveAccountDisplayName);
+  if (el('btnAccLinkProfile')) el('btnAccLinkProfile').addEventListener('click', adminLinkAccountProfile);
+  if (el('accLinkExistingSelect')) {
+    el('accLinkExistingSelect').addEventListener('change', () => {
+      const uid = el('accLinkExistingSelect').value;
+      const found = cachedUsersSample.find((u) => u.id === uid);
+      if (found) {
+        if (el('accLinkRobloxId')) el('accLinkRobloxId').value = found.external_user_id || '';
+        if (el('accLinkRobloxName')) el('accLinkRobloxName').value = found.external_username || found.username || '';
+      }
+    });
+  }
+  accountModalBackdrop.addEventListener('click', (e) => {
+    if (e.target === accountModalBackdrop) closeAccountModal();
+  });
 
   el('btnCloseModal').addEventListener('click', closeUserModal);
   modalBackdrop.addEventListener('click', (e) => {
     if (e.target === modalBackdrop) closeUserModal();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !modalBackdrop.classList.contains('hidden')) closeUserModal();
+    if (e.key === 'Escape') {
+      if (!modalBackdrop.classList.contains('hidden')) closeUserModal();
+      if (!accountModalBackdrop.classList.contains('hidden')) closeAccountModal();
+    }
   });
 
   el('btnModalToggleVerify').addEventListener('click', modalToggleVerify);
+  if (el('btnModalSaveVerifyNote')) el('btnModalSaveVerifyNote').addEventListener('click', modalSaveVerifyNote);
   el('btnModalGrantBadge').addEventListener('click', () => modalGrantBadge(el('modalBadgeCustom').value));
   el('modalColorMode').addEventListener('change', () => updateColorEditorUi(true));
   for (let i = 1; i <= 4; i++) {
@@ -1384,6 +2122,9 @@
   el('btnModalUnban').addEventListener('click', () => {
     if (currentDetail && currentDetail.active_ban_id) revokeBan(currentDetail.active_ban_id);
   });
+
+  loadOverviewCounts();
+  connectWebOverviewEvents();
 
   if (csrfToken) {
     loadAll();

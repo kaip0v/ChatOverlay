@@ -31,6 +31,8 @@ pub enum AdminLiveEvent {
     BansChanged,
     RoomsChanged,
     AnnouncementsChanged,
+    ManualLinksChanged,
+    WebAccountsChanged { account_id: Option<String> },
     RoomMessage {
         scoped_key: String,
         message: ChatMessage,
@@ -51,6 +53,7 @@ pub struct LiveRoomSnapshot {
     pub last_message_at: Option<i64>,
     pub last_preview: Option<String>,
     pub recent_count: usize,
+    pub hidden_on_site: bool,
 }
 
 pub enum LogCmd {
@@ -74,6 +77,9 @@ pub struct AppState {
     pub admin_tx: broadcast::Sender<AdminLiveEvent>,
     pub log_tx: mpsc::UnboundedSender<LogCmd>,
     pub announcements_cache: Arc<RwLock<Vec<AdminAnnouncementView>>>,
+    pub recent_room_announcements: Arc<RwLock<HashMap<String, VecDeque<ChatAnnouncement>>>>,
+    pub recent_global_announcements: Arc<RwLock<VecDeque<ChatAnnouncement>>>,
+    pub place_names_cache: Arc<RwLock<HashMap<String, String>>>,
 }
 
 async fn run_message_log_writer(
@@ -138,7 +144,98 @@ impl AppState {
             admin_tx,
             log_tx,
             announcements_cache: Arc::new(RwLock::new(Vec::new())),
+            recent_room_announcements: Arc::new(RwLock::new(HashMap::new())),
+            recent_global_announcements: Arc::new(RwLock::new(VecDeque::new())),
+            place_names_cache: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub async fn resolve_place_names(&self, place_ids: &[String]) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let mut missing = Vec::new();
+        {
+            let cache = self.place_names_cache.read().await;
+            for pid in place_ids {
+                if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                if let Some(name) = cache.get(pid) {
+                    out.insert(pid.clone(), name.clone());
+                } else if !missing.contains(pid) {
+                    missing.push(pid.clone());
+                }
+            }
+        }
+        if missing.is_empty() {
+            return out;
+        }
+        missing.truncate(8);
+
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .user_agent("ChatOverlay/0.1 (+https://chatoverlay.online)")
+            .build()
+        else {
+            return out;
+        };
+
+        let futs = missing.iter().map(|pid| {
+            let c = client.clone();
+            let p = pid.clone();
+            async move {
+                let url = format!("https://apis.roblox.com/universes/v1/places/{p}/universe");
+                let resp = c.get(url).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let val: serde_json::Value = resp.json().await.ok()?;
+                let uid = val["universeId"].as_u64()?;
+                Some((p, uid))
+            }
+        });
+        let pairs: Vec<(String, u64)> = futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        if pairs.is_empty() {
+            return out;
+        }
+
+        let mut uid_to_places: HashMap<u64, Vec<String>> = HashMap::new();
+        for (pid, uid) in pairs {
+            uid_to_places.entry(uid).or_default().push(pid);
+        }
+        let uids_csv = uid_to_places
+            .keys()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let games_url = format!("https://games.roblox.com/v1/games?universeIds={uids_csv}");
+        if let Ok(resp) = client.get(games_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(arr) = val["data"].as_array() {
+                        let mut cache = self.place_names_cache.write().await;
+                        for g in arr {
+                            let Some(uid) = g["id"].as_u64() else {
+                                continue;
+                            };
+                            let Some(name) = g["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                                continue;
+                            };
+                            if let Some(pids) = uid_to_places.get(&uid) {
+                                for pid in pids {
+                                    cache.insert(pid.clone(), name.to_string());
+                                    out.insert(pid.clone(), name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub async fn refresh_announcements_cache(&self) {
@@ -149,7 +246,68 @@ impl AppState {
         }
     }
 
-    /// Checks whether a periodic ad/admin-notice should be injected after a message
+    pub async fn record_room_announcement(
+        &self,
+        scoped_key: Option<&str>,
+        ann: ChatAnnouncement,
+    ) {
+        if let Some(key) = scoped_key {
+            let mut guard = self.recent_room_announcements.write().await;
+            let queue = guard.entry(key.to_string()).or_insert_with(VecDeque::new);
+            queue.push_back(ann);
+            while queue.len() > 15 {
+                queue.pop_front();
+            }
+        } else {
+            let mut guard = self.recent_global_announcements.write().await;
+            guard.push_back(ann);
+            while guard.len() > 15 {
+                guard.pop_front();
+            }
+        }
+    }
+
+    pub async fn get_room_announcements(&self, scoped_key: &str) -> Vec<ChatAnnouncement> {
+        let mut combined = Vec::new();
+        let mut seen = HashSet::new();
+        {
+            let global = self.recent_global_announcements.read().await;
+            for a in global.iter() {
+                if seen.insert(a.id.clone()) {
+                    combined.push(a.clone());
+                }
+            }
+        }
+        {
+            let rooms = self.recent_room_announcements.read().await;
+            if let Some(queue) = rooms.get(scoped_key) {
+                for a in queue.iter() {
+                    if seen.insert(a.id.clone()) {
+                        combined.push(a.clone());
+                    }
+                }
+            }
+        }
+        combined.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        combined
+    }
+
+    pub async fn remove_announcement_by_id(&self, ann_id: &str) {
+        let prefix = format!("{ann_id}:");
+        let matches = |id: &str| id == ann_id || id.starts_with(&prefix);
+        {
+            let mut global = self.recent_global_announcements.write().await;
+            global.retain(|a| !matches(&a.id));
+        }
+        {
+            let mut rooms = self.recent_room_announcements.write().await;
+            for queue in rooms.values_mut() {
+                queue.retain(|a| !matches(&a.id));
+            }
+        }
+    }
+
+    /// Checks whether periodic ads or admin notices should be injected after a message
     /// in `scoped_key` (`raw_room` must not be a DM room).
     pub async fn maybe_inject_room_announcement(&self, scoped_key: &str, raw_room: &str) {
         if raw_room.starts_with("dm:") {
@@ -159,21 +317,23 @@ impl AppState {
         if count == 0 {
             return;
         }
-        let picked = {
+        let matched: Vec<_> = {
             let guard = self.announcements_cache.read().await;
             guard
                 .iter()
-                .find(|a| a.every_n_messages > 0 && count % (a.every_n_messages as u64) == 0)
+                .filter(|a| a.every_n_messages > 0 && count % (a.every_n_messages as u64) == 0)
                 .cloned()
+                .collect()
         };
-        if let Some(a) = picked {
+        let now = chrono::Utc::now().timestamp_millis();
+        for (idx, a) in matched.into_iter().enumerate() {
             let ann = ChatAnnouncement {
                 id: format!("{}:{}", a.id, count),
                 kind: a.kind,
                 title: a.title,
                 subtitle: a.subtitle,
                 url: a.url,
-                created_at: chrono::Utc::now().timestamp_millis(),
+                created_at: now + idx as i64,
             };
             if let Ok(encoded) = encode_server_packet(&ServerPacket::ChatAnnouncement {
                 room_id: Some(raw_room.to_string()),
@@ -181,6 +341,7 @@ impl AppState {
             }) {
                 self.hub.broadcast_bytes(scoped_key, Arc::new(encoded)).await;
             }
+            self.record_room_announcement(Some(scoped_key), ann.clone()).await;
             self.emit_admin_event(AdminLiveEvent::RoomAnnouncement {
                 scoped_key: Some(scoped_key.to_string()),
                 announcement: ann,
@@ -219,6 +380,10 @@ struct RoomChannel {
     recent: VecDeque<ChatMessage>,
     /// Active WS connections in this room (`conn_id -> user_id`) for live online count.
     members: HashMap<u64, String>,
+    /// WS connections that detected this room as private / teleported via client logs.
+    private_reporter_conns: HashSet<u64>,
+    /// Manual override toggled by a verified user (`Some(true)` = force show, `Some(false)` = force hide).
+    manual_site_visible: Option<bool>,
     msg_counter: u64,
 }
 
@@ -231,6 +396,13 @@ impl RoomChannel {
     fn unique_user_ids(&self) -> Vec<String> {
         let unique: HashSet<&str> = self.members.values().map(String::as_str).collect();
         unique.into_iter().map(str::to_string).collect()
+    }
+
+    fn is_hidden_on_site(&self) -> bool {
+        match self.manual_site_visible {
+            Some(visible) => !visible,
+            None => !self.private_reporter_conns.is_empty(),
+        }
     }
 }
 
@@ -371,6 +543,7 @@ impl RoomHub {
                 last_message_at: last_msg.map(|m| m.created_at),
                 last_preview: last_msg.map(|m| format!("{}: {}", m.author.display_name, m.text)),
                 recent_count: ch.recent.len(),
+                hidden_on_site: ch.is_hidden_on_site(),
             });
         }
         out.sort_by(|a, b| {
@@ -449,11 +622,13 @@ impl RoomHub {
         conn_id: u64,
         user_id: &str,
         initial_history: Vec<ChatMessage>,
+        is_private: bool,
     ) -> (
         broadcast::Receiver<Arc<Vec<u8>>>,
         Vec<ChatMessage>,
         u32,
         Vec<String>,
+        bool,
         bool,
     ) {
         let mut guard = self.rooms.write().await;
@@ -467,19 +642,28 @@ impl RoomHub {
                 tx: broadcast::channel(256).0,
                 recent,
                 members: HashMap::new(),
+                private_reporter_conns: HashSet::new(),
+                manual_site_visible: None,
                 msg_counter: 0,
             }
         });
         let already_present = ch.members.values().any(|uid| uid == user_id);
         ch.members.insert(conn_id, user_id.to_string());
+        if is_private {
+            ch.private_reporter_conns.insert(conn_id);
+        } else {
+            ch.private_reporter_conns.remove(&conn_id);
+        }
         let count = ch.unique_user_count();
         let user_ids = ch.unique_user_ids();
+        let visible_on_site = !ch.is_hidden_on_site();
         (
             ch.tx.subscribe(),
             ch.recent.iter().cloned().collect(),
             count,
             user_ids,
             !already_present,
+            visible_on_site,
         )
     }
 
@@ -487,6 +671,7 @@ impl RoomHub {
         let mut guard = self.rooms.write().await;
         if let Some(ch) = guard.get_mut(room_id) {
             let removed_uid = ch.members.remove(&conn_id);
+            ch.private_reporter_conns.remove(&conn_id);
             if ch.members.is_empty() && ch.tx.receiver_count() == 0 {
                 guard.remove(room_id);
                 return None;
@@ -495,6 +680,24 @@ impl RoomHub {
             return Some((ch.unique_user_count(), left_uid));
         }
         None
+    }
+
+    pub async fn set_room_site_visibility(&self, room_id: &str, visible: bool) -> bool {
+        let mut guard = self.rooms.write().await;
+        if let Some(ch) = guard.get_mut(room_id) {
+            ch.manual_site_visible = Some(visible);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn is_room_hidden_on_site(&self, room_id: &str) -> bool {
+        let guard = self.rooms.read().await;
+        guard
+            .get(room_id)
+            .map(RoomChannel::is_hidden_on_site)
+            .unwrap_or(false)
     }
 
     pub async fn broadcast_bytes(&self, room_id: &str, payload: Arc<Vec<u8>>) {

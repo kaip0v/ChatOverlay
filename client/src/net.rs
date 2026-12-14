@@ -40,6 +40,11 @@ pub enum NetCommand {
     },
     SubscribeRoom {
         room_id: String,
+        is_private: bool,
+    },
+    SetRoomVisibility {
+        room_id: String,
+        visible_on_site: bool,
     },
     UnsubscribeRoom {
         room_id: String,
@@ -128,6 +133,10 @@ pub enum NetEvent {
     RoomMemberLeft {
         room_id: String,
         user_id: String,
+    },
+    RoomVisibilityState {
+        room_id: String,
+        visible_on_site: bool,
     },
     ServerReachable(bool),
     PurgeUserMessages {
@@ -253,6 +262,7 @@ struct NetSessionState {
     refresh_token: Option<String>,
     device_key: Option<String>,
     subscribed_rooms: Vec<String>,
+    room_privacy: std::collections::HashMap<String, bool>,
     game_user_id: Option<String>,
     game_username: Option<String>,
     game_display_name: Option<String>,
@@ -280,6 +290,7 @@ async fn network_loop(
         refresh_token: None,
         device_key: Some(device_key),
         subscribed_rooms: Vec::new(),
+        room_privacy: std::collections::HashMap::new(),
         game_user_id: None,
         game_username: None,
         game_display_name: None,
@@ -327,8 +338,10 @@ async fn network_loop(
                         let _ = write.send(Message::Binary(hello.into())).await;
                     }
                     for rid in &st.subscribed_rooms {
+                        let is_private = st.room_privacy.get(rid).copied().unwrap_or(false);
                         if let Ok(sub) = encode_client_packet(&ClientPacket::SubscribeRoom {
                             room_id: rid.clone(),
+                            is_private,
                         }) {
                             let _ = write.send(Message::Binary(sub.into())).await;
                         }
@@ -420,6 +433,19 @@ async fn network_loop(
                                                 }
                                                 ServerPacket::RoomMemberLeft { room_id, user_id } => {
                                                     emit(&evt_tx, &ctx, NetEvent::RoomMemberLeft { room_id, user_id });
+                                                }
+                                                ServerPacket::RoomVisibilityState {
+                                                    room_id,
+                                                    visible_on_site,
+                                                } => {
+                                                    emit(
+                                                        &evt_tx,
+                                                        &ctx,
+                                                        NetEvent::RoomVisibilityState {
+                                                            room_id,
+                                                            visible_on_site,
+                                                        },
+                                                    );
                                                 }
                                                 ServerPacket::PurgeUserMessages { user_ids, external_user_id } => {
                                                     emit(
@@ -771,18 +797,38 @@ async fn handle_cmd(
                 }
             }
         }
-        NetCommand::SubscribeRoom { room_id } => {
+        NetCommand::SubscribeRoom {
+            room_id,
+            is_private,
+        } => {
             if !st.subscribed_rooms.contains(&room_id) {
                 st.subscribed_rooms.push(room_id.clone());
             }
+            st.room_privacy.insert(room_id.clone(), is_private);
             if st.access_token.is_some() {
-                if let Ok(bytes) = encode_client_packet(&ClientPacket::SubscribeRoom { room_id }) {
+                if let Ok(bytes) = encode_client_packet(&ClientPacket::SubscribeRoom {
+                    room_id,
+                    is_private,
+                }) {
                     let _ = ws_out_tx.send(bytes);
                 }
             }
         }
+        NetCommand::SetRoomVisibility {
+            room_id,
+            visible_on_site,
+        } => {
+            st.room_privacy.insert(room_id.clone(), !visible_on_site);
+            if let Ok(bytes) = encode_client_packet(&ClientPacket::SetRoomVisibility {
+                room_id,
+                visible_on_site,
+            }) {
+                let _ = ws_out_tx.send(bytes);
+            }
+        }
         NetCommand::UnsubscribeRoom { room_id } => {
             st.subscribed_rooms.retain(|r| r != &room_id);
+            st.room_privacy.remove(&room_id);
             if let Ok(bytes) = encode_client_packet(&ClientPacket::UnsubscribeRoom { room_id }) {
                 let _ = ws_out_tx.send(bytes);
             }

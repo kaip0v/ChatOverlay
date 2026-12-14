@@ -113,6 +113,8 @@
 
 .prose-section {
   max-width: 72ch;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .prose-section h2 {
@@ -161,6 +163,8 @@
 }
 
 .legal-table-wrap {
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
   border-radius: 12px;
   border: 1px solid var(--border-pill);
@@ -171,7 +175,6 @@
 .legal-table {
   width: 100%;
   border-collapse: collapse;
-  min-width: 520px;
 }
 
 .legal-table th {
@@ -199,15 +202,70 @@
 @media (max-width: 880px) {
   .legal-layout {
     grid-template-columns: 1fr;
+    gap: 14px;
   }
   .toc-card {
     position: static;
+    padding: 12px 14px;
+  }
+  .toc-links {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .toc-link {
+    padding: 6px 10px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    font-size: 12px;
   }
   .prose-card {
-    padding: 22px 18px;
+    padding: 20px 16px;
+    gap: 24px;
+    border-radius: 16px;
   }
   .legal-title {
-    font-size: 30px;
-    line-height: 36px;
+    font-size: 28px;
+    line-height: 34px;
+    letter-spacing: -0.7px;
+  }
+  .legal-lead {
+    font-size: 14px;
+    line-height: 21px;
+  }
+}
+
+@media (max-width: 560px) {
+  .legal-hero {
+    padding-top: 14px;
+    padding-bottom: 18px;
+  }
+  .legal-switcher {
+    display: flex;
+    width: 100%;
+  }
+  .legal-tab {
+    flex: 1;
+    min-width: 0;
+    height: auto;
+    min-height: 38px;
+    padding: 8px 10px;
+    font-size: 12.5px;
+    text-align: center;
+  }
+  .prose-section h2 {
+    font-size: 18px;
+    line-height: 24px;
+  }
+  .prose-section p,
+  .prose-list {
+    font-size: 14px;
+    line-height: 21px;
+  }
+  .legal-table th,
+  .legal-table td {
+    padding: 9px 10px;
+    font-size: 12.5px;
+    line-height: 18px;
   }
 }

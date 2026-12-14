@@ -26,6 +26,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/scene-voxel.svg", get(admin_routes::scene_voxel_svg))
         .route("/", get(admin_routes::home_page))
         .route("/web-common.css", get(admin_routes::web_common_css))
+        .route("/web-common.js", get(admin_routes::web_common_js))
         .route("/home.css", get(admin_routes::home_css))
         .route("/home.js", get(admin_routes::home_js))
         .route("/sessions", get(admin_routes::sessions_page))
@@ -52,6 +53,15 @@ pub fn api_router() -> Router<AppState> {
             get(web_routes::web_peek_ticket_handler).post(web_routes::web_confirm_ticket_handler),
         )
         .route("/api/web/link/code", post(web_routes::web_generate_link_code_handler))
+        .route(
+            "/api/web/link/manual",
+            get(web_routes::web_manual_link_status_handler)
+                .post(web_routes::web_manual_link_submit_handler),
+        )
+        .route(
+            "/api/web/link/manual/cancel",
+            post(web_routes::web_manual_link_cancel_handler),
+        )
         .route("/api/web/profiles/unlink", post(web_routes::web_unlink_profile_handler))
         .route("/api/web/overview", get(web_routes::web_overview_handler))
         .route("/api/web/sessions", get(web_routes::web_sessions_handler))
@@ -139,6 +149,43 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/api/admin/bans/{id}/revoke",
             post(admin_routes::revoke_ban_handler),
+        )
+        .route(
+            "/api/admin/manual-links",
+            get(admin_routes::get_manual_links_handler),
+        )
+        .route(
+            "/api/admin/manual-links/{id}/approve",
+            post(admin_routes::approve_manual_link_handler),
+        )
+        .route(
+            "/api/admin/manual-links/{id}/reject",
+            post(admin_routes::reject_manual_link_handler),
+        )
+        .route("/api/admin/accounts", get(admin_routes::list_accounts_handler))
+        .route(
+            "/api/admin/accounts/{id}",
+            get(admin_routes::get_account_detail_handler),
+        )
+        .route(
+            "/api/admin/accounts/{id}/update",
+            post(admin_routes::update_account_handler),
+        )
+        .route(
+            "/api/admin/accounts/{id}/unlink",
+            post(admin_routes::unlink_account_profile_handler),
+        )
+        .route(
+            "/api/admin/accounts/{id}/link",
+            post(admin_routes::link_account_profile_handler),
+        )
+        .route(
+            "/api/admin/profile-prefixes",
+            get(admin_routes::get_profile_prefixes_handler),
+        )
+        .route(
+            "/api/admin/users/create-roblox",
+            post(admin_routes::create_roblox_account_handler),
         )
 }
 

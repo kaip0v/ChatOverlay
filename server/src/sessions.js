@@ -1,221 +1,77 @@
 (() => {
   'use strict';
 
-  let csrfToken = '';
-  let adminCsrfToken = sessionStorage.getItem('co_csrf') || '';
+  const CO = window.CO;
+  const el = CO.el;
+  const mk = CO.mk;
+
   let isWebUser = false;
   let linkedProfiles = [];
   let selectedProfileUserId = '';
-  let eventSource = null;
-  let sseWasConnected = false;
   let fallbackPollTimer = null;
   let roomsRefreshTimer = null;
+  let toastTimer = null;
   let activeRooms = [];
   let selectedScopedKey = null;
   let currentMessages = [];
-  let webSenderProfile = null;
+  let currentAnnouncements = [];
+  let currentOnlineMemberIds = new Set();
+  let currentOnlineSynced = false;
 
-  const el = (id) => document.getElementById(id);
-  const statusEl = el('status');
-  const loginBox = el('loginBox');
+  const authGateBox = el('authGateBox');
   const sessionsBody = el('sessionsBody');
-  const topNav = el('topNav');
-  const btnLogout = el('btnLogout');
   const chatFeed = el('chatFeed');
   const msgInput = el('msgInput');
   const charCounter = el('charCounter');
 
-  function setStatus(msg, isError) {
-    statusEl.textContent = msg;
-    statusEl.classList.toggle('error', Boolean(isError));
+  function showToast(msg, isError) {
+    const t = el('toastNotice');
+    if (!t) return;
+    t.textContent = msg;
+    t.classList.toggle('is-error', Boolean(isError));
+    t.classList.remove('hidden');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add('hidden'), 3200);
   }
 
   function showAuthed(authed) {
-    loginBox.classList.toggle('hidden', authed);
-    sessionsBody.classList.toggle('hidden', !authed);
-    topNav.classList.toggle('hidden', !authed);
-    btnLogout.classList.toggle('hidden', !authed);
-    if (authed) {
-      connectEvents();
+    isWebUser = Boolean(authed);
+    authGateBox.classList.toggle('hidden', isWebUser);
+    sessionsBody.classList.toggle('hidden', !isWebUser);
+    if (isWebUser) {
+      startFallbackPoll();
     } else {
-      disconnectEvents();
+      stopFallbackPoll();
+      linkedProfiles = [];
+      activeRooms = [];
+      selectedScopedKey = null;
+      currentMessages = [];
+      currentAnnouncements = [];
+      currentOnlineMemberIds = new Set();
+      currentOnlineSynced = false;
     }
   }
 
-  async function api(path, opts = {}) {
-    const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-    if (opts.method && opts.method !== 'GET') {
-      const tok = csrfToken || adminCsrfToken;
-      if (tok) headers['X-CSRF-Token'] = tok;
-    }
-    const res = await fetch(path, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
-    const data = await res.json().catch(() => ({}));
-    if ((res.status === 401 || res.status === 403) && path !== '/api/web/me' && path !== '/api/admin/session') {
-      showAuthed(false);
-    }
-    if (!res.ok) {
-      throw new Error(data.message || ('HTTP ' + res.status));
-    }
-    return data;
-  }
-
-  function mk(tag, cls, text) {
-    const node = document.createElement(tag);
-    if (cls) node.className = cls;
-    if (text !== undefined && text !== null) node.textContent = String(text);
-    return node;
-  }
-
-  function mkSvg(tag, attrs) {
-    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
-    if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) {
-        node.setAttribute(k, String(v));
+  function syncOnlineMembers(list) {
+    const next = new Set((list || []).map((m) => m && m.id).filter(Boolean));
+    let changed = !currentOnlineSynced || next.size !== currentOnlineMemberIds.size;
+    if (!changed) {
+      for (const id of next) {
+        if (!currentOnlineMemberIds.has(id)) {
+          changed = true;
+          break;
+        }
       }
     }
-    return node;
+    currentOnlineMemberIds = next;
+    currentOnlineSynced = true;
+    return changed;
   }
 
-  function createWebGlobeSvg(sizePx) {
-    const sz = sizePx || 13;
-    const svg = mkSvg('svg', {
-      viewBox: '0 0 24 24',
-      width: sz,
-      height: sz,
-      class: 'web-globe-svg',
-      'aria-label': 'Веб-версия'
-    });
-    const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-    title.textContent = 'Отправлено с сайта';
-    svg.appendChild(title);
-    svg.appendChild(mkSvg('circle', {
-      cx: 12, cy: 12, r: 9.5,
-      fill: 'none', stroke: 'currentColor', 'stroke-width': '1.9'
-    }));
-    svg.appendChild(mkSvg('ellipse', {
-      cx: 12, cy: 12, rx: 4.3, ry: 9.5,
-      fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6'
-    }));
-    svg.appendChild(mkSvg('line', {
-      x1: 2.5, y1: 12, x2: 21.5, y2: 12,
-      stroke: 'currentColor', 'stroke-width': '1.6'
-    }));
-    svg.appendChild(mkSvg('path', {
-      d: 'M4.8 7.5 Q12 9.4 19.2 7.5 M4.8 16.5 Q12 14.6 19.2 16.5',
-      fill: 'none', stroke: 'currentColor', 'stroke-width': '1.4'
-    }));
-    return svg;
-  }
-
-  function createBadgeSvg(badgeId, sizePx) {
-    const sz = sizePx || 13;
-    const svg = mkSvg('svg', {
-      viewBox: '0 0 28 28',
-      width: sz,
-      height: sz,
-      class: 'badge-svg',
-      'aria-hidden': 'true'
-    });
-    if (badgeId === 'verified') {
-      svg.appendChild(mkSvg('polygon', {
-        points: '5.888,0 28,5.924 22.074,28 0,22.11',
-        fill: '#0066FF'
-      }));
-      svg.appendChild(mkSvg('polyline', {
-        points: '8.54,14.21 11.82,17.48 19.46,9.84',
-        fill: 'none', stroke: '#FFFFFF', 'stroke-width': '3.1',
-        'stroke-linecap': 'round', 'stroke-linejoin': 'round'
-      }));
-    } else if (badgeId === 'alpha_tester') {
-      svg.appendChild(mkSvg('polygon', { points: '14,1 27,14 14,27 1,14', fill: '#2ECC71' }));
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 4.5, fill: '#FFFFFF' }));
-    } else if (badgeId === 'developer') {
-      svg.appendChild(mkSvg('rect', { x: 1, y: 1, width: 26, height: 26, rx: 6, fill: '#8E44AD' }));
-      svg.appendChild(mkSvg('line', {
-        x1: 7.5, y1: 20.5, x2: 19, y2: 9,
-        stroke: '#FFFFFF', 'stroke-width': '3.2', 'stroke-linecap': 'round'
-      }));
-      svg.appendChild(mkSvg('line', {
-        x1: 15, y1: 6, x2: 22, y2: 13,
-        stroke: '#FFFFFF', 'stroke-width': '4', 'stroke-linecap': 'round'
-      }));
-    } else if (badgeId === 'bug_hunter') {
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 13, fill: '#F39C12' }));
-      svg.appendChild(mkSvg('circle', {
-        cx: 14, cy: 14, r: 6.5,
-        fill: 'none', stroke: '#FFFFFF', 'stroke-width': '2.8'
-      }));
-    } else if (badgeId === 'mod') {
-      svg.appendChild(mkSvg('polygon', {
-        points: '14,1 26,8 23.5,20.5 14,27 4.5,20.5 2,8',
-        fill: '#E74C3C'
-      }));
-    } else if (badgeId === 'vip') {
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 13, fill: '#F1C40F' }));
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 5.5, fill: '#2B2205' }));
-    } else {
-      svg.appendChild(mkSvg('rect', { x: 1, y: 1, width: 26, height: 26, rx: 6, fill: '#5865F2' }));
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 4.5, fill: '#FFFFFF' }));
-    }
-    return svg;
-  }
-
-  function proceduralNickHex(nickname) {
-    const trimmed = String(nickname || '').trim();
-    const mask64 = 0xFFFFFFFFFFFFFFFFn;
-    let hash = 0xcbf29ce484222325n;
-    const chars = Array.from(trimmed);
-    for (let idx = 0; idx < chars.length; idx++) {
-      const c = BigInt(chars[idx].codePointAt(0) || 0);
-      hash ^= (c + BigInt(idx) * 131n) & mask64;
-      hash = (hash * 0x100000001b3n) & mask64;
-    }
-    hash ^= BigInt(chars.length);
-    hash ^= hash >> 33n;
-    hash = (hash * 0xff51afd7ed558ccdn) & mask64;
-    hash ^= hash >> 33n;
-    hash = (hash * 0xc4ceb9fe1a85ec53n) & mask64;
-    hash ^= hash >> 33n;
-
-    const hue = (Number(hash & 0xFFFFn) / 65536.0) * 360.0;
-    const sat = 0.50 + (Number((hash >> 16n) & 0xFFn) / 255.0) * 0.18;
-    let light = 0.62 + (Number((hash >> 24n) & 0xFFn) / 255.0) * 0.10;
-    if (hue >= 45.0 && hue <= 170.0) light -= 0.04;
-    else if (hue >= 215.0 && hue <= 285.0) light += 0.04;
-    light = Math.max(0.56, Math.min(0.76, light));
-
-    const c = (1.0 - Math.abs(2.0 * light - 1.0)) * sat;
-    const h = hue / 60.0;
-    const x = c * (1.0 - Math.abs((h % 2.0) - 1.0));
-    let r1 = 0, g1 = 0, b1 = 0;
-    switch (Math.floor(h)) {
-      case 0: r1 = c; g1 = x; b1 = 0; break;
-      case 1: r1 = x; g1 = c; b1 = 0; break;
-      case 2: r1 = 0; g1 = c; b1 = x; break;
-      case 3: r1 = 0; g1 = x; b1 = c; break;
-      case 4: r1 = x; g1 = 0; b1 = c; break;
-      default: r1 = c; g1 = 0; b1 = x; break;
-    }
-    const m = light - c * 0.5;
-    const toHex = (v) => Math.max(0, Math.min(255, Math.round((v + m) * 255.0))).toString(16).padStart(2, '0').toUpperCase();
-    return '#' + toHex(r1) + toHex(g1) + toHex(b1);
-  }
-
-  function applyNickColor(span, spec, seedNick) {
-    const raw = String(spec || '').trim();
-    if (!raw) {
-      span.style.color = proceduralNickHex(seedNick);
-      return;
-    }
-    if (raw.startsWith('grad:') || raw.startsWith('shimmer:')) {
-      const stops = raw.split(':')[1].split(',').map((s) => s.trim()).filter(Boolean);
-      if (stops.length >= 2) {
-        span.classList.add('msg-nick-grad');
-        span.style.backgroundImage = 'linear-gradient(90deg, ' + stops.join(', ') + ')';
-        return;
-      }
-    }
-    span.style.color = raw;
+  function isMsgAuthorOffline(msg) {
+    if (!currentOnlineSynced || !msg || !msg.author || !msg.author.id) return false;
+    if (msg.from_web || msg.kind === 'system') return false;
+    return !currentOnlineMemberIds.has(msg.author.id);
   }
 
   function fmtTimeShort(ms) {
@@ -241,111 +97,156 @@
     return Math.floor(hrs / 24) + ' д назад';
   }
 
-  function formatRoomLabel(roomId) {
+  function shortJobCode(job) {
+    const clean = String(job || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    if (!clean) return '#LIVE';
+    return '#' + clean.slice(0, 5);
+  }
+
+  function formatRoomLabel(roomId, gameName) {
     if (roomId.startsWith('inst:')) {
       const parts = roomId.split(':');
       const place = parts[1] || '?';
       const job = parts[2] || '';
-      const shortJob = job.length > 8 ? job.slice(0, 8) : job;
-      return { kind: 'Сервер', title: 'Place ' + place + (shortJob ? ' · ' + shortJob : '') };
+      const cleanTitle = (gameName && gameName.trim()) ? gameName.trim() : ('Игра #' + place);
+      return { kind: shortJobCode(job), fullId: job || place, title: cleanTitle };
     }
     if (roomId.startsWith('world:')) {
-      return { kind: 'Мир', title: 'Place ' + roomId.slice(6) };
+      const place = roomId.slice(6);
+      const cleanTitle = (gameName && gameName.trim()) ? gameName.trim() : ('Мир #' + place);
+      return { kind: 'Мир #' + place, fullId: place, title: cleanTitle };
     }
     if (roomId.startsWith('dm:')) {
-      return { kind: 'ЛС', title: roomId };
+      return { kind: 'ЛС', fullId: roomId, title: 'Личные сообщения' };
     }
     if (roomId.startsWith('chan:')) {
-      return { kind: 'Канал', title: roomId.slice(5) };
+      return { kind: 'Канал', fullId: roomId.slice(5), title: roomId.slice(5) };
     }
-    return { kind: 'Комната', title: roomId };
+    return { kind: 'Комната', fullId: roomId, title: roomId };
   }
 
-  function renderComposerIdentity(sender) {
+  // Exact JS port of client/src/ui.rs::split_inline_rp_spans
+  function splitInlineRpSpans(text) {
+    const s = String(text || '');
+    const spans = [];
+    let cursor = 0;
+    let i = 0;
+    while (i < s.length) {
+      if (s[i] === '*') {
+        const isDouble = i + 1 < s.length && s[i + 1] === '*';
+        const delimLen = isDouble ? 2 : 1;
+        const innerStart = i + delimLen;
+        const closePos = isDouble
+          ? s.indexOf('**', innerStart)
+          : s.indexOf('*', innerStart);
+        if (closePos >= 0) {
+          const inner = s.slice(innerStart, closePos);
+          if (inner.length > 0 && !inner.includes('\n') && /[^\s*]/.test(inner)) {
+            if (i > cursor) spans.push({ text: s.slice(cursor, i), rp: false });
+            const end = closePos + delimLen;
+            spans.push({ text: s.slice(i, end), rp: true });
+            cursor = end;
+            i = end;
+            continue;
+          }
+        }
+      }
+      i += 1;
+    }
+    if (cursor < s.length) spans.push({ text: s.slice(cursor), rp: false });
+    if (spans.length === 0) spans.push({ text: s, rp: false });
+    return spans;
+  }
+
+  function renderProfileMenu() {
+    const pop = el('profileMenuPopover');
+    if (!pop) return;
+    while (pop.firstChild) pop.removeChild(pop.firstChild);
+    if (linkedProfiles.length <= 1) return;
+
+    pop.appendChild(mk('div', 'profile-menu-title', 'Отправлять от имени'));
+    for (const p of linkedProfiles) {
+      const isSelected = p.user_id === selectedProfileUserId;
+      const item = mk('button', 'profile-menu-item' + (isSelected ? ' is-active' : ''));
+      item.type = 'button';
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+
+      const left = mk('div', 'profile-menu-left');
+      const nickLine = mk('div', 'profile-menu-nick');
+      const u = p.summary || {
+        username: p.roblox_username,
+        display_name: p.roblox_display_name,
+        external_username: p.roblox_username
+      };
+      CO.renderIdentityInline(nickLine, u, { iconSize: 12 });
+      left.appendChild(nickLine);
+      left.appendChild(mk('div', 'profile-menu-handle', '@' + p.roblox_username));
+
+      item.appendChild(left);
+      if (isSelected) {
+        item.appendChild(mk('span', 'profile-menu-check', '✓'));
+      }
+      item.addEventListener('click', () => {
+        selectedProfileUserId = p.user_id;
+        closeProfileMenu();
+        renderComposerIdentity();
+      });
+      pop.appendChild(item);
+    }
+  }
+
+  function closeProfileMenu() {
+    const pop = el('profileMenuPopover');
+    const btn = el('composerIdentityBtn');
+    if (pop) pop.classList.add('hidden');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function renderComposerIdentity() {
     const slot = el('composerIdentitySlot');
-    const selectEl = el('profileSelect');
+    const btn = el('composerIdentityBtn');
+    const caret = el('composerProfileCaret');
     const noProfNotice = el('noProfileNotice');
+    const noProfText = el('noProfileNoticeText');
     while (slot.firstChild) slot.removeChild(slot.firstChild);
 
-    if (isWebUser) {
-      if (linkedProfiles.length === 0) {
-        slot.appendChild(createWebGlobeSvg(13));
-        slot.appendChild(mk('span', 'msg-nick', 'Нет профиля'));
-        if (selectEl) selectEl.classList.add('hidden');
-        if (noProfNotice) noProfNotice.classList.remove('hidden');
-        msgInput.disabled = true;
-        el('btnSendMsg').disabled = true;
-        return;
+    if (!isWebUser || linkedProfiles.length === 0) {
+      slot.appendChild(CO.createWebGlobeSvg(13));
+      slot.appendChild(mk('span', 'msg-nick', 'Нет профиля'));
+      if (btn) btn.classList.remove('is-switchable');
+      if (caret) caret.classList.add('hidden');
+      closeProfileMenu();
+      if (noProfText) {
+        noProfText.textContent = 'Привяжите хотя бы один Roblox-профиль в личном кабинете, чтобы отправлять сообщения.';
       }
-      msgInput.disabled = false;
-      el('btnSendMsg').disabled = false;
-      if (noProfNotice) noProfNotice.classList.add('hidden');
-
-      if (!linkedProfiles.some((p) => p.user_id === selectedProfileUserId)) {
-        selectedProfileUserId = linkedProfiles[0].user_id;
-      }
-      localStorage.setItem('co_active_profile', selectedProfileUserId);
-
-      if (selectEl) {
-        while (selectEl.firstChild) selectEl.removeChild(selectEl.firstChild);
-        for (const p of linkedProfiles) {
-          const opt = document.createElement('option');
-          opt.value = p.user_id;
-          const label = (p.summary && (p.summary.custom_nick || p.summary.display_name)) || p.roblox_display_name || p.roblox_username;
-          opt.textContent = label + ' (@' + p.roblox_username + ')';
-          if (p.user_id === selectedProfileUserId) opt.selected = true;
-          selectEl.appendChild(opt);
-        }
-        selectEl.classList.remove('hidden');
-      }
-
-      const active = linkedProfiles.find((p) => p.user_id === selectedProfileUserId) || linkedProfiles[0];
-      const u = active.summary || {
-        username: active.roblox_username,
-        display_name: active.roblox_display_name,
-      };
-      slot.appendChild(createWebGlobeSvg(13));
-      if (u.active_badge && u.active_badge !== 'verified') {
-        slot.appendChild(createBadgeSvg(u.active_badge, 12));
-      }
-      if (linkedProfiles.length === 1) {
-        const nickText = (u.custom_nick && u.custom_nick.trim()) ? u.custom_nick.trim() : (u.display_name || u.username);
-        const nickSpan = mk('span', 'msg-nick', nickText);
-        applyNickColor(nickSpan, u.role_color, u.external_username || u.username);
-        slot.appendChild(nickSpan);
-        if (selectEl) selectEl.classList.add('hidden');
-      }
-      if (u.verified && !u.hide_verification) {
-        slot.appendChild(createBadgeSvg('verified', 12));
-      }
+      if (noProfNotice) noProfNotice.classList.remove('hidden');
+      msgInput.disabled = true;
+      el('btnSendMsg').disabled = true;
       return;
     }
 
-    if (selectEl) selectEl.classList.add('hidden');
-    if (noProfNotice) noProfNotice.classList.add('hidden');
     msgInput.disabled = false;
     el('btnSendMsg').disabled = false;
+    if (noProfNotice) noProfNotice.classList.add('hidden');
 
-    slot.appendChild(createWebGlobeSvg(13));
-    const u = sender || {
-      username: 'kaip0v',
-      display_name: 'kaip0v',
-      verified: true,
-      hide_verification: false,
-      active_badge: 'developer',
-      role_color: null,
-      custom_nick: null
+    if (!linkedProfiles.some((p) => p.user_id === selectedProfileUserId)) {
+      selectedProfileUserId = linkedProfiles[0].user_id;
+    }
+    localStorage.setItem('co_active_profile', selectedProfileUserId);
+
+    const active = linkedProfiles.find((p) => p.user_id === selectedProfileUserId) || linkedProfiles[0];
+    const u = active.summary || {
+      username: active.roblox_username,
+      display_name: active.roblox_display_name,
+      external_username: active.roblox_username
     };
-    const nickText = (u.custom_nick && u.custom_nick.trim()) ? u.custom_nick.trim() : (u.display_name || u.username);
-    if (u.active_badge && u.active_badge !== 'verified') {
-      slot.appendChild(createBadgeSvg(u.active_badge, 12));
-    }
-    const nickSpan = mk('span', 'msg-nick', nickText);
-    applyNickColor(nickSpan, u.role_color, u.external_username || u.username);
-    slot.appendChild(nickSpan);
-    if (u.verified && !u.hide_verification) {
-      slot.appendChild(createBadgeSvg('verified', 12));
-    }
+    CO.renderIdentityInline(slot, u, { iconSize: 12, showGlobe: true });
+
+    const multi = linkedProfiles.length > 1;
+    if (btn) btn.classList.toggle('is-switchable', multi);
+    if (caret) caret.classList.toggle('hidden', !multi);
+    renderProfileMenu();
   }
 
   function renderRoomsList() {
@@ -355,8 +256,8 @@
     const filter = el('roomFilterInput').value.trim().toLowerCase();
     const matchesFilter = (r) => {
       if (!filter) return true;
+      if (r.game_name && r.game_name.toLowerCase().includes(filter)) return true;
       if (r.room_id.toLowerCase().includes(filter)) return true;
-      if (r.version_tag && r.version_tag.toLowerCase().includes(filter)) return true;
       if (r.last_preview && r.last_preview.toLowerCase().includes(filter)) return true;
       if (r.members && r.members.some((m) => (m.display_name || '').toLowerCase().includes(filter) || (m.username || '').toLowerCase().includes(filter))) {
         return true;
@@ -365,25 +266,23 @@
     };
 
     const filteredActive = activeRooms.filter((r) => (r.online_count || 0) > 0 && matchesFilter(r));
-
     const totalOnline = activeRooms.reduce((acc, r) => acc + (r.online_count || 0), 0);
-    el('sessionsSummary').textContent = filteredActive.length + ' акт. · ' + totalOnline + ' в комнатах';
+    el('sessionsSummary').textContent = filteredActive.length + ' акт. · ' + totalOnline + ' в игре';
 
     if (filteredActive.length === 0) {
       container.appendChild(mk('div', 'rooms-section-label', 'Нет активных серверов'));
       return;
     }
 
-    container.appendChild(mk('div', 'rooms-section-label', 'Активные сессии'));
+    container.appendChild(mk('div', 'rooms-section-label', 'Активные серверы'));
     for (const room of filteredActive) {
-      const info = formatRoomLabel(room.room_id);
+      const info = formatRoomLabel(room.room_id, room.game_name);
       const btn = mk('button', 'room-item' + (room.scoped_key === selectedScopedKey ? ' active' : ''));
       btn.type = 'button';
 
       const top = mk('div', 'room-item-top');
-      top.appendChild(mk('span', 'room-item-title', info.kind + ' · ' + info.title));
-      const chip = mk('span', 'room-online-chip', room.online_count + ' онлайн');
-      top.appendChild(chip);
+      top.appendChild(mk('span', 'room-item-title', info.title));
+      top.appendChild(mk('span', 'room-online-chip', room.online_count + ' онлайн'));
       btn.appendChild(top);
 
       if (room.last_preview) {
@@ -391,7 +290,7 @@
       }
 
       const meta = mk('div', 'room-item-meta');
-      meta.appendChild(mk('span', '', room.version_tag ? ('build ' + room.version_tag.slice(0, 8)) : 'build —'));
+      meta.appendChild(mk('span', 'server-id-chip', info.kind));
       meta.appendChild(mk('span', '', fmtRelative(room.last_message_at)));
       btn.appendChild(meta);
 
@@ -401,52 +300,41 @@
   }
 
   function buildMessageRow(msg) {
-    const row = mk('div', 'msg-row');
+    const isOffline = isMsgAuthorOffline(msg);
+    const row = mk('div', 'msg-row' + (isOffline ? ' is-offline' : ''));
     const content = mk('div', 'msg-content');
 
-    const prefixWrap = mk('span', 'msg-prefix-wrap');
-    if (msg.from_web) {
-      prefixWrap.appendChild(createWebGlobeSvg(13));
-    }
-    const customPrefix = msg.author.custom_prefix && msg.author.custom_prefix.trim();
-    if (customPrefix) {
-      const pSpan = mk('span', 'msg-nick', customPrefix);
-      applyNickColor(pSpan, msg.author.custom_prefix_color || '#FFFFFF', customPrefix);
-      prefixWrap.appendChild(pSpan);
-    } else if (msg.author.active_badge && msg.author.active_badge !== 'verified') {
-      prefixWrap.appendChild(createBadgeSvg(msg.author.active_badge, 13));
-    }
-    if (prefixWrap.childNodes.length > 0) {
-      content.appendChild(prefixWrap);
-    }
-
-    const shownNick = (msg.author.custom_nick && msg.author.custom_nick.trim())
-      ? msg.author.custom_nick.trim()
-      : (msg.author.display_name || msg.author.username);
-    const nickSpan = mk('span', 'msg-nick', shownNick);
-    applyNickColor(nickSpan, msg.author.role_color, msg.author.external_username || msg.author.username);
-    content.appendChild(nickSpan);
-
-    const customSuffix = msg.author.custom_suffix && msg.author.custom_suffix.trim();
-    if (customSuffix) {
-      const sSpan = mk('span', 'msg-nick', ' ' + customSuffix);
-      applyNickColor(sSpan, msg.author.custom_suffix_color || '#FFFFFF', customSuffix);
-      content.appendChild(sSpan);
-    } else if (msg.author.verified && !msg.author.hide_verification) {
-      const vw = mk('span', 'msg-verified-wrap');
-      vw.appendChild(createBadgeSvg('verified', 12));
-      content.appendChild(vw);
-    }
+    const nickEl = CO.renderIdentityInline(content, msg.author || {}, {
+      iconSize: 13,
+      showGlobe: Boolean(msg.from_web),
+      showOffline: isOffline
+    });
 
     const colon = mk('span', 'msg-colon', ':');
-    colon.style.color = nickSpan.style.color || '#d0d7e3';
+    if (!isOffline) {
+      colon.style.color = nickEl.style.color || '#d0d7e3';
+    }
     content.appendChild(colon);
 
     let bodyCls = 'msg-body';
     if (msg.kind === 'rp_action') bodyCls += ' rp';
     else if (msg.kind === 'ooc') bodyCls += ' ooc';
     else if (msg.kind === 'system') bodyCls += ' sys';
-    content.appendChild(mk('span', bodyCls, msg.text));
+
+    const bodySpan = mk('span', bodyCls);
+    if (msg.kind === 'normal' || !msg.kind) {
+      const spans = splitInlineRpSpans(msg.text);
+      for (const sp of spans) {
+        if (sp.rp) {
+          bodySpan.appendChild(mk('span', 'msg-inline-rp', sp.text));
+        } else {
+          bodySpan.appendChild(document.createTextNode(sp.text));
+        }
+      }
+    } else {
+      bodySpan.textContent = msg.text;
+    }
+    content.appendChild(bodySpan);
 
     row.appendChild(content);
     row.appendChild(mk('span', 'msg-time', fmtTimeShort(msg.created_at)));
@@ -477,24 +365,32 @@
 
   function handleIncomingAnnouncement(scopedKey, ann) {
     if (scopedKey !== null && scopedKey !== undefined && scopedKey !== selectedScopedKey) return;
-    if (!selectedScopedKey) return;
+    if (!selectedScopedKey || !ann) return;
+    if (currentAnnouncements.some((a) => a.id === ann.id)) return;
     const nearBottom = (chatFeed.scrollHeight - chatFeed.scrollTop - chatFeed.clientHeight) < 80;
-    if (currentMessages.length === 0) {
-      while (chatFeed.firstChild) chatFeed.removeChild(chatFeed.firstChild);
-    }
-    chatFeed.appendChild(buildAnnouncementRow(ann));
-    if (nearBottom) {
-      chatFeed.scrollTop = chatFeed.scrollHeight;
-    }
+    currentAnnouncements.push(ann);
+    renderMessages(nearBottom);
   }
 
   function renderMessages(scrollBottom) {
     while (chatFeed.firstChild) chatFeed.removeChild(chatFeed.firstChild);
-    if (currentMessages.length === 0) {
+    const timeline = [];
+    for (const m of currentMessages) {
+      timeline.push({ kind: 'msg', ts: m.created_at || 0, item: m });
+    }
+    for (const a of currentAnnouncements) {
+      timeline.push({ kind: 'ann', ts: a.created_at || 0, item: a });
+    }
+    if (timeline.length === 0) {
       chatFeed.appendChild(mk('div', 'rooms-section-label', 'В этой комнате пока нет сообщений.'));
     } else {
-      for (const m of currentMessages) {
-        chatFeed.appendChild(buildMessageRow(m));
+      timeline.sort((x, y) => x.ts - y.ts);
+      for (const entry of timeline) {
+        if (entry.kind === 'ann') {
+          chatFeed.appendChild(buildAnnouncementRow(entry.item));
+        } else {
+          chatFeed.appendChild(buildMessageRow(entry.item));
+        }
       }
     }
     if (scrollBottom) {
@@ -502,95 +398,145 @@
     }
   }
 
-  function renderRoomHeader(scopedKey, onlineMembers) {
+  function renderRoomHeader(scopedKey, onlineMembers, gameName) {
     const parsed = scopedKey.startsWith('ver:') ? scopedKey.slice(4) : scopedKey;
     const sep = parsed.indexOf('|');
-    const ver = sep >= 0 ? parsed.slice(0, sep) : '';
     const roomId = sep >= 0 ? parsed.slice(sep + 1) : parsed;
-    const info = formatRoomLabel(roomId);
+    const activeMatch = activeRooms.find((r) => r.scoped_key === scopedKey);
+    const resolvedGame = gameName || (activeMatch && activeMatch.game_name) || null;
+    const info = formatRoomLabel(roomId, resolvedGame);
 
-    el('chatRoomKind').textContent = info.kind;
-    el('chatRoomTitle').textContent = roomId;
-    el('chatRoomVer').textContent = ver ? ('build ' + ver.slice(0, 10)) : '—';
-    el('chatOnlineCount').textContent = (onlineMembers ? onlineMembers.length : 0) + ' онлайн';
+    el('chatRoomTitle').textContent = info.title;
+    const idBtn = el('chatRoomKindBtn');
+    if (idBtn) {
+      idBtn.textContent = info.kind;
+      idBtn.dataset.copyValue = info.kind;
+      idBtn.title = 'Нажмите, чтобы скопировать ID сервера (' + info.fullId + ')';
+    }
+    const count = onlineMembers ? onlineMembers.length : 0;
+    el('chatOnlineCount').textContent = count + ' онлайн';
+    if (el('membersPopCount')) {
+      el('membersPopCount').textContent = String(count);
+    }
 
-    const membersRow = el('chatMembersRow');
-    while (membersRow.firstChild) membersRow.removeChild(membersRow.firstChild);
-    if (onlineMembers && onlineMembers.length > 0) {
-      for (const m of onlineMembers) {
-        const chip = mk('span', 'member-chip');
-        const dot = mk('span', 'dot-live');
-        chip.appendChild(dot);
-        chip.appendChild(mk('span', '', m.display_name + ' (@' + m.username + ')'));
-        membersRow.appendChild(chip);
+    const popList = el('membersPopoverList');
+    if (popList) {
+      while (popList.firstChild) popList.removeChild(popList.firstChild);
+      if (onlineMembers && onlineMembers.length > 0) {
+        for (const m of onlineMembers) {
+          const item = mk('button', 'member-pop-item');
+          item.type = 'button';
+          const left = mk('span', 'member-pop-name');
+          CO.renderIdentityInline(left, m, { iconSize: 12 });
+          const handle = m.external_username || m.username;
+          const right = mk('span', 'member-pop-sub', '@' + handle);
+          item.appendChild(left);
+          item.appendChild(right);
+          item.addEventListener('click', () => {
+            if (!msgInput.disabled) {
+              const cur = msgInput.value;
+              const add = '@' + handle + ' ';
+              msgInput.value = cur + (cur && !cur.endsWith(' ') ? ' ' : '') + add;
+              updateCharCounter();
+              msgInput.focus();
+            }
+            el('membersPopover').classList.add('hidden');
+            el('btnMembersToggle').setAttribute('aria-expanded', 'false');
+          });
+          popList.appendChild(item);
+        }
+      } else {
+        popList.appendChild(mk('div', 'rooms-section-label', 'Нет активных игроков в комнате'));
       }
-    } else {
-      membersRow.appendChild(mk('span', 'member-chip', 'Нет активных игроков в комнате'));
     }
   }
 
   async function selectRoom(scopedKey) {
     selectedScopedKey = scopedKey;
+    currentOnlineMemberIds = new Set();
+    currentOnlineSynced = false;
     renderRoomsList();
     el('chatEmptyState').classList.add('hidden');
     el('chatWorkspace').classList.remove('hidden');
 
     try {
-      const data = await api('/api/web/sessions/messages?scoped_key=' + encodeURIComponent(scopedKey));
+      const data = await CO.api('/api/web/sessions/messages?scoped_key=' + encodeURIComponent(scopedKey));
       if (selectedScopedKey !== scopedKey) return;
       currentMessages = data.messages || [];
-      renderRoomHeader(scopedKey, data.online_members || []);
+      currentAnnouncements = data.announcements || [];
+      syncOnlineMembers(data.online_members || []);
+      renderRoomHeader(scopedKey, data.online_members || [], data.game_name);
       renderMessages(true);
-      msgInput.focus();
+      if (!msgInput.disabled) msgInput.focus();
     } catch (e) {
-      setStatus('Ошибка загрузки комнаты: ' + e.message, true);
+      if (e.status === 401) {
+        showAuthed(false);
+        return;
+      }
+      showToast('Ошибка загрузки комнаты: ' + e.message, true);
     }
   }
 
   async function loadSessions() {
+    if (!isWebUser) return;
     try {
-      const data = await api('/api/web/sessions');
+      const data = await CO.api('/api/web/sessions');
       activeRooms = (data.active_rooms || []).filter((r) => (r.online_count || 0) > 0);
       if (Array.isArray(data.profiles)) {
-        if (isWebUser) linkedProfiles = data.profiles;
+        linkedProfiles = data.profiles;
       }
-      if (data.web_sender) {
-        webSenderProfile = data.web_sender;
-      }
-      renderComposerIdentity(webSenderProfile);
+      renderComposerIdentity();
       renderRoomsList();
       if (selectedScopedKey) {
         const activeMatch = activeRooms.find((r) => r.scoped_key === selectedScopedKey);
-        if (activeMatch) {
-          renderRoomHeader(selectedScopedKey, activeMatch.members || []);
+        if (!activeMatch) {
+          selectedScopedKey = null;
+          currentMessages = [];
+          currentAnnouncements = [];
+          currentOnlineMemberIds = new Set();
+          currentOnlineSynced = false;
+          el('chatWorkspace').classList.add('hidden');
+          el('chatEmptyState').classList.remove('hidden');
         } else {
-          renderRoomHeader(selectedScopedKey, []);
+          const onlineChanged = syncOnlineMembers(activeMatch.members || []);
+          renderRoomHeader(selectedScopedKey, activeMatch.members || [], activeMatch.game_name);
+          if (onlineChanged) {
+            const nearBottom = (chatFeed.scrollHeight - chatFeed.scrollTop - chatFeed.clientHeight) < 80;
+            renderMessages(nearBottom);
+          }
         }
       }
-      setStatus('Подключено (Live)');
     } catch (e) {
-      setStatus('Ошибка списка сессий: ' + e.message, true);
+      if (e.status === 401) {
+        showAuthed(false);
+        return;
+      }
+      showToast('Ошибка списка сессий: ' + e.message, true);
     }
   }
 
   async function refreshSelectedRoomMessages() {
-    if (!selectedScopedKey) return;
+    if (!selectedScopedKey || !isWebUser) return;
     const keyAtStart = selectedScopedKey;
     try {
-      const data = await api('/api/web/sessions/messages?scoped_key=' + encodeURIComponent(keyAtStart));
+      const data = await CO.api('/api/web/sessions/messages?scoped_key=' + encodeURIComponent(keyAtStart));
       if (selectedScopedKey !== keyAtStart) return;
-      const incoming = data.messages || [];
-      let changed = incoming.length !== currentMessages.length;
+      const incomingMsgs = data.messages || [];
+      const incomingAnns = data.announcements || [];
+      const onlineChanged = syncOnlineMembers(data.online_members || []);
+      let changed = incomingMsgs.length !== currentMessages.length || incomingAnns.length !== currentAnnouncements.length;
       if (!changed) {
         const existingIds = new Set(currentMessages.map((m) => m.id));
-        changed = incoming.some((m) => !existingIds.has(m.id));
+        const existingAnnIds = new Set(currentAnnouncements.map((a) => a.id));
+        changed = incomingMsgs.some((m) => !existingIds.has(m.id)) || incomingAnns.some((a) => !existingAnnIds.has(a.id));
       }
-      if (changed) {
+      if (changed || onlineChanged) {
         const nearBottom = (chatFeed.scrollHeight - chatFeed.scrollTop - chatFeed.clientHeight) < 80;
-        currentMessages = incoming;
+        currentMessages = incomingMsgs;
+        currentAnnouncements = incomingAnns;
         renderMessages(nearBottom);
       }
-      renderRoomHeader(keyAtStart, data.online_members || []);
+      renderRoomHeader(keyAtStart, data.online_members || [], data.game_name);
     } catch (_) {}
   }
 
@@ -613,7 +559,7 @@
     if (selectedScopedKey === scopedKey) {
       if (!currentMessages.some((m) => m.id === message.id)) {
         const nearBottom = (chatFeed.scrollHeight - chatFeed.scrollTop - chatFeed.clientHeight) < 80;
-        if (currentMessages.length === 0) {
+        if (currentMessages.length === 0 && currentAnnouncements.length === 0) {
           while (chatFeed.firstChild) chatFeed.removeChild(chatFeed.firstChild);
         }
         currentMessages.push(message);
@@ -625,50 +571,18 @@
     }
   }
 
-  function connectEvents() {
-    if (eventSource || typeof EventSource === 'undefined') return;
-    const es = new EventSource('/api/web/events');
-    eventSource = es;
-    es.onopen = () => {
-      setStatus('Подключено (Live)');
-      if (sseWasConnected) {
-        loadSessions();
+  function startFallbackPoll() {
+    if (fallbackPollTimer) return;
+    fallbackPollTimer = setInterval(() => {
+      if (!isWebUser) return;
+      if (!CO.isSseOpen()) {
         if (selectedScopedKey) refreshSelectedRoomMessages();
+        loadSessions();
       }
-      sseWasConnected = true;
-    };
-    es.addEventListener('web_update', (ev) => {
-      try {
-        const evt = JSON.parse(ev.data || '{}');
-        if (evt.type === 'room_message' && evt.scoped_key && evt.message) {
-          handleIncomingRoomMessage(evt.scoped_key, evt.message);
-        } else if (evt.type === 'room_announcement' && evt.announcement) {
-          handleIncomingAnnouncement(evt.scoped_key, evt.announcement);
-        } else if (evt.type === 'rooms_changed' || evt.type === 'presence_changed') {
-          scheduleRoomsRefresh();
-        }
-      } catch (_) {}
-    });
-    es.onerror = () => {
-      if (sessionsBody.classList.contains('hidden')) {
-        disconnectEvents();
-      } else {
-        setStatus('Переподключение (Live)…', true);
-      }
-    };
-    if (!fallbackPollTimer) {
-      fallbackPollTimer = setInterval(() => {
-        if (sessionsBody.classList.contains('hidden')) return;
-        if (!eventSource || eventSource.readyState !== EventSource.OPEN) {
-          if (selectedScopedKey) refreshSelectedRoomMessages();
-          loadSessions();
-        }
-      }, 5000);
-    }
+    }, 5000);
   }
 
-  function disconnectEvents() {
-    sseWasConnected = false;
+  function stopFallbackPoll() {
     if (fallbackPollTimer) {
       clearInterval(fallbackPollTimer);
       fallbackPollTimer = null;
@@ -677,15 +591,11 @@
       clearTimeout(roomsRefreshTimer);
       roomsRefreshTimer = null;
     }
-    if (eventSource) {
-      eventSource.close();
-      eventSource = null;
-    }
   }
 
   async function sendMessage(e) {
     e.preventDefault();
-    if (!selectedScopedKey) return;
+    if (!selectedScopedKey || !isWebUser) return;
     const text = msgInput.value.trim();
     if (!text) return;
 
@@ -695,10 +605,10 @@
         scoped_key: selectedScopedKey,
         text
       };
-      if (isWebUser && selectedProfileUserId) {
+      if (selectedProfileUserId) {
         payload.profile_user_id = selectedProfileUserId;
       }
-      const res = await api('/api/web/sessions/send', {
+      const res = await CO.api('/api/web/sessions/send', {
         method: 'POST',
         body: JSON.stringify(payload)
       });
@@ -709,7 +619,7 @@
         chatFeed.scrollTop = chatFeed.scrollHeight;
       }
     } catch (err) {
-      setStatus('Ошибка отправки: ' + err.message, true);
+      showToast('Ошибка отправки: ' + err.message, true);
     } finally {
       el('btnSendMsg').disabled = false;
       msgInput.focus();
@@ -723,119 +633,71 @@
     charCounter.classList.toggle('danger', len >= 250);
   }
 
-  async function loginWithKey(rawKey) {
-    const key = String(rawKey || '').trim();
-    if (key.length < 32) {
-      setStatus('Файл не содержит корректного ключа доступа', true);
-      return;
-    }
-    try {
-      const data = await api('/api/admin/session', {
-        method: 'POST',
-        body: JSON.stringify({ admin_key: key })
-      });
-      adminCsrfToken = data.csrf_token || '';
-      sessionStorage.setItem('co_csrf', adminCsrfToken);
-      showAuthed(true);
-      await loadSessions();
-    } catch (e) {
-      setStatus('Ошибка входа: ' + e.message, true);
-    }
-  }
-
-  function handleKeyFile(file) {
-    if (!file) return;
-    if (file.size > 8192) {
-      setStatus('Файл ключа слишком большой', true);
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const firstLine = (String(reader.result || '').trim().split(/\r?\n/)[0] || '').trim();
-      if (el('keyFileInput')) el('keyFileInput').value = '';
-      loginWithKey(firstLine);
-    };
-    reader.readAsText(file);
-  }
-
-  async function logout() {
-    disconnectEvents();
-    try { await api('/api/web/auth/logout', { method: 'POST', body: '{}' }); } catch (_) {}
-    try { await api('/api/admin/logout', { method: 'POST', body: '{}' }); } catch (_) {}
-    csrfToken = '';
-    adminCsrfToken = '';
-    isWebUser = false;
-    linkedProfiles = [];
-    sessionStorage.removeItem('co_csrf');
-    showAuthed(false);
-    setStatus('Требуется вход');
-  }
-
-  async function init() {
-    const params = new URLSearchParams(window.location.search);
-    const paramProf = params.get('profile');
-    selectedProfileUserId = paramProf || localStorage.getItem('co_active_profile') || '';
-
-    renderComposerIdentity(null);
-    try {
-      const me = await api('/api/web/me');
-      if (me.admin_csrf_token) {
-        adminCsrfToken = me.admin_csrf_token;
-        sessionStorage.setItem('co_csrf', adminCsrfToken);
-      }
-      if (me.admin_web_sender) {
-        webSenderProfile = me.admin_web_sender;
-      }
-      if (me.authenticated) {
-        isWebUser = true;
-        csrfToken = me.csrf_token || '';
-        linkedProfiles = me.profiles || [];
-        showAuthed(true);
-        await loadSessions();
-        return;
-      }
-      if (me.admin_preview) {
-        isWebUser = false;
-        showAuthed(true);
-        await loadSessions();
-        return;
-      }
-    } catch (_) {}
-    showAuthed(false);
-    setStatus('Требуется вход');
-  }
-
-  const dropZone = el('keyDropZone');
-  const fileInput = el('keyFileInput');
-  dropZone.addEventListener('click', () => fileInput.click());
-  dropZone.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      fileInput.click();
-    }
-  });
-  fileInput.addEventListener('change', (e) => {
-    if (e.target.files && e.target.files[0]) handleKeyFile(e.target.files[0]);
-  });
-  dropZone.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    dropZone.classList.add('dragover');
-  });
-  dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
-  dropZone.addEventListener('drop', (e) => {
-    e.preventDefault();
-    dropZone.classList.remove('dragover');
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
-      handleKeyFile(e.dataTransfer.files[0]);
-    }
-  });
-
-  if (el('profileSelect')) {
-    el('profileSelect').addEventListener('change', (e) => {
-      selectedProfileUserId = e.target.value;
-      renderComposerIdentity(webSenderProfile);
+  // Composer Telegram-style profile selector popover
+  const compWrap = el('composerIdentityWrap');
+  const compBtn = el('composerIdentityBtn');
+  const profPop = el('profileMenuPopover');
+  if (compWrap && compBtn && profPop) {
+    compBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (linkedProfiles.length <= 1) return;
+      const hidden = profPop.classList.toggle('hidden');
+      compBtn.setAttribute('aria-expanded', hidden ? 'false' : 'true');
+    });
+    document.addEventListener('click', (e) => {
+      if (!compWrap.contains(e.target)) closeProfileMenu();
     });
   }
+
+  // Members popover
+  const membersWrap = el('membersWrap');
+  const membersPopover = el('membersPopover');
+  const btnMembersToggle = el('btnMembersToggle');
+  let membersHoverTimer = null;
+  if (membersWrap && membersPopover && btnMembersToggle) {
+    const openMembersPop = () => {
+      if (membersHoverTimer) { clearTimeout(membersHoverTimer); membersHoverTimer = null; }
+      membersPopover.classList.remove('hidden');
+      btnMembersToggle.setAttribute('aria-expanded', 'true');
+    };
+    const closeMembersPopSoon = () => {
+      if (membersHoverTimer) clearTimeout(membersHoverTimer);
+      membersHoverTimer = setTimeout(() => {
+        membersPopover.classList.add('hidden');
+        btnMembersToggle.setAttribute('aria-expanded', 'false');
+      }, 150);
+    };
+    btnMembersToggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (membersPopover.classList.contains('hidden')) openMembersPop();
+      else {
+        membersPopover.classList.add('hidden');
+        btnMembersToggle.setAttribute('aria-expanded', 'false');
+      }
+    });
+    membersWrap.addEventListener('mouseenter', openMembersPop);
+    membersWrap.addEventListener('mouseleave', closeMembersPopSoon);
+    document.addEventListener('click', (e) => {
+      if (!membersWrap.contains(e.target)) {
+        membersPopover.classList.add('hidden');
+        btnMembersToggle.setAttribute('aria-expanded', 'false');
+      }
+    });
+  }
+
+  if (el('chatRoomKindBtn')) {
+    el('chatRoomKindBtn').addEventListener('click', () => {
+      const btn = el('chatRoomKindBtn');
+      const val = btn.dataset.copyValue || btn.textContent || '';
+      if (!val || val === '—') return;
+      navigator.clipboard.writeText(val).then(() => {
+        btn.classList.add('is-copied');
+        showToast('ID сервера ' + val + ' скопирован');
+        setTimeout(() => btn.classList.remove('is-copied'), 1200);
+      });
+    });
+  }
+
   el('roomFilterInput').addEventListener('input', renderRoomsList);
   el('btnRefreshRooms').addEventListener('click', loadSessions);
   el('btnReloadMessages').addEventListener('click', () => {
@@ -843,7 +705,40 @@
   });
   el('composerForm').addEventListener('submit', sendMessage);
   msgInput.addEventListener('input', updateCharCounter);
-  btnLogout.addEventListener('click', logout);
 
-  init();
+  selectedProfileUserId = localStorage.getItem('co_active_profile') || '';
+
+  CO.boot({
+    onMe: (me) => {
+      if (me && me.authenticated) {
+        linkedProfiles = me.profiles || [];
+        showAuthed(true);
+        renderComposerIdentity();
+        loadSessions();
+      } else {
+        showAuthed(false);
+        renderComposerIdentity();
+      }
+    },
+    onLogout: () => {
+      showAuthed(false);
+      renderComposerIdentity();
+    },
+    onSseOpen: (wasConnected) => {
+      if (wasConnected && isWebUser) {
+        loadSessions();
+        if (selectedScopedKey) refreshSelectedRoomMessages();
+      }
+    },
+    onSseEvent: (evt) => {
+      if (!isWebUser) return;
+      if (evt.type === 'room_message' && evt.scoped_key && evt.message) {
+        handleIncomingRoomMessage(evt.scoped_key, evt.message);
+      } else if (evt.type === 'room_announcement' && evt.announcement) {
+        handleIncomingAnnouncement(evt.scoped_key, evt.announcement);
+      } else if (evt.type === 'rooms_changed' || evt.type === 'presence_changed') {
+        scheduleRoomsRefresh();
+      }
+    }
+  });
 })();

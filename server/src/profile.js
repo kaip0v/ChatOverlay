@@ -1,12 +1,13 @@
 (() => {
   'use strict';
 
-  let csrfToken = '';
-  let currentBioChallengeId = null;
-  let currentTicket = null;
-  let toastTimer = null;
+  const CO = window.CO;
+  const el = CO.el;
+  const mk = CO.mk;
 
-  const el = (id) => document.getElementById(id);
+  let currentTicket = null;
+  let manualPhraseToken = '';
+  let toastTimer = null;
 
   function showToast(msg, isError) {
     const t = el('toastNotice');
@@ -18,62 +19,24 @@
     toastTimer = setTimeout(() => t.classList.add('hidden'), 3600);
   }
 
-  function setStatus(msg, isError) {
-    const s = el('status');
-    if (!s) return;
-    s.textContent = msg;
-    s.classList.toggle('error', Boolean(isError));
-  }
-
-  async function api(path, opts = {}) {
-    const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-    if (opts.method && opts.method !== 'GET' && csrfToken) {
-      headers['X-CSRF-Token'] = csrfToken;
-    }
-    const res = await fetch(path, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.message || ('HTTP ' + res.status));
-    }
-    return data;
-  }
-
-  function mk(tag, cls, text) {
-    const n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text !== undefined && text !== null) n.textContent = String(text);
-    return n;
-  }
-
-  function switchAuthTab(tabName) {
-    document.querySelectorAll('[data-auth-tab]').forEach((btn) => {
-      const active = btn.getAttribute('data-auth-tab') === tabName;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
-    document.querySelectorAll('[data-auth-panel]').forEach((panel) => {
-      panel.classList.toggle('hidden', panel.getAttribute('data-auth-panel') !== tabName);
-    });
-  }
-
   function renderAuthErrorBanner() {
     const params = new URLSearchParams(window.location.search);
     const err = params.get('auth_error');
     const banner = el('authBanner');
     if (!err || !banner) return;
     const msgs = {
-      google_not_configured: 'Вход через Google пока не настроен на сервере (нужны GOOGLE_CLIENT_ID и GOOGLE_CLIENT_SECRET в .env). Войдите по почте и паролю ниже.',
+      google_not_configured: 'Вход через Google временно недоступен.',
       google_denied: 'Вы отменили вход через Google.',
-      email_unverified: 'Google не подтвердил ваш email.',
+      email_unverified: 'Google не подтвердил ваш email.'
     };
     banner.textContent = msgs[err] || ('Ошибка входа через Google: ' + err);
     banner.classList.remove('hidden');
   }
 
   function methodLabel(method) {
-    if (method === 'bio') return 'Через Bio Roblox';
     if (method === 'overlay_ticket') return 'Кнопка в оверлее';
     if (method === 'overlay_code') return 'Код из оверлея';
+    if (method === 'manual') return 'Ручная заявка';
     return method;
   }
 
@@ -85,7 +48,7 @@
     countTag.textContent = arr.length + ' ' + (arr.length === 1 ? 'профиль' : (arr.length >= 2 && arr.length <= 4 ? 'профиля' : 'профилей'));
 
     if (arr.length === 0) {
-      list.appendChild(mk('div', 'card-hint', 'Пока нет ни одного привязанного профиля. Выберите любой из двух способов справа.'));
+      list.appendChild(mk('div', 'card-hint', 'Пока нет ни одного привязанного профиля. Привяжите профиль через приложение ChatOverlay справа.'));
       return;
     }
 
@@ -93,26 +56,20 @@
       const card = mk('div', 'profile-item');
       const main = mk('div', 'profile-item-main');
       const titleRow = mk('div', 'profile-item-name');
-      const shownName = (p.summary && (p.summary.custom_nick || p.summary.display_name)) || p.roblox_display_name || p.roblox_username;
-      const nameSpan = mk('span', '', shownName + ' (@' + p.roblox_username + ')');
-      if (p.summary && p.summary.role_color && /^#[0-9a-fA-F]{6}$/.test(p.summary.role_color)) {
-        nameSpan.style.color = p.summary.role_color;
-      }
-      titleRow.appendChild(nameSpan);
-      if (p.summary && p.summary.verified && !p.summary.hide_verification) {
-        titleRow.appendChild(mk('span', 'tag tag-blue', '✓'));
-      }
+      const summary = p.summary || {
+        username: p.roblox_username,
+        display_name: p.roblox_display_name,
+        external_username: p.roblox_username
+      };
+      CO.renderIdentityInline(titleRow, summary, { iconSize: 14 });
       main.appendChild(titleRow);
-      main.appendChild(mk('div', 'profile-item-meta tabular', 'Roblox ID: ' + p.roblox_user_id + ' · ' + methodLabel(p.link_method)));
+      main.appendChild(mk('div', 'profile-item-meta tabular', '@' + p.roblox_username + ' · Roblox ID: ' + p.roblox_user_id + ' · ' + methodLabel(p.link_method)));
 
       const actions = mk('div', 'profile-item-actions');
-      const chatLink = mk('a', 'btn-glass btn-sm', 'В чат');
-      chatLink.href = '/sessions?profile=' + encodeURIComponent(p.user_id);
       const unlinkBtn = mk('button', 'btn-danger-ghost', 'Отвязать');
       unlinkBtn.type = 'button';
       unlinkBtn.addEventListener('click', () => unlinkProfile(p.roblox_user_id));
 
-      actions.appendChild(chatLink);
       actions.appendChild(unlinkBtn);
       card.appendChild(main);
       card.appendChild(actions);
@@ -129,9 +86,10 @@
       return;
     }
     try {
-      const res = await api('/api/web/link/ticket?ticket=' + encodeURIComponent(ticket));
+      const res = await CO.api('/api/web/link/ticket?ticket=' + encodeURIComponent(ticket));
       if (res && res.ticket) {
         currentTicket = ticket;
+        window.history.replaceState({}, '', '/cabinet');
         el('ticketProfileName').textContent = (res.ticket.roblox_display_name || res.ticket.roblox_username) + ' (@' + res.ticket.roblox_username + ')';
         el('ticketProfileId').textContent = res.ticket.roblox_user_id;
         el('ticketConfirmCode').textContent = res.ticket.confirm_code;
@@ -148,27 +106,34 @@
     if (btnGoogle) {
       const nextUrl = currentTicket ? ('/cabinet?ticket=' + encodeURIComponent(currentTicket)) : '/cabinet';
       btnGoogle.href = '/api/web/auth/google/start?next=' + encodeURIComponent(nextUrl);
-      if (data.google_enabled === false) {
-        btnGoogle.title = 'GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET пока не настроены в .env';
+      if (data && data.google_enabled === false) {
+        btnGoogle.classList.add('is-disabled');
+      } else {
+        btnGoogle.classList.remove('is-disabled');
       }
     }
 
     const authed = Boolean(data && data.authenticated);
     el('authStage').classList.toggle('hidden', authed);
     el('cabinetWorkspace').classList.toggle('hidden', !authed);
-    el('btnLogout').classList.toggle('hidden', !authed);
-    el('accountPill').classList.toggle('hidden', !authed);
 
     if (authed) {
-      csrfToken = data.csrf_token || '';
       const acc = data.account || {};
-      el('accountPillText').textContent = acc.email || acc.display_name || 'Кабинет';
-      setStatus('Кабинет активен');
+      if (el('accountNameLabel')) {
+        el('accountNameLabel').textContent = acc.display_name || 'Личный кабинет';
+      }
+      if (el('accountMethodTag')) {
+        const tag = el('accountMethodTag');
+        tag.textContent = 'Google';
+        tag.classList.remove('hidden');
+      }
+      if (el('accountEmailBlur')) {
+        el('accountEmailBlur').textContent = acc.email || 'не указана';
+      }
       renderProfiles(data.profiles || []);
       checkPendingTicket();
+      loadManualLinkState();
     } else {
-      csrfToken = '';
-      setStatus('Требуется вход');
       const params = new URLSearchParams(window.location.search);
       currentTicket = params.get('ticket');
       if (btnGoogle && currentTicket) {
@@ -177,57 +142,13 @@
     }
   }
 
-  async function refreshMe() {
-    const data = await api('/api/web/me');
-    applySessionState(data);
-  }
-
-  async function handleLoginSubmit(e) {
-    e.preventDefault();
-    const email = el('loginEmail').value.trim();
-    const password = el('loginPassword').value;
-    el('btnEmailLogin').disabled = true;
-    try {
-      await api('/api/web/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ email, password }),
-      });
-      await refreshMe();
-      showToast('Вы вошли в кабинет');
-    } catch (err) {
-      showToast(err.message, true);
-    } finally {
-      el('btnEmailLogin').disabled = false;
-    }
-  }
-
-  async function handleRegisterSubmit(e) {
-    e.preventDefault();
-    const email = el('regEmail').value.trim();
-    const display_name = el('regName').value.trim();
-    const password = el('regPassword').value;
-    el('btnEmailRegister').disabled = true;
-    try {
-      await api('/api/web/auth/register', {
-        method: 'POST',
-        body: JSON.stringify({ email, password, display_name: display_name || null }),
-      });
-      await refreshMe();
-      showToast('Кабинет создан');
-    } catch (err) {
-      showToast(err.message, true);
-    } finally {
-      el('btnEmailRegister').disabled = false;
-    }
-  }
-
   async function confirmOverlayTicket() {
     if (!currentTicket) return;
     el('btnConfirmTicket').disabled = true;
     try {
-      const res = await api('/api/web/link/ticket', {
+      const res = await CO.api('/api/web/link/ticket', {
         method: 'POST',
-        body: JSON.stringify({ ticket: currentTicket }),
+        body: JSON.stringify({ ticket: currentTicket })
       });
       renderProfiles(res.profiles || []);
       el('ticketCard').classList.add('hidden');
@@ -244,7 +165,7 @@
   async function generateOverlayCode() {
     el('btnGenOverlayCode').disabled = true;
     try {
-      const res = await api('/api/web/link/code', { method: 'POST', body: '{}' });
+      const res = await CO.api('/api/web/link/code', { method: 'POST', body: '{}' });
       el('generatedCodeValue').textContent = res.code;
       el('generatedCodeBox').classList.remove('hidden');
       showToast('Код привязки сгенерирован на 5 минут');
@@ -255,52 +176,11 @@
     }
   }
 
-  async function startBioChallenge(e) {
-    e.preventDefault();
-    const roblox_input = el('bioRobloxInput').value.trim();
-    if (!roblox_input) return;
-    el('btnBioStart').disabled = true;
-    try {
-      const res = await api('/api/web/link/bio/start', {
-        method: 'POST',
-        body: JSON.stringify({ roblox_input }),
-      });
-      currentBioChallengeId = res.challenge_id;
-      el('bioTargetProfile').textContent = (res.roblox_display_name || res.roblox_username) + ' (@' + res.roblox_username + ', ID ' + res.roblox_user_id + ')';
-      el('bioPhraseText').textContent = res.phrase;
-      el('bioChallengeBox').classList.remove('hidden');
-    } catch (err) {
-      showToast(err.message, true);
-    } finally {
-      el('btnBioStart').disabled = false;
-    }
-  }
-
-  async function verifyBioChallenge() {
-    if (!currentBioChallengeId) return;
-    el('btnBioVerify').disabled = true;
-    try {
-      const res = await api('/api/web/link/bio/verify', {
-        method: 'POST',
-        body: JSON.stringify({ challenge_id: currentBioChallengeId }),
-      });
-      renderProfiles(res.profiles || []);
-      el('bioChallengeBox').classList.add('hidden');
-      el('bioRobloxInput').value = '';
-      currentBioChallengeId = null;
-      showToast('Профиль подтверждён по описанию и привязан!');
-    } catch (err) {
-      showToast(err.message, true);
-    } finally {
-      el('btnBioVerify').disabled = false;
-    }
-  }
-
   async function unlinkProfile(robloxUserId) {
     try {
-      const res = await api('/api/web/profiles/unlink', {
+      const res = await CO.api('/api/web/profiles/unlink', {
         method: 'POST',
-        body: JSON.stringify({ roblox_user_id: robloxUserId }),
+        body: JSON.stringify({ roblox_user_id: robloxUserId })
       });
       renderProfiles(res.profiles || []);
       showToast('Профиль отвязан');
@@ -309,16 +189,159 @@
     }
   }
 
-  async function logout() {
-    try { await api('/api/web/auth/logout', { method: 'POST', body: '{}' }); } catch (_) {}
-    await refreshMe();
+  function formatRequestDate(ms) {
+    if (!ms) return '';
+    try {
+      return new Date(ms).toLocaleString('ru-RU', {
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    } catch (_) {
+      return '';
+    }
   }
 
-  document.querySelectorAll('[data-auth-tab]').forEach((btn) => {
-    btn.addEventListener('click', () => switchAuthTab(btn.getAttribute('data-auth-tab')));
-  });
-  el('loginForm').addEventListener('submit', handleLoginSubmit);
-  el('registerForm').addEventListener('submit', handleRegisterSubmit);
+  function renderManualRequests(requests) {
+    const root = el('manualRequestsList');
+    if (!root) return;
+    while (root.firstChild) root.removeChild(root.firstChild);
+    const arr = Array.isArray(requests) ? requests : [];
+    const hasPending = arr.some((r) => r.status === 'pending');
+    if (el('btnOpenManualModal')) {
+      el('btnOpenManualModal').disabled = hasPending;
+      el('btnOpenManualModal').textContent = hasPending
+        ? 'Заявка на проверке'
+        : 'Привязать через описание Roblox';
+    }
+    if (el('btnSubmitManualLink')) {
+      el('btnSubmitManualLink').disabled = hasPending;
+      el('btnSubmitManualLink').textContent = hasPending ? 'Заявка уже на проверке' : 'Отправить заявку';
+    }
+    if (!arr.length) return;
+
+    for (const r of arr) {
+      const card = mk('div', 'manual-req-item');
+      const top = mk('div', 'manual-req-top');
+      top.appendChild(mk('span', 'manual-req-user', '@' + r.roblox_username));
+
+      const right = mk('div', 'account-strip-right');
+      const stTag = mk(
+        'span',
+        'tag ' + (r.status === 'approved' ? 'tag-mint' : r.status === 'rejected' ? 'tag-danger' : 'tag-amber'),
+        r.status === 'approved' ? 'Привязан' : r.status === 'rejected' ? 'Отклонена' : 'На проверке'
+      );
+      right.appendChild(stTag);
+
+      if (r.status === 'pending') {
+        const cancelBtn = mk('button', 'btn-danger-ghost', 'Отменить');
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', () => cancelManualLinkRequest(r.id));
+        right.appendChild(cancelBtn);
+      }
+      top.appendChild(right);
+      card.appendChild(top);
+
+      card.appendChild(mk('div', 'manual-req-phrase', 'Слова: ' + r.phrase));
+      const metaParts = ['Отправлено ' + formatRequestDate(r.created_at)];
+      if (r.contact) metaParts.push('Контакт: ' + r.contact);
+      if (r.resolved_roblox_user_id) metaParts.push('ID: ' + r.resolved_roblox_user_id);
+      card.appendChild(mk('div', 'manual-req-meta', metaParts.join(' · ')));
+
+      if (r.status === 'pending') {
+        card.appendChild(
+          mk(
+            'div',
+            'manual-req-wait',
+            'Заявку проверяет живой модератор — подтверждение может занять некоторое время.'
+          )
+        );
+      }
+      if (r.admin_note) {
+        card.appendChild(mk('div', 'manual-req-note', 'Причина: ' + r.admin_note));
+      }
+      root.appendChild(card);
+    }
+  }
+
+  function openManualModal() {
+    const backdrop = el('manualLinkModalBackdrop');
+    if (!backdrop) return;
+    backdrop.classList.remove('hidden');
+    loadManualLinkState();
+    setTimeout(() => {
+      if (el('manualUsernameInput')) el('manualUsernameInput').focus();
+    }, 30);
+  }
+
+  function closeManualModal() {
+    const backdrop = el('manualLinkModalBackdrop');
+    if (backdrop) backdrop.classList.add('hidden');
+  }
+
+  async function loadManualLinkState() {
+    if (!el('manualWordsBox')) return;
+    try {
+      const res = await CO.api('/api/web/link/manual');
+      manualPhraseToken = res.phrase_token || '';
+      el('manualWordsBox').textContent = res.phrase || '—';
+      renderManualRequests(res.requests || []);
+    } catch (e) {
+      el('manualWordsBox').textContent = 'ошибка загрузки';
+    }
+  }
+
+  async function submitManualLinkRequest(ev) {
+    ev.preventDefault();
+    const usernameInput = el('manualUsernameInput');
+    const contactInput = el('manualContactInput');
+    const rawUser = usernameInput ? usernameInput.value.trim() : '';
+    const contact = contactInput ? contactInput.value.trim() : '';
+    if (!rawUser) {
+      showToast('Введите ваш никнейм в Roblox', true);
+      return;
+    }
+    if (!manualPhraseToken) {
+      await loadManualLinkState();
+    }
+    el('btnSubmitManualLink').disabled = true;
+    try {
+      const res = await CO.api('/api/web/link/manual', {
+        method: 'POST',
+        body: JSON.stringify({
+          roblox_username: rawUser,
+          phrase_token: manualPhraseToken,
+          contact: contact || null
+        })
+      });
+      if (usernameInput) usernameInput.value = '';
+      if (contactInput) contactInput.value = '';
+      manualPhraseToken = res.phrase_token || '';
+      if (res.phrase && el('manualWordsBox')) el('manualWordsBox').textContent = res.phrase;
+      renderManualRequests(res.requests || []);
+      closeManualModal();
+      showToast('Заявка отправлена! Живой модератор проверит профиль, это может занять некоторое время.');
+    } catch (e) {
+      showToast(e.message, true);
+      renderManualRequests(null);
+      await loadManualLinkState();
+    }
+  }
+
+  async function cancelManualLinkRequest(id) {
+    try {
+      const res = await CO.api('/api/web/link/manual/cancel', {
+        method: 'POST',
+        body: JSON.stringify({ id })
+      });
+      renderManualRequests(res.requests || []);
+      showToast('Заявка отменена');
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
   el('btnConfirmTicket').addEventListener('click', confirmOverlayTicket);
   el('btnDismissTicket').addEventListener('click', () => {
     el('ticketCard').classList.add('hidden');
@@ -329,17 +352,48 @@
   el('btnCopyGenCode').addEventListener('click', () => {
     navigator.clipboard.writeText(el('generatedCodeValue').textContent || '').then(() => showToast('Код скопирован'));
   });
-  el('bioStartForm').addEventListener('submit', startBioChallenge);
-  el('btnBioVerify').addEventListener('click', verifyBioChallenge);
-  el('btnBioCancel').addEventListener('click', () => {
-    el('bioChallengeBox').classList.add('hidden');
-    currentBioChallengeId = null;
+  if (el('btnOpenManualModal')) {
+    el('btnOpenManualModal').addEventListener('click', openManualModal);
+  }
+  if (el('btnCloseManualModal')) {
+    el('btnCloseManualModal').addEventListener('click', closeManualModal);
+  }
+  if (el('btnCancelManualModal')) {
+    el('btnCancelManualModal').addEventListener('click', closeManualModal);
+  }
+  if (el('manualLinkModalBackdrop')) {
+    el('manualLinkModalBackdrop').addEventListener('click', (ev) => {
+      if (ev.target === el('manualLinkModalBackdrop')) closeManualModal();
+    });
+  }
+  document.addEventListener('keydown', (ev) => {
+    const backdrop = el('manualLinkModalBackdrop');
+    if (ev.key === 'Escape' && backdrop && !backdrop.classList.contains('hidden')) {
+      closeManualModal();
+    }
   });
-  el('btnCopyBioPhrase').addEventListener('click', () => {
-    navigator.clipboard.writeText(el('bioPhraseText').textContent || '').then(() => showToast('Фраза скопирована'));
-  });
-  el('btnLogout').addEventListener('click', logout);
+  if (el('btnCopyManualWords')) {
+    el('btnCopyManualWords').addEventListener('click', () => {
+      navigator.clipboard.writeText(el('manualWordsBox').textContent || '').then(() => showToast('Кодовые слова скопированы'));
+    });
+  }
+  if (el('btnRefreshManualWords')) {
+    el('btnRefreshManualWords').addEventListener('click', loadManualLinkState);
+  }
+  if (el('manualLinkForm')) {
+    el('manualLinkForm').addEventListener('submit', submitManualLinkRequest);
+  }
+  if (el('emailPrivacyBtn')) {
+    el('emailPrivacyBtn').addEventListener('click', () => {
+      const btn = el('emailPrivacyBtn');
+      const revealed = btn.classList.toggle('is-revealed');
+      btn.setAttribute('aria-pressed', revealed ? 'true' : 'false');
+    });
+  }
 
   renderAuthErrorBanner();
-  refreshMe().catch((e) => setStatus('Ошибка загрузки: ' + e.message, true));
+  CO.boot({
+    onMe: applySessionState,
+    onLogout: () => CO.loadMe()
+  });
 })();

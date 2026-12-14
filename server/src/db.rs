@@ -3,9 +3,12 @@ use crate::error::AppError;
 use chatoverlay_shared::{
     sanitize_custom_tag, sanitize_display_name, validate_badge_id, validate_nick_color,
     validate_username, AdminAnnouncementRequest, AdminAnnouncementView, AdminCustomTagsRequest,
-    AdminDeviceRecord, AdminPlayerDiagnosticView, AdminReportView, AdminSecurityAlertView,
-    AdminUserDetailView, AdminUserLookupItem, AdminUsersPage, AnnouncementKind, ChatMessage,
-    MessageKind, ReportContextLine, UserSummary,
+    AdminDeviceRecord, AdminPlayerDiagnosticView, AdminProfilePrefixPreset, AdminReportView,
+    AdminSecurityAlertView, AdminUserDetailView, AdminUserLookupItem, AdminUsersPage,
+    AdminWebAccountDetail, AdminWebAccountItem, AdminWebAccountLinkedProfile,
+    AdminWebAccountManualRequest, AdminWebAccountsPage, AdminWebCabinetInfo,
+    AdminWebCabinetProfile, AnnouncementKind, ChatMessage, MessageKind, ReportContextLine,
+    UserSummary,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -38,6 +41,28 @@ pub async fn init_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
 
     sqlx::migrate!("./migrations").run(&pool).await?;
     Ok(pool)
+}
+
+fn normalize_verified_note(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("admin-panel")
+        || s.eq_ignore_ascii_case("mod-console")
+    {
+        return None;
+    }
+    let clean: String = s
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .take(96)
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 pub async fn fetch_user_badges_by_ext_id(
@@ -124,17 +149,37 @@ pub async fn fetch_user_summary_with_admin(
     let server_role_color: Option<String> = row.try_get("server_role_color")?;
     let global_role_color: Option<String> = row.try_get("global_role_color")?;
 
+    let uid: String = row.try_get("id")?;
     let effective_ext_id = verified_ext_id.or(log_ext_id);
-    let admin_verified = if let Some(ref ext) = effective_ext_id {
-        sqlx::query("SELECT 1 FROM verified_external_ids WHERE external_user_id = ?1 LIMIT 1")
+    let verif_row = if let Some(ref ext) = effective_ext_id {
+        sqlx::query("SELECT note FROM verified_external_ids WHERE external_user_id = ?1 LIMIT 1")
             .bind(ext)
             .fetch_optional(pool)
             .await?
-            .is_some()
     } else {
-        false
+        None
     };
+    let admin_verified = verif_row.is_some();
     let verified = verified_ext_name.is_some() || admin_verified;
+    let verified_note = if verified {
+        verif_row
+            .and_then(|r| r.try_get::<Option<String>, _>("note").ok().flatten())
+            .and_then(|n| normalize_verified_note(Some(&n)))
+    } else {
+        None
+    };
+    let web_linked = sqlx::query(
+        r#"
+        SELECT 1 FROM web_account_links
+        WHERE user_id = ?1 OR (?2 IS NOT NULL AND roblox_user_id = ?2)
+        LIMIT 1
+        "#,
+    )
+    .bind(&uid)
+    .bind(effective_ext_id.as_deref())
+    .fetch_optional(pool)
+    .await?
+    .is_some();
     let badges = fetch_user_badges_by_ext_id(pool, effective_ext_id.as_deref()).await?;
 
     let active_badge = match raw_active_badge.as_deref() {
@@ -145,7 +190,7 @@ pub async fn fetch_user_summary_with_admin(
 
     Ok(Some((
         UserSummary {
-            id: row.try_get("id")?,
+            id: uid,
             username,
             display_name: row.try_get("display_name")?,
             verified,
@@ -161,6 +206,8 @@ pub async fn fetch_user_summary_with_admin(
             custom_nick: row.try_get("custom_nick")?,
             custom_suffix: row.try_get("custom_suffix")?,
             custom_suffix_color: row.try_get("custom_suffix_color")?,
+            verified_note,
+            web_linked,
         },
         is_admin,
     )))
@@ -985,13 +1032,13 @@ pub async fn resolve_verified_external_claim(
 }
 
 /// Recovers an existing unverified `!auto` account bound to `ext_id` when the user
-/// returns from the same hardware (`hwid_hash`) or the same client IP (`ip_hash`) after
-/// losing their local `device.key` or reinstalling Windows, avoiding duplicate `_xxxx` profiles.
+/// returns from the same hardware (`hwid_hash`) after losing `device.key` or reinstalling Windows.
+/// Never matches purely by IP to prevent account takeover across shared VPN/CGNAT networks.
 pub async fn recover_unverified_auto_account(
     pool: &SqlitePool,
     ext_id: &str,
     hwid_hash: Option<&str>,
-    ip_hash: Option<&str>,
+    _ip_hash: Option<&str>,
 ) -> Result<Option<String>, AppError> {
     if let Some(hw) = hwid_hash {
         if let Some(row) = sqlx::query(
@@ -1015,35 +1062,6 @@ pub async fn recover_unverified_auto_account(
         )
         .bind(ext_id)
         .bind(hw)
-        .fetch_optional(pool)
-        .await?
-        {
-            return Ok(Some(row.try_get("id")?));
-        }
-    }
-
-    if let Some(ip) = ip_hash {
-        if let Some(row) = sqlx::query(
-            r#"
-            SELECT u.id
-            FROM users u
-            LEFT JOIN external_links el ON el.user_id = u.id
-            WHERE u.password_hash = '!auto'
-              AND el.external_user_id IS NULL
-              AND u.log_external_user_id = ?1
-              AND (
-                  u.last_ip_hash = ?2
-                  OR EXISTS (
-                      SELECT 1 FROM approved_devices ad
-                      WHERE ad.user_id = u.id AND ad.kind = 'ip' AND ad.value_hash = ?2
-                  )
-              )
-            ORDER BY u.created_at ASC
-            LIMIT 1
-            "#,
-        )
-        .bind(ext_id)
-        .bind(ip)
         .fetch_optional(pool)
         .await?
         {
@@ -1395,6 +1413,8 @@ fn fallback_user_summary(user_id: &str, username: &str, display_name: &str, ext_
         custom_nick: None,
         custom_suffix: None,
         custom_suffix_color: None,
+        verified_note: None,
+        web_linked: false,
     }
 }
 
@@ -1604,6 +1624,8 @@ pub async fn fetch_web_admin_sender(
         custom_nick: None,
         custom_suffix: None,
         custom_suffix_color: None,
+        verified_note: None,
+        web_linked: false,
     })
 }
 
@@ -2097,7 +2119,8 @@ pub async fn list_users_paginated(
         SELECT COUNT(*)
         FROM users u
         LEFT JOIN external_links el ON el.user_id = u.id
-        WHERE (?1 = ''
+        WHERE u.last_seen_at IS NOT NULL
+          AND (?1 = ''
                OR u.id = ?1
                OR u.username LIKE ?2
                OR u.display_name LIKE ?2
@@ -2163,7 +2186,8 @@ pub async fn list_users_paginated(
             ) AS badge_count
         FROM users u
         LEFT JOIN external_links el ON el.user_id = u.id
-        WHERE (?1 = ''
+        WHERE u.last_seen_at IS NOT NULL
+          AND (?1 = ''
                OR u.id = ?1
                OR u.username LIKE ?2
                OR u.display_name LIKE ?2
@@ -2277,6 +2301,7 @@ pub async fn grant_verification(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let clean_note = normalize_verified_note(note);
 
     if let Some(ext) = clean_ext {
         sqlx::query(
@@ -2284,12 +2309,12 @@ pub async fn grant_verification(
             INSERT INTO verified_external_ids (external_user_id, note, granted_by, created_at)
             VALUES (?1, ?2, ?3, ?4)
             ON CONFLICT(external_user_id) DO UPDATE SET
-                note = COALESCE(excluded.note, verified_external_ids.note),
+                note = excluded.note,
                 granted_by = excluded.granted_by
             "#,
         )
         .bind(ext)
-        .bind(note)
+        .bind(clean_note.as_deref())
         .bind(granted_by)
         .bind(now_ms)
         .execute(pool)
@@ -3318,11 +3343,66 @@ pub async fn fetch_user_detail(
         });
     }
 
+    let web_cabinet = {
+        let link_acc = sqlx::query(
+            r#"
+            SELECT wa.id, wa.email, wa.display_name, wa.google_sub
+            FROM web_account_links wal
+            JOIN web_accounts wa ON wa.id = wal.web_account_id
+            WHERE wal.user_id = ?1 OR (?2 IS NOT NULL AND wal.roblox_user_id = ?2)
+            LIMIT 1
+            "#,
+        )
+        .bind(&summary.id)
+        .bind(summary.external_user_id.as_deref())
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some(wa_row) = link_acc {
+            let acc_id: String = wa_row.try_get("id")?;
+            let email: Option<String> = wa_row.try_get("email")?;
+            let display_name: String = wa_row.try_get("display_name")?;
+            let google_sub: Option<String> = wa_row.try_get("google_sub")?;
+            let prof_rows = sqlx::query(
+                r#"
+                SELECT user_id, roblox_user_id, roblox_username, roblox_display_name, link_method, linked_at
+                FROM web_account_links
+                WHERE web_account_id = ?1
+                ORDER BY linked_at ASC
+                "#,
+            )
+            .bind(&acc_id)
+            .fetch_all(pool)
+            .await?;
+            let mut linked_profiles = Vec::with_capacity(prof_rows.len());
+            for pr in prof_rows {
+                linked_profiles.push(AdminWebCabinetProfile {
+                    user_id: pr.try_get("user_id")?,
+                    roblox_user_id: pr.try_get("roblox_user_id")?,
+                    roblox_username: pr.try_get("roblox_username")?,
+                    roblox_display_name: pr.try_get("roblox_display_name")?,
+                    link_method: pr.try_get("link_method")?,
+                    linked_at: pr.try_get("linked_at")?,
+                });
+            }
+            Some(AdminWebCabinetInfo {
+                account_id: acc_id,
+                email,
+                display_name,
+                has_google: google_sub.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                linked_profiles,
+            })
+        } else {
+            None
+        }
+    };
+
     Ok(Some(AdminUserDetailView {
         id: summary.id,
         username: summary.username,
         display_name: summary.display_name,
         verified: summary.verified,
+        verified_note: summary.verified_note,
         hide_verification: summary.hide_verification,
         badges: summary.badges,
         active_badge: summary.active_badge,
@@ -3340,6 +3420,7 @@ pub async fn fetch_user_detail(
         devices,
         related_accounts,
         open_alerts,
+        web_cabinet,
         created_at,
         last_seen_at,
         is_online,
@@ -3454,6 +3535,7 @@ pub struct LinkedProfileView {
     pub summary: UserSummary,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct BioChallengeRow {
     pub id: String,
@@ -3505,6 +3587,7 @@ pub async fn get_web_account_by_id(
     }))
 }
 
+#[allow(dead_code)]
 pub async fn create_email_web_account(
     pool: &SqlitePool,
     email: &str,
@@ -3548,6 +3631,7 @@ pub async fn create_email_web_account(
     })
 }
 
+#[allow(dead_code)]
 pub async fn authenticate_email_web_account(
     pool: &SqlitePool,
     email: &str,
@@ -3604,17 +3688,16 @@ pub async fn upsert_google_web_account(
 ) -> Result<WebAccountRow, AppError> {
     let now_ms = chrono::Utc::now().timestamp_millis();
     if let Some(row) = sqlx::query(
-        "SELECT id, password_hash, created_at FROM web_accounts WHERE google_sub = ?1 LIMIT 1",
+        "SELECT id, created_at FROM web_accounts WHERE google_sub = ?1 LIMIT 1",
     )
     .bind(google_sub)
     .fetch_optional(pool)
     .await?
     {
         let id: String = row.try_get("id")?;
-        let pw_hash: Option<String> = row.try_get("password_hash")?;
         let created_at: i64 = row.try_get("created_at")?;
         sqlx::query(
-            "UPDATE web_accounts SET email = COALESCE(?2, email), display_name = ?3, last_login_at = ?4 WHERE id = ?1",
+            "UPDATE web_accounts SET email = COALESCE(?2, email), password_hash = NULL, display_name = ?3, last_login_at = ?4 WHERE id = ?1",
         )
         .bind(&id)
         .bind(email)
@@ -3626,7 +3709,7 @@ pub async fn upsert_google_web_account(
             id,
             email: email.map(str::to_string),
             has_google: true,
-            has_password: pw_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            has_password: false,
             display_name: display_name.to_string(),
             created_at,
             last_login_at: now_ms,
@@ -3635,17 +3718,17 @@ pub async fn upsert_google_web_account(
 
     if let Some(em) = email {
         if let Some(row) = sqlx::query(
-            "SELECT id, password_hash, created_at FROM web_accounts WHERE LOWER(email) = LOWER(?1) LIMIT 1",
+            "SELECT id, created_at FROM web_accounts WHERE LOWER(email) = LOWER(?1) LIMIT 1",
         )
         .bind(em)
         .fetch_optional(pool)
         .await?
         {
             let id: String = row.try_get("id")?;
-            let pw_hash: Option<String> = row.try_get("password_hash")?;
             let created_at: i64 = row.try_get("created_at")?;
+            // Password auth is disabled: attach verified google_sub and wipe any password_hash.
             sqlx::query(
-                "UPDATE web_accounts SET google_sub = ?2, display_name = ?3, last_login_at = ?4 WHERE id = ?1",
+                "UPDATE web_accounts SET google_sub = ?2, password_hash = NULL, display_name = ?3, last_login_at = ?4 WHERE id = ?1",
             )
             .bind(&id)
             .bind(google_sub)
@@ -3657,7 +3740,7 @@ pub async fn upsert_google_web_account(
                 id,
                 email: Some(em.to_string()),
                 has_google: true,
-                has_password: pw_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                has_password: false,
                 display_name: display_name.to_string(),
                 created_at,
                 last_login_at: now_ms,
@@ -3898,7 +3981,15 @@ pub async fn unlink_web_account_profile(
     pool: &SqlitePool,
     web_account_id: &str,
     roblox_user_id: &str,
-) -> Result<(), AppError> {
+) -> Result<Option<String>, AppError> {
+    let uid: Option<String> = sqlx::query_scalar(
+        "SELECT user_id FROM web_account_links WHERE web_account_id = ?1 AND roblox_user_id = ?2 LIMIT 1",
+    )
+    .bind(web_account_id)
+    .bind(roblox_user_id)
+    .fetch_optional(pool)
+    .await?;
+
     let res = sqlx::query(
         "DELETE FROM web_account_links WHERE web_account_id = ?1 AND roblox_user_id = ?2",
     )
@@ -3909,9 +4000,10 @@ pub async fn unlink_web_account_profile(
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound("Привязанный профиль не найден".to_string()));
     }
-    Ok(())
+    Ok(uid)
 }
 
+#[allow(dead_code)]
 pub async fn create_bio_challenge(
     pool: &SqlitePool,
     web_account_id: &str,
@@ -3949,6 +4041,7 @@ pub async fn create_bio_challenge(
     })
 }
 
+#[allow(dead_code)]
 pub async fn get_bio_challenge(
     pool: &SqlitePool,
     web_account_id: &str,
@@ -3980,6 +4073,7 @@ pub async fn get_bio_challenge(
     }))
 }
 
+#[allow(dead_code)]
 pub async fn mark_bio_challenge_consumed(pool: &SqlitePool, challenge_id: &str) -> Result<bool, AppError> {
     let res = sqlx::query(
         "UPDATE web_bio_challenges SET consumed = 1 WHERE id = ?1 AND consumed = 0",
@@ -4103,7 +4197,15 @@ pub async fn consume_overlay_to_web_ticket(
         .try_get::<Option<String>, _>("roblox_display_name")?
         .unwrap_or_else(|| rbx_name.clone());
 
-    let bound_uid = bind_roblox_profile_to_web_account(
+    let upd = sqlx::query("UPDATE web_link_tickets SET consumed = 1 WHERE id = ?1 AND consumed = 0")
+        .bind(&id)
+        .execute(pool)
+        .await?;
+    if upd.rows_affected() == 0 {
+        return Err(AppError::BadRequest("Тикет уже использован".to_string()));
+    }
+
+    let bound_uid = match bind_roblox_profile_to_web_account(
         pool,
         web_account_id,
         &rbx_id,
@@ -4112,15 +4214,17 @@ pub async fn consume_overlay_to_web_ticket(
         "overlay_ticket",
         Some(&user_id),
     )
-    .await?;
-
-    let upd = sqlx::query("UPDATE web_link_tickets SET consumed = 1 WHERE id = ?1 AND consumed = 0")
-        .bind(&id)
-        .execute(pool)
-        .await?;
-    if upd.rows_affected() == 0 {
-        return Err(AppError::BadRequest("Тикет уже использован".to_string()));
-    }
+    .await
+    {
+        Ok(uid) => uid,
+        Err(err) => {
+            let _ = sqlx::query("UPDATE web_link_tickets SET consumed = 0 WHERE id = ?1")
+                .bind(&id)
+                .execute(pool)
+                .await;
+            return Err(err);
+        }
+    };
 
     Ok(bound_uid)
 }
@@ -4195,17 +4299,6 @@ pub async fn redeem_web_to_overlay_code(
         .try_get::<Option<String>, _>("web_account_id")?
         .ok_or_else(|| AppError::BadRequest("Код не привязан к кабинету".to_string()))?;
 
-    bind_roblox_profile_to_web_account(
-        pool,
-        &web_account_id,
-        roblox_user_id,
-        roblox_username,
-        roblox_display_name,
-        "overlay_code",
-        Some(user_id),
-    )
-    .await?;
-
     let upd = sqlx::query("UPDATE web_link_tickets SET consumed = 1 WHERE id = ?1 AND consumed = 0")
         .bind(&id)
         .execute(pool)
@@ -4214,7 +4307,837 @@ pub async fn redeem_web_to_overlay_code(
         return Err(AppError::BadRequest("Код уже использован".to_string()));
     }
 
+    if let Err(err) = bind_roblox_profile_to_web_account(
+        pool,
+        &web_account_id,
+        roblox_user_id,
+        roblox_username,
+        roblox_display_name,
+        "overlay_code",
+        Some(user_id),
+    )
+    .await
+    {
+        let _ = sqlx::query("UPDATE web_link_tickets SET consumed = 0 WHERE id = ?1")
+            .bind(&id)
+            .execute(pool)
+            .await;
+        return Err(err);
+    }
+
     Ok(web_account_id)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ManualLinkRequestWebView {
+    pub id: String,
+    pub roblox_username: String,
+    pub phrase: String,
+    pub contact: Option<String>,
+    pub status: String,
+    pub resolved_roblox_user_id: Option<String>,
+    pub resolved_roblox_username: Option<String>,
+    pub admin_note: Option<String>,
+    pub created_at: i64,
+    pub reviewed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ManualLinkRequestAdminView {
+    pub id: String,
+    pub web_account_id: String,
+    pub cabinet_email: Option<String>,
+    pub cabinet_display_name: String,
+    pub linked_profiles_count: i64,
+    pub roblox_username: String,
+    pub phrase: String,
+    pub contact: Option<String>,
+    pub status: String,
+    pub resolved_roblox_user_id: Option<String>,
+    pub resolved_roblox_username: Option<String>,
+    pub created_at: i64,
+}
+
+pub async fn create_manual_link_request(
+    pool: &SqlitePool,
+    web_account_id: &str,
+    roblox_username: &str,
+    phrase: &str,
+    contact: Option<&str>,
+) -> Result<ManualLinkRequestWebView, AppError> {
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM web_manual_link_requests WHERE web_account_id = ?1 AND status = 'pending'",
+    )
+    .bind(web_account_id)
+    .fetch_one(pool)
+    .await?;
+
+    if pending_count >= 1 {
+        return Err(AppError::Conflict(
+            "У вас уже есть активная заявка на проверке. Дождитесь решения или отмените её."
+                .to_string(),
+        ));
+    }
+
+    let already_linked: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM web_account_links WHERE web_account_id = ?1 AND LOWER(roblox_username) = LOWER(?2) LIMIT 1",
+    )
+    .bind(web_account_id)
+    .bind(roblox_username)
+    .fetch_optional(pool)
+    .await?;
+
+    if already_linked.is_some() {
+        return Err(AppError::Conflict(
+            "Этот профиль Roblox уже привязан к вашему кабинету.".to_string(),
+        ));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    let contact_owned = contact.map(|s| s.to_string());
+
+    sqlx::query(
+        r#"
+        INSERT INTO web_manual_link_requests
+            (id, web_account_id, roblox_username, phrase, contact, status, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)
+        "#,
+    )
+    .bind(&id)
+    .bind(web_account_id)
+    .bind(roblox_username)
+    .bind(phrase)
+    .bind(&contact_owned)
+    .bind(now)
+    .execute(pool)
+    .await?;
+
+    Ok(ManualLinkRequestWebView {
+        id,
+        roblox_username: roblox_username.to_string(),
+        phrase: phrase.to_string(),
+        contact: contact_owned,
+        status: "pending".to_string(),
+        resolved_roblox_user_id: None,
+        resolved_roblox_username: None,
+        admin_note: None,
+        created_at: now,
+        reviewed_at: None,
+    })
+}
+
+pub async fn list_user_manual_link_requests(
+    pool: &SqlitePool,
+    web_account_id: &str,
+) -> Result<Vec<ManualLinkRequestWebView>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, roblox_username, phrase, contact, status,
+               resolved_roblox_user_id, resolved_roblox_username,
+               admin_note, created_at, reviewed_at
+        FROM web_manual_link_requests
+        WHERE web_account_id = ?1
+        ORDER BY created_at DESC
+        LIMIT 10
+        "#,
+    )
+    .bind(web_account_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(ManualLinkRequestWebView {
+            id: row.try_get("id")?,
+            roblox_username: row.try_get("roblox_username")?,
+            phrase: row.try_get("phrase")?,
+            contact: row.try_get("contact")?,
+            status: row.try_get("status")?,
+            resolved_roblox_user_id: row.try_get("resolved_roblox_user_id")?,
+            resolved_roblox_username: row.try_get("resolved_roblox_username")?,
+            admin_note: row.try_get("admin_note")?,
+            created_at: row.try_get("created_at")?,
+            reviewed_at: row.try_get("reviewed_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn cancel_user_manual_link_request(
+    pool: &SqlitePool,
+    web_account_id: &str,
+    request_id: &str,
+) -> Result<(), AppError> {
+    let res = sqlx::query(
+        "DELETE FROM web_manual_link_requests WHERE id = ?1 AND web_account_id = ?2 AND status = 'pending'",
+    )
+    .bind(request_id)
+    .bind(web_account_id)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound(
+            "Активная заявка не найдена".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn list_pending_manual_link_requests(
+    pool: &SqlitePool,
+) -> Result<Vec<ManualLinkRequestAdminView>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT r.id, r.web_account_id, r.roblox_username, r.phrase, r.contact, r.status,
+               r.resolved_roblox_user_id, r.resolved_roblox_username, r.created_at,
+               wa.email AS cabinet_email,
+               wa.display_name AS cabinet_display_name,
+               (SELECT COUNT(*) FROM web_account_links wrp WHERE wrp.web_account_id = r.web_account_id) AS linked_profiles_count
+        FROM web_manual_link_requests r
+        INNER JOIN web_accounts wa ON wa.id = r.web_account_id
+        WHERE r.status = 'pending'
+        ORDER BY r.created_at ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(ManualLinkRequestAdminView {
+            id: row.try_get("id")?,
+            web_account_id: row.try_get("web_account_id")?,
+            cabinet_email: row.try_get("cabinet_email")?,
+            cabinet_display_name: row.try_get("cabinet_display_name")?,
+            linked_profiles_count: row.try_get("linked_profiles_count")?,
+            roblox_username: row.try_get("roblox_username")?,
+            phrase: row.try_get("phrase")?,
+            contact: row.try_get("contact")?,
+            status: row.try_get("status")?,
+            resolved_roblox_user_id: row.try_get("resolved_roblox_user_id")?,
+            resolved_roblox_username: row.try_get("resolved_roblox_username")?,
+            created_at: row.try_get("created_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn approve_manual_link_request(
+    pool: &SqlitePool,
+    request_id: &str,
+    roblox_user_id: &str,
+    resolved_username: Option<&str>,
+    resolved_display_name: Option<&str>,
+    reviewed_by: &str,
+) -> Result<(String, String), AppError> {
+    let row = sqlx::query(
+        "SELECT web_account_id, roblox_username, status FROM web_manual_link_requests WHERE id = ?1",
+    )
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Заявка не найдена".to_string()))?;
+
+    let status: String = row.try_get("status")?;
+    if status != "pending" {
+        return Err(AppError::Conflict("Заявка уже обработана".to_string()));
+    }
+
+    let web_account_id: String = row.try_get("web_account_id")?;
+    let submitted_username: String = row.try_get("roblox_username")?;
+
+    if let Some(reason) =
+        check_global_ban(pool, None, Some(roblox_user_id), None, None).await?
+    {
+        return Err(AppError::Forbidden(format!(
+            "Этот Roblox ID заблокирован: {reason}"
+        )));
+    }
+
+    let final_username = resolved_username
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&submitted_username);
+    let final_display = resolved_display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(final_username);
+
+    let linked_user_id = bind_roblox_profile_to_web_account(
+        pool,
+        &web_account_id,
+        roblox_user_id,
+        final_username,
+        final_display,
+        "manual",
+        None,
+    )
+    .await?;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        r#"
+        UPDATE web_manual_link_requests
+        SET status = 'approved',
+            resolved_roblox_user_id = ?2,
+            resolved_roblox_username = ?3,
+            admin_note = NULL,
+            reviewed_at = ?4,
+            reviewed_by = ?5
+        WHERE id = ?1 AND status = 'pending'
+        "#,
+    )
+    .bind(request_id)
+    .bind(roblox_user_id)
+    .bind(final_username)
+    .bind(now)
+    .bind(reviewed_by)
+    .execute(pool)
+    .await?;
+
+    Ok((web_account_id, linked_user_id))
+}
+
+pub async fn reject_manual_link_request(
+    pool: &SqlitePool,
+    request_id: &str,
+    admin_note: Option<&str>,
+    reviewed_by: &str,
+) -> Result<(), AppError> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let note = admin_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(240).collect::<String>());
+
+    let res = sqlx::query(
+        r#"
+        UPDATE web_manual_link_requests
+        SET status = 'rejected',
+            admin_note = ?2,
+            reviewed_at = ?3,
+            reviewed_by = ?4
+        WHERE id = ?1 AND status = 'pending'
+        "#,
+    )
+    .bind(request_id)
+    .bind(note)
+    .bind(now)
+    .bind(reviewed_by)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        let exists: Option<String> =
+            sqlx::query_scalar("SELECT status FROM web_manual_link_requests WHERE id = ?1")
+                .bind(request_id)
+                .fetch_optional(pool)
+                .await?;
+        return match exists {
+            None => Err(AppError::NotFound("Заявка не найдена".to_string())),
+            Some(_) => Err(AppError::Conflict("Заявка уже обработана".to_string())),
+        };
+    }
+
+    Ok(())
+}
+
+async fn load_linked_profiles_for_account(
+    pool: &SqlitePool,
+    web_account_id: &str,
+    online_ids: &HashSet<String>,
+    in_game_ids: &HashSet<String>,
+) -> Result<Vec<AdminWebAccountLinkedProfile>, AppError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            wal.user_id,
+            wal.roblox_user_id,
+            wal.roblox_username,
+            wal.roblox_display_name,
+            wal.link_method,
+            wal.linked_at,
+            u.last_ip_hash,
+            u.last_hwid_hash,
+            u.custom_prefix,
+            u.custom_prefix_color,
+            u.role_color,
+            CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM external_links el
+                    WHERE el.user_id = wal.user_id OR el.external_user_id = wal.roblox_user_id
+                ) THEN 1
+                WHEN EXISTS (
+                    SELECT 1 FROM verified_external_ids v
+                    WHERE v.external_user_id = wal.roblox_user_id
+                ) THEN 1
+                ELSE 0
+            END AS is_verif
+        FROM web_account_links wal
+        LEFT JOIN users u ON u.id = wal.user_id
+        WHERE wal.web_account_id = ?1
+        ORDER BY wal.linked_at ASC
+        "#,
+    )
+    .bind(web_account_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut profiles = Vec::with_capacity(rows.len());
+    for r in rows {
+        let uid: String = r.try_get("user_id")?;
+        let rbx_id: String = r.try_get("roblox_user_id")?;
+        let last_ip: Option<String> = r.try_get("last_ip_hash")?;
+        let last_hwid: Option<String> = r.try_get("last_hwid_hash")?;
+        let is_verif: i64 = r.try_get("is_verif")?;
+
+        let is_banned = sqlx::query(
+            r#"
+            SELECT 1 FROM global_bans
+            WHERE (expires_at IS NULL OR expires_at > ?1)
+              AND (
+                  user_id = ?2
+                  OR external_user_id = ?3
+                  OR (?4 IS NOT NULL AND ip_hash = ?4)
+                  OR (?5 IS NOT NULL AND hwid_hash = ?5)
+              )
+            LIMIT 1
+            "#,
+        )
+        .bind(now_ms)
+        .bind(&uid)
+        .bind(&rbx_id)
+        .bind(last_ip.as_deref())
+        .bind(last_hwid.as_deref())
+        .fetch_optional(pool)
+        .await?
+        .is_some();
+
+        profiles.push(AdminWebAccountLinkedProfile {
+            is_online: online_ids.contains(&uid),
+            in_game: in_game_ids.contains(&uid),
+            user_id: uid,
+            roblox_user_id: rbx_id,
+            roblox_username: r.try_get("roblox_username")?,
+            roblox_display_name: r.try_get("roblox_display_name")?,
+            link_method: r.try_get("link_method")?,
+            linked_at: r.try_get("linked_at")?,
+            verified: is_verif != 0,
+            is_banned,
+            custom_prefix: r.try_get("custom_prefix")?,
+            custom_prefix_color: r.try_get("custom_prefix_color")?,
+            role_color: r.try_get("role_color")?,
+        });
+    }
+    Ok(profiles)
+}
+
+fn web_account_item_from_row(
+    r: &sqlx::sqlite::SqliteRow,
+    linked_profiles: Vec<AdminWebAccountLinkedProfile>,
+) -> Result<AdminWebAccountItem, AppError> {
+    let google_sub: Option<String> = r.try_get("google_sub")?;
+    let pw_hash: Option<String> = r.try_get("password_hash")?;
+    Ok(AdminWebAccountItem {
+        id: r.try_get("id")?,
+        email: r.try_get("email")?,
+        display_name: r.try_get("display_name")?,
+        has_google: google_sub.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        has_password: pw_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        created_at: r.try_get("created_at")?,
+        last_login_at: r.try_get("last_login_at")?,
+        pending_requests_count: r.try_get("pending_requests_count")?,
+        linked_profiles,
+    })
+}
+
+pub async fn list_web_accounts_paginated(
+    pool: &SqlitePool,
+    query: &str,
+    sort: &str,
+    page: i64,
+    page_size: i64,
+    online_ids: &HashSet<String>,
+    in_game_ids: &HashSet<String>,
+) -> Result<AdminWebAccountsPage, AppError> {
+    let q = query.trim();
+    let pattern = format!("%{q}%");
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 100);
+    let offset = (page - 1) * page_size;
+
+    let total: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM web_accounts wa
+        WHERE (?1 = ''
+               OR wa.id = ?1
+               OR COALESCE(wa.email, '') LIKE ?2
+               OR wa.display_name LIKE ?2
+               OR EXISTS (
+                   SELECT 1 FROM web_account_links wal
+                   WHERE wal.web_account_id = wa.id
+                     AND (wal.roblox_username LIKE ?2
+                          OR wal.roblox_display_name LIKE ?2
+                          OR wal.roblox_user_id = ?1
+                          OR wal.user_id = ?1)
+               ))
+        "#,
+    )
+    .bind(q)
+    .bind(&pattern)
+    .fetch_one(pool)
+    .await?;
+
+    let order_clause = match sort.trim() {
+        "newest" => "wa.created_at DESC",
+        "oldest" => "wa.created_at ASC",
+        "linked_count" => "linked_count DESC, wa.last_login_at DESC",
+        "name" => "LOWER(wa.display_name) ASC, wa.last_login_at DESC",
+        _ => "wa.last_login_at DESC, wa.created_at DESC",
+    };
+
+    let sql = format!(
+        r#"
+        SELECT
+            wa.id,
+            wa.email,
+            wa.google_sub,
+            wa.password_hash,
+            wa.display_name,
+            wa.created_at,
+            wa.last_login_at,
+            (SELECT COUNT(*) FROM web_account_links wal WHERE wal.web_account_id = wa.id) AS linked_count,
+            (SELECT COUNT(*) FROM web_manual_link_requests r WHERE r.web_account_id = wa.id AND r.status = 'pending') AS pending_requests_count
+        FROM web_accounts wa
+        WHERE (?1 = ''
+               OR wa.id = ?1
+               OR COALESCE(wa.email, '') LIKE ?2
+               OR wa.display_name LIKE ?2
+               OR EXISTS (
+                   SELECT 1 FROM web_account_links wal
+                   WHERE wal.web_account_id = wa.id
+                     AND (wal.roblox_username LIKE ?2
+                          OR wal.roblox_display_name LIKE ?2
+                          OR wal.roblox_user_id = ?1
+                          OR wal.user_id = ?1)
+               ))
+        ORDER BY {order_clause}
+        LIMIT ?3 OFFSET ?4
+        "#
+    );
+
+    let rows = sqlx::query(&sql)
+        .bind(q)
+        .bind(&pattern)
+        .bind(page_size)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let account_id: String = r.try_get("id")?;
+        let linked_profiles =
+            load_linked_profiles_for_account(pool, &account_id, online_ids, in_game_ids).await?;
+        items.push(web_account_item_from_row(&r, linked_profiles)?);
+    }
+
+    Ok(AdminWebAccountsPage {
+        items,
+        total,
+        page,
+        page_size,
+    })
+}
+
+pub async fn fetch_web_account_detail(
+    pool: &SqlitePool,
+    account_id: &str,
+    online_ids: &HashSet<String>,
+    in_game_ids: &HashSet<String>,
+) -> Result<Option<AdminWebAccountDetail>, AppError> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            wa.id,
+            wa.email,
+            wa.google_sub,
+            wa.password_hash,
+            wa.display_name,
+            wa.created_at,
+            wa.last_login_at,
+            (SELECT COUNT(*) FROM web_manual_link_requests r WHERE r.web_account_id = wa.id AND r.status = 'pending') AS pending_requests_count
+        FROM web_accounts wa
+        WHERE wa.id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+
+    let linked_profiles =
+        load_linked_profiles_for_account(pool, account_id, online_ids, in_game_ids).await?;
+    let account = web_account_item_from_row(&r, linked_profiles)?;
+
+    let req_rows = sqlx::query(
+        r#"
+        SELECT id, roblox_username, status, resolved_roblox_user_id, admin_note, created_at, reviewed_at
+        FROM web_manual_link_requests
+        WHERE web_account_id = ?1
+        ORDER BY created_at DESC
+        LIMIT 25
+        "#,
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut manual_requests = Vec::with_capacity(req_rows.len());
+    for rr in req_rows {
+        manual_requests.push(AdminWebAccountManualRequest {
+            id: rr.try_get("id")?,
+            roblox_username: rr.try_get("roblox_username")?,
+            status: rr.try_get("status")?,
+            resolved_roblox_user_id: rr.try_get("resolved_roblox_user_id")?,
+            admin_note: rr.try_get("admin_note")?,
+            created_at: rr.try_get("created_at")?,
+            reviewed_at: rr.try_get("reviewed_at")?,
+        });
+    }
+
+    Ok(Some(AdminWebAccountDetail {
+        account,
+        manual_requests,
+    }))
+}
+
+pub async fn update_web_account_display_name(
+    pool: &SqlitePool,
+    account_id: &str,
+    raw_display_name: &str,
+) -> Result<String, AppError> {
+    let clean = sanitize_display_name(raw_display_name).ok_or_else(|| {
+        AppError::BadRequest("Введите корректное имя аккаунта (от 1 до 32 символов)".to_string())
+    })?;
+    let res = sqlx::query("UPDATE web_accounts SET display_name = ?2 WHERE id = ?1")
+        .bind(account_id)
+        .bind(&clean)
+        .execute(pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Веб-аккаунт не найден".to_string()));
+    }
+    Ok(clean)
+}
+
+pub async fn list_existing_profile_prefixes(
+    pool: &SqlitePool,
+) -> Result<Vec<AdminProfilePrefixPreset>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            TRIM(custom_prefix) AS pref,
+            MAX(NULLIF(TRIM(custom_prefix_color), '')) AS pref_color,
+            MAX(NULLIF(TRIM(role_color), '')) AS role_color,
+            MAX(COALESCE(NULLIF(TRIM(log_external_username), ''), username)) AS sample_username,
+            COUNT(*) AS cnt
+        FROM users
+        WHERE custom_prefix IS NOT NULL AND TRIM(custom_prefix) != ''
+        GROUP BY TRIM(custom_prefix)
+        ORDER BY cnt DESC, pref ASC
+        LIMIT 40
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(AdminProfilePrefixPreset {
+            custom_prefix: r.try_get("pref")?,
+            custom_prefix_color: r.try_get("pref_color")?,
+            role_color: r.try_get("role_color")?,
+            sample_username: r.try_get("sample_username")?,
+            count: r.try_get("cnt")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn find_local_roblox_profile(
+    pool: &SqlitePool,
+    roblox_username: Option<&str>,
+    existing_user_id: Option<&str>,
+) -> Result<Option<(String, String, String, String)>, AppError> {
+    if let Some(uid) = existing_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(row) = sqlx::query(
+            r#"
+            SELECT u.id,
+                   COALESCE(el.external_user_id, u.log_external_user_id) AS rbx_id,
+                   COALESCE(el.external_username, u.log_external_username, u.username) AS rbx_name,
+                   u.display_name
+            FROM users u
+            LEFT JOIN external_links el ON el.user_id = u.id
+            WHERE u.id = ?1
+            LIMIT 1
+            "#,
+        )
+        .bind(uid)
+        .fetch_optional(pool)
+        .await?
+        {
+            let rbx_id: Option<String> = row.try_get("rbx_id")?;
+            if let Some(ext) = rbx_id.filter(|s| !s.trim().is_empty()) {
+                return Ok(Some((
+                    row.try_get("id")?,
+                    ext,
+                    row.try_get("rbx_name")?,
+                    row.try_get("display_name")?,
+                )));
+            }
+        }
+    }
+
+    if let Some(uname) = roblox_username.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(row) = sqlx::query(
+            r#"
+            SELECT u.id,
+                   COALESCE(el.external_user_id, u.log_external_user_id) AS rbx_id,
+                   COALESCE(el.external_username, u.log_external_username, u.username) AS rbx_name,
+                   u.display_name
+            FROM users u
+            LEFT JOIN external_links el ON el.user_id = u.id
+            WHERE COALESCE(el.external_user_id, u.log_external_user_id) IS NOT NULL
+              AND (LOWER(u.log_external_username) = LOWER(?1)
+                   OR LOWER(el.external_username) = LOWER(?1)
+                   OR LOWER(u.username) = LOWER(?1))
+            LIMIT 1
+            "#,
+        )
+        .bind(uname)
+        .fetch_optional(pool)
+        .await?
+        {
+            let rbx_id: Option<String> = row.try_get("rbx_id")?;
+            if let Some(ext) = rbx_id.filter(|s| !s.trim().is_empty()) {
+                return Ok(Some((
+                    row.try_get("id")?,
+                    ext,
+                    row.try_get("rbx_name")?,
+                    row.try_get("display_name")?,
+                )));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn admin_create_or_link_roblox_account(
+    pool: &SqlitePool,
+    roblox_user_id: &str,
+    roblox_username: &str,
+    roblox_display_name: &str,
+    web_account_id: Option<&str>,
+    preferred_user_id: Option<&str>,
+    custom_prefix: Option<&str>,
+    custom_prefix_color: Option<&str>,
+    custom_nick: Option<&str>,
+    role_color: Option<&str>,
+) -> Result<(String, Option<String>), AppError> {
+    let clean_rbx_id = roblox_user_id.trim();
+    if clean_rbx_id.is_empty() || !clean_rbx_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(AppError::BadRequest(
+            "Укажите корректный числовой Roblox ID".to_string(),
+        ));
+    }
+    let clean_uname = roblox_username.trim();
+    if clean_uname.is_empty() {
+        return Err(AppError::BadRequest("Укажите никнейм Roblox".to_string()));
+    }
+    let clean_dn = if roblox_display_name.trim().is_empty() {
+        clean_uname
+    } else {
+        roblox_display_name.trim()
+    };
+
+    let clean_web_id = web_account_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(wid) = clean_web_id {
+        if get_web_account_by_id(pool, wid).await?.is_none() {
+            return Err(AppError::NotFound("Выбранный веб-кабинет не найден".to_string()));
+        }
+    }
+
+    let user_id = match clean_web_id {
+        Some(wid) => {
+            bind_roblox_profile_to_web_account(
+                pool,
+                wid,
+                clean_rbx_id,
+                clean_uname,
+                clean_dn,
+                "admin",
+                preferred_user_id,
+            )
+            .await?
+        }
+        None => {
+            if let Some(uid) = preferred_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+                uid.to_string()
+            } else {
+                resolve_or_create_user_for_roblox(pool, clean_rbx_id, clean_uname, clean_dn).await?
+            }
+        }
+    };
+
+    if let Some(pref_raw) = custom_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        let pref = sanitize_custom_tag(pref_raw, 24).ok_or_else(|| {
+            AppError::BadRequest("Некорректный префикс (1..24 символов)".to_string())
+        })?;
+        let pref_col = custom_prefix_color
+            .and_then(|s| validate_nick_color(s))
+            .unwrap_or_else(|| "#FFFFFF".to_string());
+        sqlx::query("UPDATE users SET custom_prefix = ?2, custom_prefix_color = ?3 WHERE id = ?1")
+            .bind(&user_id)
+            .bind(&pref)
+            .bind(&pref_col)
+            .execute(pool)
+            .await?;
+    }
+
+    if let Some(cnick_raw) = custom_nick.map(str::trim).filter(|s| !s.is_empty()) {
+        let cnick = sanitize_display_name(cnick_raw).ok_or_else(|| {
+            AppError::BadRequest("Некорректный кастомный ник (1..32 символов)".to_string())
+        })?;
+        sqlx::query("UPDATE users SET custom_nick = ?2 WHERE id = ?1")
+            .bind(&user_id)
+            .bind(&cnick)
+            .execute(pool)
+            .await?;
+    }
+
+    if let Some(rcol_raw) = role_color.map(str::trim).filter(|s| !s.is_empty()) {
+        let rcol = validate_nick_color(rcol_raw).ok_or_else(|| {
+            AppError::BadRequest("Некорректный цвет ника".to_string())
+        })?;
+        sqlx::query("UPDATE users SET role_color = ?2 WHERE id = ?1")
+            .bind(&user_id)
+            .bind(&rcol)
+            .execute(pool)
+            .await?;
+    }
+
+    Ok((user_id, clean_web_id.map(str::to_string)))
 }
 
 #[cfg(test)]
@@ -4386,7 +5309,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at) VALUES ('u2', 'attacker', 'Attacker', '!auto', ?1)")
+        sqlx::query("INSERT INTO users (id, username, display_name, password_hash, created_at, last_seen_at) VALUES ('u2', 'attacker', 'Attacker', '!auto', ?1, ?1)")
             .bind(now)
             .execute(&pool)
             .await
@@ -4916,7 +5839,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Different HWID + device_key on same IP and same external Roblox user ID should recover u_orig!
+        // Different HWID + device_key on same IP alone must NOT recover u_orig (prevents VPN/CGNAT hijack).
         let rec_ip = recover_unverified_auto_account(
             &pool,
             "3695446023",
@@ -4925,7 +5848,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(rec_ip.as_deref(), Some("u_orig"));
+        assert!(rec_ip.is_none());
 
         // Different IP + same HWID should also recover u_orig
         let rec_hwid = recover_unverified_auto_account(
@@ -4998,12 +5921,12 @@ mod tests {
             .unwrap();
         assert_eq!(acc.email.as_deref(), Some("player@example.com"));
 
-        // Google login with matching verified email links google_sub to the same account
+        // Google login with matching verified email links google_sub and clears password_hash
         let acc_g = upsert_google_web_account(&pool, "g-sub-99", Some("player@example.com"), "Player")
             .await
             .unwrap();
         assert_eq!(acc_g.id, acc.id);
-        assert!(acc_g.has_google && acc_g.has_password);
+        assert!(acc_g.has_google && !acc_g.has_password);
 
         // Link via overlay_to_web ticket preserves existing u_fst profile (#FF00BB)
         create_overlay_to_web_ticket(
@@ -5056,5 +5979,111 @@ mod tests {
         )
         .await;
         assert!(matches!(conflict, Err(AppError::Conflict(_))));
+    }
+
+    #[tokio::test]
+    async fn manual_link_requests_limit_approve_and_reject_without_verification() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+
+        let acc = create_email_web_account(&pool, "manual@example.com", "pw_hash", "ManualUser")
+            .await
+            .unwrap();
+
+        let req1 = create_manual_link_request(
+            &pool,
+            &acc.id,
+            "PlayerOne",
+            "apple bridge forest cloud maple lantern",
+            Some("@playerone_tg"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(req1.status, "pending");
+
+        // Second concurrent pending request for the same cabinet is rejected
+        let dup = create_manual_link_request(
+            &pool,
+            &acc.id,
+            "PlayerTwo",
+            "cedar brook stone lamp flame coral",
+            None,
+        )
+        .await;
+        assert!(matches!(dup, Err(AppError::Conflict(_))));
+
+        let pending = list_pending_manual_link_requests(&pool).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].cabinet_email.as_deref(), Some("manual@example.com"));
+
+        // Approve and bind with numeric Roblox ID; must NOT grant verified badge
+        let (_web_id, linked_uid) = approve_manual_link_request(
+            &pool,
+            &req1.id,
+            "12345678",
+            Some("PlayerOne"),
+            Some("Player One"),
+            "admin-web",
+        )
+        .await
+        .unwrap();
+
+        let profiles = list_web_account_profiles(&pool, &cfg, &acc.id).await.unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].roblox_user_id, "12345678");
+        assert_eq!(profiles[0].link_method, "manual");
+        assert!(!profiles[0].summary.verified);
+        assert_eq!(profiles[0].user_id, linked_uid);
+
+        // After approval, cabinet can submit another request and admin can reject it
+        let req2 = create_manual_link_request(
+            &pool,
+            &acc.id,
+            "PlayerAlt",
+            "river amber kettle meadow frost bread",
+            None,
+        )
+        .await
+        .unwrap();
+        reject_manual_link_request(&pool, &req2.id, Some("Слова не найдены в Bio"), "admin-web")
+            .await
+            .unwrap();
+
+        let history = list_user_manual_link_requests(&pool, &acc.id).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].status, "rejected");
+        assert_eq!(history[0].admin_note.as_deref(), Some("Слова не найдены в Bio"));
+        assert_eq!(history[1].status, "approved");
+
+        let online_set = HashSet::from([linked_uid.clone()]);
+        let in_game_set = HashSet::new();
+        let page = list_web_accounts_paginated(&pool, "PlayerOne", "last_login", 1, 50, &online_set, &in_game_set)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, acc.id);
+        assert_eq!(page.items[0].linked_profiles.len(), 1);
+        assert!(page.items[0].linked_profiles[0].is_online);
+
+        let updated_name = update_web_account_display_name(&pool, &acc.id, "RenamedCabinet")
+            .await
+            .unwrap();
+        assert_eq!(updated_name, "RenamedCabinet");
+
+        let detail = fetch_web_account_detail(&pool, &acc.id, &online_set, &in_game_set)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.account.display_name, "RenamedCabinet");
+        assert_eq!(detail.manual_requests.len(), 2);
+
+        unlink_web_account_profile(&pool, &acc.id, "12345678")
+            .await
+            .unwrap();
+        let detail_after = fetch_web_account_detail(&pool, &acc.id, &online_set, &in_game_set)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(detail_after.account.linked_profiles.is_empty());
     }
 }

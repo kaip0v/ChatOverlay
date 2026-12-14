@@ -25,68 +25,35 @@
             <span class="brand-name">ChatOverlay</span>
           </a>
 
-          <nav id="topNav" class="nav-pills hidden" aria-label="Разделы">
+          <nav id="topNav" class="nav-pills" aria-label="Разделы">
             <a href="/" class="nav-pill is-active" aria-current="page">Главная</a>
-            <a href="#preview" class="nav-pill">Оверлей</a>
-            <a href="#steps" class="nav-pill">Как начать</a>
+            <a href="/privacy" class="nav-pill">Приватность</a>
             <a href="/sessions" class="nav-pill">Сессии и чат</a>
-            <a href="/cabinet" class="nav-pill">Кабинет</a>
           </nav>
 
           <div class="topbar-right">
-            <span id="status" class="status-badge">Проверка доступа…</span>
-            <div id="topLivePill" class="live-pill tabular hidden" aria-label="Игроков онлайн">
+            <div id="topLivePill" class="live-pill tabular" title="В игре / всего запущено клиентов">
               <span class="status-dot" aria-hidden="true"></span>
-              <span id="topOnlineCount">0 в игре</span>
+              <span id="topOnlineCount">0 в игре · 0 онлайн</span>
             </div>
+            <a href="/cabinet" class="btn-cabinet-nav">Личный кабинет</a>
             <button id="btnLogout" class="btn-top-action hidden" type="button">Выйти</button>
-            <button type="button" class="menu-toggle hidden" id="menuToggleBtn" aria-expanded="false" aria-controls="mobileMenuPanel">Меню</button>
+            <button type="button" class="menu-toggle" id="menuToggleBtn" aria-expanded="false" aria-controls="mobileMenuPanel">Меню</button>
           </div>
         </div>
 
         <nav id="mobileMenuPanel" class="mobile-menu-panel hidden" aria-label="Мобильное меню">
           <a href="/" class="mobile-menu-link is-active">Главная</a>
-          <a href="#preview" class="mobile-menu-link">Оверлей</a>
-          <a href="#steps" class="mobile-menu-link">Как начать</a>
+          <a href="/privacy" class="mobile-menu-link">Приватность</a>
           <a href="/sessions" class="mobile-menu-link">Сессии и чат</a>
-          <a href="/cabinet" class="mobile-menu-link">Кабинет</a>
+          <a href="/cabinet" class="mobile-menu-link">Личный кабинет</a>
+          <button id="btnMobileLogout" type="button" class="mobile-menu-link mobile-logout-btn hidden">Выйти</button>
         </nav>
       </div>
     </header>
 
-    <!-- ACCESS GATE (#loginBox) -->
-    <section id="loginBox" class="container hidden" aria-label="Вход на сайт">
-      <div class="surface-card login-card">
-        <div class="login-brand">
-          <img src="/logo.svg" class="brand-logo" alt="ChatOverlay" width="28" height="28" />
-          <span class="brand-name">ChatOverlay</span>
-        </div>
-        <h2>Добро пожаловать в ChatOverlay</h2>
-        <p class="login-desc">Войдите через Google или по почте и паролю, чтобы открыть живые сессии, веб-чат и привязать свой профиль Roblox.</p>
-        <div class="login-client-actions">
-          <a href="/api/web/auth/google/start?next=/" class="btn-google-mini">Войти через Google</a>
-          <a href="/cabinet" class="btn-primary-lit btn-sm">Открыть кабинет (почта / вход)</a>
-        </div>
-        <details class="preview-key-details">
-          <summary>Вход по ключу предпросмотра (.admin.key)</summary>
-          <div id="keyDropZone" class="drop-zone" tabindex="0">
-            <input id="keyFileInput" type="file" accept=".key,.txt,text/plain" class="hidden" />
-            <span class="drop-zone-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                <polyline points="17 8 12 3 7 8"/>
-                <line x1="12" y1="3" x2="12" y2="15"/>
-              </svg>
-            </span>
-            <span>Перетащите файл <strong>.admin.key</strong> или <strong>.txt</strong> сюда, либо <u>выберите файл</u></span>
-            <span class="drop-zone-hint">1 неверная попытка блокирует IP на 1 час</span>
-          </div>
-        </details>
-      </div>
-    </section>
-
     <!-- MAIN HOME CONTENT (#homeBody) -->
-    <main id="homeBody" class="container hidden">
+    <main id="homeBody" class="container">
       <!-- HERO -->
       <section class="hero">
         <div class="hero-title-wrap">
@@ -123,7 +90,6 @@
             <span>Windows 10/11</span>
             <span class="meta-sep" aria-hidden="true">·</span>
             <span>Без установщика и WebView2</span>
-            <span id="relNotes" class="release-notes"></span>
           </div>
         </div>
       </section>
@@ -147,7 +113,7 @@
 
           <!-- Real ChatOverlay Client Widget -->
           <div class="real-overlay-wrap" id="realOverlayWrap">
-            <!-- Top Context Capsule [ 💬• | ⚙ ] + Tabs -->
+            <!-- Top Context Capsule [ 💬• | ⚙ ] -->
             <div class="real-capsule-row">
               <div class="real-capsule">
                 <button type="button" class="real-cap-btn is-active" id="previewChatBtn" aria-label="Чат" title="Чат">
@@ -163,18 +129,17 @@
                   </svg>
                 </button>
               </div>
-
-              <div class="real-tabs" role="tablist" aria-label="Вкладки чата">
-                <button type="button" class="real-tab is-active" role="tab" aria-selected="true" data-tab="general">Общий</button>
-                <button type="button" class="real-tab" role="tab" aria-selected="false" data-tab="dm">@Alex_RP</button>
-              </div>
             </div>
 
             <!-- Chat Window (Frameless rgba(15,16,20,0.72) matching egui overlay) -->
             <div class="real-chat-view" id="realChatView">
               <div class="real-chat-window" id="realChatWindow">
+                <div class="real-tabs" role="tablist" aria-label="Вкладки чата">
+                  <button type="button" class="real-tab is-active" role="tab" aria-selected="true" data-tab="general">Общий</button>
+                  <button type="button" class="real-tab is-dm" id="previewDmTab" role="tab" aria-selected="false" data-tab="dm">@Nikita</button>
+                </div>
                 <div class="real-messages" id="chatMessages" aria-live="polite"></div>
-                <div class="real-typing" id="chatTyping">Alex_RP печатает...</div>
+                <div class="real-typing" id="chatTyping">Nikita печатает...</div>
               </div>
 
               <!-- Separate Input Bar (5px below chat window) -->
@@ -202,29 +167,20 @@
               <div class="real-setting-card">
                 <div class="real-setting-row-between">
                   <span class="real-setting-card-title">Профиль в чате</span>
-                  <span class="real-setting-meta tabular">Roblox ID: 3156472890</span>
+                  <span class="real-setting-meta tabular" id="previewSettingsRobloxId">Roblox ID: —</span>
                 </div>
                 <div class="real-setting-profile-line" id="previewSettingsProfileLine"></div>
-                <div class="real-setting-checks-row">
-                  <span class="real-check-chip">✓ Верификация</span>
-                  <span class="real-check-chip muted">Скрыть визуально для всех</span>
+                <div class="real-setting-checks-row" id="previewSettingsChecksRow">
+                  <span class="real-check-chip muted" id="previewSettingsHintChip">Привязка к сайту — в одну кнопку</span>
                 </div>
-              </div>
-
-              <div class="real-setting-card">
-                <div class="real-setting-row-between">
-                  <span class="real-setting-card-title">Значок перед именем</span>
-                  <span class="real-setting-meta">Developer</span>
-                </div>
-                <div class="real-badge-picker" id="previewBadgePicker"></div>
               </div>
 
               <div class="real-setting-card">
                 <div class="real-setting-card-title">Поведение и внешний вид</div>
                 <div class="real-setting-list">
-                  <div>✓ Ролеплей режим (*текст*, /me, /b)</div>
-                  <div>✓ Открывать ввод по / (или . в RU раскладке)</div>
-                  <div>✓ Прозрачность и click-through поверх окна игры</div>
+                  <div>✓ Действия в чате (*текст*, /me, /b)</div>
+                  <div>✓ Открывать ввод по / или по клику на строку</div>
+                  <div>✓ Прозрачность и прокликивание поверх окна игры</div>
                   <div class="real-scale-row tabular">
                     <span>Размер текста:</span>
                     <span class="real-scale-pill">1.00x</span>
@@ -289,7 +245,7 @@
               </svg>
             </div>
             <h3 class="step-title">Один файл без установки</h3>
-            <p class="step-desc">Никаких инсталляторов, Electron и WebView2. Нативный бинарник на Rust запускается мгновенно и занимает ~20–30 МБ RAM.</p>
+            <p class="step-desc">Работает без установщика и без WebView2 — достаточно скачать один файл для Windows 10/11 и сразу запустить.</p>
           </article>
 
           <article class="surface-card step-card reveal-step">
@@ -298,8 +254,8 @@
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
               </svg>
             </div>
-            <h3 class="step-title">Без инжекта и чтения памяти</h3>
-            <p class="step-desc">Адаптер бережно читает только локальные логи игры, чтобы подключить вас к комнате именно того сервера, на котором вы находитесь.</p>
+            <h3 class="step-title">Без вмешательства в игру</h3>
+            <p class="step-desc">Приложение не лезет в память процесса и автоматически подключает вас к чату именно вашего текущего сервера.</p>
           </article>
 
           <article class="surface-card step-card reveal-step">
@@ -312,8 +268,8 @@
                 <circle cx="17.5" cy="13" r="1"/>
               </svg>
             </div>
-            <h3 class="step-title">По-элементный Click-Through</h3>
-            <p class="step-desc">В пассивном режиме фон плавно затухает через 3 секунды, а клики мыши проходят сквозь чат прямо в игру. Нажмите <code>/</code>, чтобы писать.</p>
+            <h3 class="step-title">Прозрачный режим поверх игры</h3>
+            <p class="step-desc">Когда вы не печатаете, фон чата затухает, а клики мыши проходят насквозь в игру. Нажмите <code>/</code> или кликните по строке ввода, чтобы написать.</p>
           </article>
         </div>
 
@@ -324,8 +280,8 @@
             </svg>
           </div>
           <div>
-            <strong>Windows SmartScreen</strong> может показать предупреждение при первом запуске — это нормально для Open Source проектов без платной подписи Microsoft.
-            <span class="smartscreen-action">Нажмите «Подробнее» → «Выполнить в любом случае»</span> или проверьте исходный код на <a href="https://github.com/kaip0v/ChatOverlay" class="inline-link" target="_blank" rel="noopener noreferrer">GitHub</a>.
+            <strong>Windows SmartScreen</strong> может показать предупреждение при первом запуске — это обычная реакция системы на программы без платного сертификата Microsoft.
+            <span class="smartscreen-action">Нажмите «Подробнее» → «Выполнить в любом случае»</span> или изучите проект на <a href="https://github.com/kaip0v/ChatOverlay" class="inline-link" target="_blank" rel="noopener noreferrer">GitHub</a>.
           </div>
         </aside>
       </section>
@@ -335,9 +291,9 @@
         <div class="surface-card privacy-card">
           <h2 class="section-heading">Приватность и безопасность</h2>
           <div class="privacy-body">
-            <p>Мы не запрашиваем пароли или cookies от аккаунта Roblox и не читаем память игрового процесса.</p>
-            <p>Для защиты от спама, блокировок и восстановления последних сообщений на сервере хранятся только привязанный Roblox User ID, односторонние криптографические хеши IP/HWID и сообщения в течение 7 дней.</p>
-            <p>Автообновления проверяются цифровой подписью Ed25519 и контрольной суммой SHA-256. Сторонних рекламных трекеров на сайте нет.</p>
+            <p>Мы не запрашиваем пароли или данные авторизации от аккаунта Roblox и не вмешиваемся в игровой клиент.</p>
+            <p>Для защиты от спама, блокировок и восстановления истории сообщений на сервере сохраняются только игровой профиль и обезличенные технические отпечатки, а переписка автоматически удаляется через 7 дней.</p>
+            <p>Обновления проверяются цифровой подписью. Рекламных и сторонних трекеров на сайте нет.</p>
           </div>
         </div>
       </section>
@@ -377,16 +333,16 @@
           </div>
 
           <nav class="footer-links" aria-label="Ссылки футера">
-            <a href="https://github.com/kaip0v/ChatOverlay" class="footer-link" target="_blank" rel="noopener noreferrer">GitHub</a>
-            <a href="https://github.com/kaip0v/ChatOverlay/releases/latest" class="footer-link" target="_blank" rel="noopener noreferrer">Релизы</a>
+            <a href="/" class="footer-link">Главная</a>
+            <a href="/privacy" class="footer-link">Приватность</a>
             <a href="/sessions" class="footer-link">Сессии и чат</a>
             <a href="/cabinet" class="footer-link">Личный кабинет</a>
-            <a href="/health" class="footer-link">Статус сервера</a>
+            <a href="https://github.com/kaip0v/ChatOverlay" class="footer-link" target="_blank" rel="noopener noreferrer">GitHub</a>
           </nav>
         </div>
 
         <p class="footer-closing">
-          Работает в фоне <span class="footer-dot" aria-hidden="true">·</span> Не требует установки <span class="footer-dot" aria-hidden="true">·</span> Открытый код
+          Работает в фоне <span class="footer-dot" aria-hidden="true">·</span> Не требует установки <span class="footer-dot" aria-hidden="true">·</span> Windows 10/11
         </p>
 
         <div class="footer-legal tabular">
@@ -404,6 +360,7 @@
     </footer>
   </div>
 
+  <script src="/web-common.js"></script>
   <script src="/home.js"></script>
 </body>
 </html>

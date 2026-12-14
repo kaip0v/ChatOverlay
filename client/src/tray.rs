@@ -12,19 +12,28 @@ mod platform {
     use std::sync::mpsc;
     use std::sync::Arc;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HBITMAP,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW,
-        PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow,
-        TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
-        MSG, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+        GetMessageW, GetSystemMetrics, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
+        TranslateMessage, CW_USEDEFAULT, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON,
+        LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON,
+        SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
         WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WNDCLASSW,
     };
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -36,6 +45,8 @@ mod platform {
     static mut TRAY_TX: Option<mpsc::Sender<TrayAction>> = None;
     static mut TRAY_CTX: Option<egui::Context> = None;
     static mut OWN_OVERLAY_HWND: Option<Arc<AtomicIsize>> = None;
+    static mut CURRENT_TRAY_HICON: isize = 0;
+    static mut WM_TASKBAR_CREATED: u32 = 0;
 
     pub struct TrayHandle {
         rx: mpsc::Receiver<TrayAction>,
@@ -175,12 +186,60 @@ mod platform {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 
+    unsafe fn build_tray_nid(hwnd: HWND, hicon: Option<HICON>) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: if hicon.is_some() {
+                NIF_MESSAGE | NIF_ICON | NIF_TIP
+            } else {
+                NIF_MESSAGE | NIF_TIP
+            },
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: hicon.unwrap_or_default(),
+            ..Default::default()
+        };
+        let tip_text = format!(
+            "ChatOverlay v{} (ПКМ — меню / выход)",
+            env!("CARGO_PKG_VERSION")
+        );
+        let tip: Vec<u16> = tip_text.encode_utf16().collect();
+        let copy_len = tip.len().min(nid.szTip.len() - 1);
+        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        nid
+    }
+
+    unsafe fn refresh_tray_icon(hwnd: HWND, re_add: bool) {
+        let new_hicon = create_tray_icon().or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
+        let nid = build_tray_nid(hwnd, new_hicon);
+        let ok = if re_add {
+            Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+        } else {
+            Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+        };
+        if ok {
+            let prev = CURRENT_TRAY_HICON;
+            CURRENT_TRAY_HICON = new_hicon.map(|h| h.0 as isize).unwrap_or(0);
+            if prev != 0 {
+                let _ = DestroyIcon(HICON(prev as *mut _));
+            }
+        } else if let Some(ic) = new_hicon {
+            let _ = DestroyIcon(ic);
+        }
+    }
+
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let taskbar_msg = WM_TASKBAR_CREATED;
+        if taskbar_msg != 0 && msg == taskbar_msg {
+            refresh_tray_icon(hwnd, true);
+            return LRESULT(0);
+        }
         if msg == WM_TRAY_ICON {
             let ev = (lparam.0 as u32) & 0xFFFF;
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP || ev == WM_CONTEXTMENU {
@@ -190,6 +249,9 @@ mod platform {
                 emit_action(TrayAction::ToggleChat);
                 return LRESULT(0);
             }
+        } else if msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE {
+            refresh_tray_icon(hwnd, false);
+            return LRESULT(0);
         } else if msg == WM_CLOSE {
             remove_tray_icon(hwnd);
             let _ = DestroyWindow(hwnd);
@@ -202,6 +264,9 @@ mod platform {
     }
 
     unsafe fn run_tray_loop(hwnd_slot: Arc<AtomicIsize>) {
+        let taskbar_created = to_wide_null("TaskbarCreated");
+        WM_TASKBAR_CREATED = RegisterWindowMessageW(PCWSTR(taskbar_created.as_ptr()));
+
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class_name = to_wide_null("ChatOverlayTrayClass");
         let wc = WNDCLASSW {
@@ -233,27 +298,8 @@ mod platform {
         hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
 
         let hicon = create_tray_icon().or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
-
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: if hicon.is_some() {
-                NIF_MESSAGE | NIF_ICON | NIF_TIP
-            } else {
-                NIF_MESSAGE | NIF_TIP
-            },
-            uCallbackMessage: WM_TRAY_ICON,
-            hIcon: hicon.unwrap_or_default(),
-            ..Default::default()
-        };
-        let tip_text = format!(
-            "ChatOverlay v{} (ПКМ — меню / выход)",
-            env!("CARGO_PKG_VERSION")
-        );
-        let tip: Vec<u16> = tip_text.encode_utf16().collect();
-        let copy_len = tip.len().min(nid.szTip.len() - 1);
-        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        CURRENT_TRAY_HICON = hicon.map(|h| h.0 as isize).unwrap_or(0);
+        let nid = build_tray_nid(hwnd, hicon);
 
         let mut added = false;
         for attempt in 0..5 {
@@ -278,56 +324,131 @@ mod platform {
         }
 
         remove_tray_icon(hwnd);
-        if let Some(ic) = hicon {
-            let _ = DestroyIcon(ic);
+        let prev = CURRENT_TRAY_HICON;
+        CURRENT_TRAY_HICON = 0;
+        if prev != 0 {
+            let _ = DestroyIcon(HICON(prev as *mut _));
         }
     }
 
-    /// Creates a crisp high-DPI 64x64 RGBA tray icon from the embedded `chatoverlay-favicon-64.png`
-    /// so Windows 10/11 scales it cleanly at 100%/125%/150%/200% DPI without jagged edges.
-    unsafe fn create_tray_icon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
-        let icon_data =
-            eframe::icon_data::from_png_bytes(include_bytes!("../../assets/logo/chatoverlay-favicon-64.png"))
-                .ok()?;
-        let w = icon_data.width as usize;
-        let h = icon_data.height as usize;
-        if w == 0 || h == 0 || icon_data.rgba.len() != w * h * 4 {
-            return None;
-        }
+    unsafe fn taskbar_small_icon_size() -> (i32, i32) {
+        let tray_class = to_wide_null("Shell_TrayWnd");
+        let tray_hwnd = FindWindowW(PCWSTR(tray_class.as_ptr()), PCWSTR::null()).ok();
+        let dpi = tray_hwnd
+            .map(|h| GetDpiForWindow(h))
+            .filter(|&d| d >= 96)
+            .unwrap_or_else(|| {
+                let sys = GetDpiForSystem();
+                if sys >= 96 {
+                    sys
+                } else {
+                    96
+                }
+            });
+        let cx = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        let cy = GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+        let fallback_cx = GetSystemMetrics(SM_CXSMICON);
+        let fallback_cy = GetSystemMetrics(SM_CYSMICON);
+        (
+            if cx > 0 { cx } else { fallback_cx.max(16) },
+            if cy > 0 { cy } else { fallback_cy.max(16) },
+        )
+    }
 
-        let mut xor_bits = vec![0u8; w * h * 4]; // BGRA
-        let row_bytes = ((w + 15) / 16) * 2; // 1bpp row padded to WORD
-        let mut and_bits = vec![0u8; h * row_bytes];
+    /// Loads or constructs an exact 1:1 DPI-matched tray icon so Explorer never
+    /// downscales a 64x64 bitmap into 16/20/24px with jagged edges.
+    unsafe fn create_tray_icon() -> Option<HICON> {
+        let (cx, cy) = taskbar_small_icon_size();
+        let target = cx.max(cy);
 
-        for y in 0..h {
-            for x in 0..w {
-                let src = (y * w + x) * 4;
-                let r = icon_data.rgba[src];
-                let g = icon_data.rgba[src + 1];
-                let b = icon_data.rgba[src + 2];
-                let a = icon_data.rgba[src + 3];
-
-                xor_bits[src] = b;
-                xor_bits[src + 1] = g;
-                xor_bits[src + 2] = r;
-                xor_bits[src + 3] = a;
-
-                if a == 0 {
-                    and_bits[y * row_bytes + (x / 8)] |= 1 << (7 - (x % 8));
+        // 1) Try native multi-resolution .ico resource embedded via app.rc (ID 1).
+        if let Ok(hinst) = GetModuleHandleW(None) {
+            if let Ok(handle) = LoadImageW(
+                Some(hinst.into()),
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            ) {
+                if !handle.0.is_null() {
+                    return Some(HICON(handle.0));
                 }
             }
         }
 
-        CreateIcon(
-            None,
-            w as i32,
-            h as i32,
-            1,
-            32,
-            and_bits.as_ptr(),
-            xor_bits.as_ptr(),
-        )
-        .ok()
+        // 2) Fallback: pick the exact pixel-hinted PNG asset for the current tray DPI
+        //    and construct a 32-bpp ARGB HICON via CreateIconIndirect + CreateDIBSection.
+        let png_bytes: &[u8] = if target <= 16 {
+            include_bytes!("../../assets/logo/app-icon-16.png")
+        } else if target <= 20 {
+            include_bytes!("../../assets/logo/app-icon-20.png")
+        } else if target <= 24 {
+            include_bytes!("../../assets/logo/app-icon-24.png")
+        } else if target <= 32 {
+            include_bytes!("../../assets/logo/app-icon-32.png")
+        } else if target <= 48 {
+            include_bytes!("../../assets/logo/app-icon-48.png")
+        } else {
+            include_bytes!("../../assets/logo/app-icon-64.png")
+        };
+
+        let icon_data = eframe::icon_data::from_png_bytes(png_bytes).ok()?;
+        let w = icon_data.width as i32;
+        let h = icon_data.height as i32;
+        if w <= 0 || h <= 0 || icon_data.rgba.len() != (w * h * 4) as usize {
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(hbm_color) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        else {
+            return None;
+        };
+        if hbm_color.is_invalid() || bits_ptr.is_null() {
+            return None;
+        }
+
+        let px_count = (w * h) as usize;
+        let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, px_count * 4);
+        for i in 0..px_count {
+            let s = i * 4;
+            dst[s] = icon_data.rgba[s + 2];     // B
+            dst[s + 1] = icon_data.rgba[s + 1]; // G
+            dst[s + 2] = icon_data.rgba[s];     // R
+            dst[s + 3] = icon_data.rgba[s + 3]; // A
+        }
+
+        let hbm_mask: HBITMAP = CreateBitmap(w, h, 1, 1, None);
+        if hbm_mask.is_invalid() {
+            let _ = DeleteObject(hbm_color.into());
+            return None;
+        }
+
+        let icon_info = ICONINFO {
+            fIcon: TRUE,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let created = CreateIconIndirect(&icon_info).ok();
+        let _ = DeleteObject(hbm_color.into());
+        let _ = DeleteObject(hbm_mask.into());
+        created
     }
 }
 
