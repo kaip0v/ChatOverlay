@@ -78,15 +78,15 @@ fn static_bytes(content_type: &'static str, body: &'static [u8]) -> Response {
 }
 
 pub async fn favicon_ico() -> Response {
-    static_bytes("image/x-icon", include_bytes!("../../../assets/logo/favicon.ico"))
+    static_bytes("image/x-icon", include_bytes!("../../../assets/logo/app-icon.ico"))
 }
 
 pub async fn logo_svg() -> Response {
-    static_bytes("image/svg+xml; charset=utf-8", include_bytes!("../../../assets/logo/chatoverlay.svg"))
+    static_bytes("image/svg+xml; charset=utf-8", include_bytes!("../../../assets/logo/chatoverlay-app-icon.svg"))
 }
 
 pub async fn apple_touch_icon() -> Response {
-    static_bytes("image/png", include_bytes!("../../../assets/logo/apple-touch-icon.png"))
+    static_bytes("image/png", include_bytes!("../../../assets/logo/app-icon-192.png"))
 }
 
 pub async fn scene_voxel_svg() -> Response {

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo/chatoverlay.svg" alt="ChatOverlay" width="72" height="72" />
+  <img src="assets/logo/chatoverlay-app-icon.svg" alt="ChatOverlay" width="72" height="72" />
 </p>
 
 <h1 align="center">ChatOverlay</h1>

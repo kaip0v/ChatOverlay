@@ -234,10 +234,9 @@ input, select, textarea {
 .brand-logo {
   width: 28px;
   height: 28px;
-  border-radius: 50%;
+  border-radius: 7px;
   display: block;
-  outline: 1px solid rgba(255, 255, 255, 0.1);
-  outline-offset: -1px;
+  flex-shrink: 0;
 }
 
 .brand-name {
