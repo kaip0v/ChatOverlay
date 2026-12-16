@@ -77,6 +77,7 @@
 * **Чат вашего сервера:** общайтесь с игроками, которые находятся с вами на одном игровом сервере.
 * **Личные сообщения и упоминания:** нажмите правой кнопкой мыши по сообщению, чтобы упомянуть игрока (`@ник`), написать в ЛС или отправить жалобу.
 * **Ролеплей-режим:** поддержка `*действий*`, `/me`, `/b` и `//`.
+* **Discord Rich Presence (по желанию):** переключатель в меню значка в трее (по умолчанию выключен) показывает текущую игру, её иконку и ссылку на ChatOverlay; на скрытых серверах детали сервера не раскрываются.
 * **Подстройка под экран:** автоматически масштабируется под Full HD, 2K и 4K, размер текста можно менять в настройках.
 * **Автообновления:** при выходе новой версии оверлей сам предложит обновиться в один клик.
 
@@ -86,7 +87,7 @@
 
 * **Не трогает игру:** никаких инжектов, модов или вмешательства в файлы/память Roblox.
 * **Не просит пароль:** доступ к аккаунту Roblox и cookies не используется.
-* **Временное хранение для модерации:** история сообщений хранится на сервере 7 дней и автоматически удаляется (при открытой жалобе диалог сохраняется до завершения проверки).
+* **Изоляция истории серверов:** переписка на игровом сервере живёт в оперативной памяти только пока на нём есть игроки — после выхода всех участников заново в игру старые сообщения не подгружаются. Для разбора жалоб модерацией история хранится на сервере 7 дней и автоматически удаляется (при открытой жалобе диалог удерживается до завершения проверки).
 * **Проверенные обновления:** перед установкой новой версии проверяется цифровая подпись разработчика.
 
 ---
@@ -95,19 +96,33 @@
 <details>
 <summary><b>Для разработчиков: сборка из исходников и лицензии</b></summary>
 
-### Структура проекта
-* `client/` — нативный Windows-клиент (`eframe` / `egui` + Win32).
-* `server/` — сервер (`Axum` + `Tokio` + `SQLite`).
-* `shared/` — общий протокол (`MessagePack`) и фильтрация текста.
-* `tools/` — утилиты модерации и сборки релизов.
+### Структура и файлы для сборки
+* **Корень workspace:** `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`
+* **Общий протокол и фильтрация (`shared/`):**
+  * `shared/Cargo.toml`, `shared/src/lib.rs`, `shared/src/protocol.rs`, `shared/src/sanitize.rs`
+* **Клиент Windows (`client/` → `ChatOverlay.exe`):**
+  * Сборка и манифест: `client/Cargo.toml`, `client/build.rs`, `client/assets/app.rc`, `tools/build-release.ps1`
+  * Исходный код: `client/src/main.rs`, `client/src/ui.rs`, `client/src/net.rs`, `client/src/win32.rs`, `client/src/blur.rs`, `client/src/game_adapter.rs`, `client/src/discord_rpc.rs`, `client/src/tray.rs`, `client/src/config.rs`, `client/src/emoji.rs`, `client/src/hwid.rs`, `client/src/logger.rs`, `client/src/updater.rs`, `client/src/bin/release_signer.rs`
+  * Ресурсы: `client/assets/fonts/Montserrat-{Medium,SemiBold}.ttf`, `client/assets/emojis/{twemoji_32.png,twemoji_map.tsv}`, `assets/logo/*`
+* **Сервер и веб-интерфейс (`server/` → `chatoverlay-server`):**
+  * Манифест и конфиг: `server/Cargo.toml`, `server/.env.example`
+  * Код: `server/src/main.rs`, `server/src/config.rs`, `server/src/state.rs`, `server/src/db.rs`, `server/src/ws.rs`, `server/src/auth.rs`, `server/src/rate_limit.rs`, `server/src/error.rs`, `server/src/routes/{mod.rs,auth_routes.rs,web_routes.rs,admin_routes.rs}`
+  * Встраиваемый веб-интерфейс: `server/src/{web_common,home,sessions,profile,admin_panel,legal,error}.{html,css,js}`, `server/src/report_chat.css`, `server/src/scene-voxel.svg`
+  * SQLite-миграции: `server/migrations/0001_init.sql` … `server/migrations/0017_web_account_hide_server.sql`
+* **Утилиты (`tools/`):** `tools/build-release.ps1`, `tools/mod-console.ps1`, `tools/mod-console.cmd`
 
 ### Сборка на Windows
-Требуется Rust (`stable-x86_64-pc-windows-msvc`) и Visual Studio C++ Build Tools:
+Требуется Rust (`stable-x86_64-pc-windows-msvc`) и Visual Studio C++ Build Tools (а для кросс-сборки сервера под Linux — `cargo-zigbuild` и `zig`):
 ```powershell
 cargo test --workspace
 cargo build --release -p chatoverlay-client --bin ChatOverlay
+cargo build --release -p chatoverlay-server --bin chatoverlay-server
 ```
-По умолчанию самосборка настроена на локальный сервер (`http://127.0.0.1:8080`).
+Для Linux-сервера (`x86_64-unknown-linux-musl`):
+```powershell
+cargo zigbuild --release -p chatoverlay-server --target x86_64-unknown-linux-musl
+```
+По умолчанию самосборка клиента настроена на локальный сервер (`http://127.0.0.1:8080`).
 
 ### Лицензии
 * Код проекта: [MIT](LICENSE).
