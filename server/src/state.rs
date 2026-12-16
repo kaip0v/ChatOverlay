@@ -61,6 +61,23 @@ pub enum LogCmd {
     Flush(oneshot::Sender<()>),
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct RpcPlaceInfo {
+    pub game_name: Option<String>,
+    pub icon_url: Option<String>,
+}
+
+async fn fetch_place_universe_id(client: &reqwest::Client, pid: &str) -> Option<(String, u64)> {
+    let url = format!("https://apis.roblox.com/universes/v1/places/{pid}/universe");
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: serde_json::Value = resp.json().await.ok()?;
+    let uid = val["universeId"].as_u64()?;
+    Some((pid.to_string(), uid))
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
@@ -80,6 +97,7 @@ pub struct AppState {
     pub recent_room_announcements: Arc<RwLock<HashMap<String, VecDeque<ChatAnnouncement>>>>,
     pub recent_global_announcements: Arc<RwLock<VecDeque<ChatAnnouncement>>>,
     pub place_names_cache: Arc<RwLock<HashMap<String, String>>>,
+    pub place_icons_cache: Arc<RwLock<HashMap<String, String>>>,
 }
 
 async fn run_message_log_writer(
@@ -147,6 +165,7 @@ impl AppState {
             recent_room_announcements: Arc::new(RwLock::new(HashMap::new())),
             recent_global_announcements: Arc::new(RwLock::new(VecDeque::new())),
             place_names_cache: Arc::new(RwLock::new(HashMap::new())),
+            place_icons_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -179,20 +198,9 @@ impl AppState {
             return out;
         };
 
-        let futs = missing.iter().map(|pid| {
-            let c = client.clone();
-            let p = pid.clone();
-            async move {
-                let url = format!("https://apis.roblox.com/universes/v1/places/{p}/universe");
-                let resp = c.get(url).send().await.ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let val: serde_json::Value = resp.json().await.ok()?;
-                let uid = val["universeId"].as_u64()?;
-                Some((p, uid))
-            }
-        });
+        let futs = missing
+            .iter()
+            .map(|pid| fetch_place_universe_id(&client, pid));
         let pairs: Vec<(String, u64)> = futures_util::future::join_all(futs)
             .await
             .into_iter()
@@ -236,6 +244,84 @@ impl AppState {
             }
         }
         out
+    }
+
+    /// Resolves and caches both Roblox game title and 512x512 PNG icon URL for Discord RPC.
+    pub async fn resolve_place_rpc_info(&self, place_id: &str) -> RpcPlaceInfo {
+        let pid = place_id.trim();
+        if pid.is_empty() || pid.len() > 24 || !pid.chars().all(|c| c.is_ascii_digit()) {
+            return RpcPlaceInfo::default();
+        }
+        let cached_name = self.place_names_cache.read().await.get(pid).cloned();
+        let cached_icon = self.place_icons_cache.read().await.get(pid).cloned();
+        if cached_name.is_some() && cached_icon.is_some() {
+            return RpcPlaceInfo {
+                game_name: cached_name,
+                icon_url: cached_icon,
+            };
+        }
+
+        let mut info = RpcPlaceInfo {
+            game_name: cached_name,
+            icon_url: cached_icon,
+        };
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .user_agent("ChatOverlay/0.1 (+https://chatoverlay.online)")
+            .build()
+        else {
+            return info;
+        };
+
+        let Some((_, uid)) = fetch_place_universe_id(&client, pid).await else {
+            return info;
+        };
+
+        if info.game_name.is_none() {
+            let games_url = format!("https://games.roblox.com/v1/games?universeIds={uid}");
+            if let Ok(resp) = client.get(games_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        if let Some(name) = val["data"][0]["name"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.place_names_cache
+                                .write()
+                                .await
+                                .insert(pid.to_string(), name.to_string());
+                            info.game_name = Some(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if info.icon_url.is_none() {
+            let thumb_url = format!(
+                "https://thumbnails.roblox.com/v1/games/icons?universeIds={uid}&returnPolicy=PlaceHolder&size=512x512&format=Png&isCircular=false"
+            );
+            if let Ok(resp) = client.get(thumb_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        if let Some(img) = val["data"][0]["imageUrl"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|u| u.starts_with("https://") && u.len() <= 512)
+                        {
+                            self.place_icons_cache
+                                .write()
+                                .await
+                                .insert(pid.to_string(), img.to_string());
+                            info.icon_url = Some(img.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        info
     }
 
     pub async fn refresh_announcements_cache(&self) {
@@ -307,6 +393,11 @@ impl AppState {
         }
     }
 
+    pub async fn clear_room_announcements(&self, scoped_key: &str) {
+        let mut rooms = self.recent_room_announcements.write().await;
+        rooms.remove(scoped_key);
+    }
+
     /// Checks whether periodic ads or admin notices should be injected after a message
     /// in `scoped_key` (`raw_room` must not be a DM room).
     pub async fn maybe_inject_room_announcement(&self, scoped_key: &str, raw_room: &str) {
@@ -376,14 +467,13 @@ impl AppState {
 
 struct RoomChannel {
     tx: broadcast::Sender<Arc<Vec<u8>>>,
-    /// Warm ring buffer of the latest 40 messages (restored from SQLite on room load).
+    /// Warm ring buffer of the latest 40 messages for the current live session.
     recent: VecDeque<ChatMessage>,
     /// Active WS connections in this room (`conn_id -> user_id`) for live online count.
     members: HashMap<u64, String>,
-    /// WS connections that detected this room as private / teleported via client logs.
-    private_reporter_conns: HashSet<u64>,
-    /// Manual override toggled by a verified user (`Some(true)` = force show, `Some(false)` = force hide).
-    manual_site_visible: Option<bool>,
+    /// Whether an authorized user explicitly hid this live room from the public website.
+    /// Remains true until toggled back off or until every client leaves the room.
+    hidden_on_site: bool,
     msg_counter: u64,
 }
 
@@ -399,10 +489,7 @@ impl RoomChannel {
     }
 
     fn is_hidden_on_site(&self) -> bool {
-        match self.manual_site_visible {
-            Some(visible) => !visible,
-            None => !self.private_reporter_conns.is_empty(),
-        }
+        self.hidden_on_site
     }
 }
 
@@ -434,6 +521,7 @@ impl RoomHub {
         let mut guard = self.user_cache.write().await;
         let mut stripped = user.clone();
         stripped.badges.clear();
+        stripped.can_hide_server = false;
         guard.insert(stripped.id.clone(), stripped);
     }
 
@@ -622,7 +710,6 @@ impl RoomHub {
         conn_id: u64,
         user_id: &str,
         initial_history: Vec<ChatMessage>,
-        is_private: bool,
     ) -> (
         broadcast::Receiver<Arc<Vec<u8>>>,
         Vec<ChatMessage>,
@@ -642,18 +729,12 @@ impl RoomHub {
                 tx: broadcast::channel(256).0,
                 recent,
                 members: HashMap::new(),
-                private_reporter_conns: HashSet::new(),
-                manual_site_visible: None,
+                hidden_on_site: false,
                 msg_counter: 0,
             }
         });
         let already_present = ch.members.values().any(|uid| uid == user_id);
         ch.members.insert(conn_id, user_id.to_string());
-        if is_private {
-            ch.private_reporter_conns.insert(conn_id);
-        } else {
-            ch.private_reporter_conns.remove(&conn_id);
-        }
         let count = ch.unique_user_count();
         let user_ids = ch.unique_user_ids();
         let visible_on_site = !ch.is_hidden_on_site();
@@ -671,8 +752,7 @@ impl RoomHub {
         let mut guard = self.rooms.write().await;
         if let Some(ch) = guard.get_mut(room_id) {
             let removed_uid = ch.members.remove(&conn_id);
-            ch.private_reporter_conns.remove(&conn_id);
-            if ch.members.is_empty() && ch.tx.receiver_count() == 0 {
+            if ch.members.is_empty() {
                 guard.remove(room_id);
                 return None;
             }
@@ -685,7 +765,7 @@ impl RoomHub {
     pub async fn set_room_site_visibility(&self, room_id: &str, visible: bool) -> bool {
         let mut guard = self.rooms.write().await;
         if let Some(ch) = guard.get_mut(room_id) {
-            ch.manual_site_visible = Some(visible);
+            ch.hidden_on_site = !visible;
             true
         } else {
             false

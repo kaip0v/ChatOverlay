@@ -513,10 +513,7 @@ async fn handle_socket(
                     }
                 }
             }
-            ClientPacket::SubscribeRoom {
-                room_id,
-                is_private,
-            } => {
+            ClientPacket::SubscribeRoom { room_id } => {
                 let Some(ref id) = identity else {
                     let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
                     continue;
@@ -537,7 +534,10 @@ async fn handle_socket(
 
                 let hub_key = scoped_room_key(&id.version_tag, &room_id);
                 let (history, online_info) = if !room_tasks.contains_key(&room_id) {
-                    let initial_history = if !state.hub.has_room(&hub_key).await {
+                    // Only DMs restore history from SQLite when re-opening after everyone disconnected.
+                    // Game servers stay pure RAM while active and start fresh once everyone leaves
+                    // (7-day DB logs remain stored strictly for moderation/report archives).
+                    let initial_history = if room_id.starts_with("dm:") && !state.hub.has_room(&hub_key).await {
                         load_recent_room_messages(
                             &state.pool,
                             &state.config,
@@ -552,7 +552,7 @@ async fn handle_socket(
                     };
                     let (mut rx, recent, count, member_ids, just_joined, visible_on_site) = state
                         .hub
-                        .subscribe(&hub_key, id.conn_id, &id.user_id, initial_history, is_private)
+                        .subscribe(&hub_key, id.conn_id, &id.user_id, initial_history)
                         .await;
                     let fwd_tx = out_tx.clone();
                     let rid = room_id.clone();
@@ -652,6 +652,7 @@ async fn handle_socket(
                         .await
                         {
                             joined_user.badges.clear();
+                            joined_user.can_hide_server = false;
                             if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberJoinedInfo {
                                 room_id: room_id.clone(),
                                 user: joined_user,
@@ -694,6 +695,8 @@ async fn handle_socket(
                                     });
                                 }
                             }
+                        } else {
+                            state.clear_room_announcements(&hub_key).await;
                         }
                         state.emit_admin_event(AdminLiveEvent::RoomsChanged);
                     } else {
@@ -710,20 +713,23 @@ async fn handle_socket(
                     let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
                     continue;
                 };
-                if !validate_room_id(&room_id) || !room_tasks.contains_key(&room_id) {
+                if !validate_room_id(&room_id)
+                    || !room_id.starts_with("inst:")
+                    || !room_tasks.contains_key(&room_id)
+                {
                     continue;
                 }
-                let is_verified = fetch_user_summary_with_admin(&state.pool, &state.config, &id.user_id, None)
+                let can_hide = fetch_user_summary_with_admin(&state.pool, &state.config, &id.user_id, None)
                     .await
                     .ok()
                     .flatten()
-                    .map(|(u, _)| u.verified)
+                    .map(|(u, _)| u.can_hide_server)
                     .unwrap_or(false);
-                if !is_verified {
+                if !can_hide {
                     let _ = send_error(
                         &out_tx,
                         "forbidden",
-                        "Управление видимостью сервера доступно только верифицированным пользователям",
+                        "Управление видимостью сервера доступно только при наличии доступа на аккаунте",
                     )
                     .await;
                     continue;
@@ -811,8 +817,9 @@ async fn handle_socket(
                     };
                     loaded
                 };
-                // Save RAM in the room ring buffer by omitting the full owned-badges list on messages
+                // Save RAM in the room ring buffer by omitting the full owned-badges list and private flags on messages
                 author.badges.clear();
+                author.can_hide_server = false;
 
                 let msg_id = Uuid::new_v4().to_string();
                 let now_ms = chrono::Utc::now().timestamp_millis();
@@ -880,8 +887,8 @@ async fn handle_socket(
                     let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
                     continue;
                 };
-                if !validate_room_id(&room_id) {
-                    let _ = send_error(&out_tx, "invalid_room", "Invalid room identifier").await;
+                if !validate_room_id(&room_id) || !room_tasks.contains_key(&room_id) {
+                    let _ = send_error(&out_tx, "invalid_room", "Invalid or unsubscribed room identifier").await;
                     continue;
                 }
                 if let Err(e) = authorize_room_access(&state.pool, &id.user_id, &room_id).await {
@@ -1063,6 +1070,8 @@ async fn handle_socket(
                         state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
                     }
                 }
+            } else {
+                state.clear_room_announcements(&hub_key).await;
             }
         } else {
             state.hub.cleanup_empty(&hub_key).await;
@@ -1117,6 +1126,7 @@ pub async fn broadcast_user_profile_refresh(state: &AppState, user_id: &str) {
 
     let mut public_user = user;
     public_user.badges.clear();
+    public_user.can_hide_server = false;
     if let Ok(update_bytes) = encode_server_packet(&ServerPacket::UserUpdated {
         user: public_user.clone(),
     }) {

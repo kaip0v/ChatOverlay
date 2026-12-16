@@ -40,6 +40,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/rules", get(web_routes::legal_page))
         .route("/legal.css", get(web_routes::legal_css))
         .route("/legal.js", get(web_routes::legal_js))
+        .route("/error.css", get(web_routes::error_css))
+        .route("/error.js", get(web_routes::error_js))
+        .route("/api/rpc/config", get(web_routes::rpc_config_handler))
+        .route("/api/rpc/place/{place_id}", get(web_routes::rpc_place_info_handler))
         .route("/api/web/me", get(web_routes::web_me_handler))
         .route("/api/web/auth/register", post(web_routes::web_register_handler))
         .route("/api/web/auth/login", post(web_routes::web_login_handler))
@@ -172,6 +176,10 @@ pub fn api_router() -> Router<AppState> {
             post(admin_routes::update_account_handler),
         )
         .route(
+            "/api/admin/accounts/{id}/hide-server",
+            post(admin_routes::set_account_hide_server_handler),
+        )
+        .route(
             "/api/admin/accounts/{id}/unlink",
             post(admin_routes::unlink_account_profile_handler),
         )
@@ -183,6 +191,7 @@ pub fn api_router() -> Router<AppState> {
             "/api/admin/users/create-roblox",
             post(admin_routes::create_roblox_account_handler),
         )
+        .fallback(web_routes::not_found_fallback)
 }
 
 async fn health_check(State(state): State<AppState>) -> Result<Json<Value>, AppError> {

@@ -1,6 +1,6 @@
 use super::admin_routes::{
     build_active_sessions_response, build_session_messages_response, dispatch_web_chat_message,
-    parse_scoped_key, static_asset, SessionMessagesQuery,
+    parse_scoped_key, static_asset, static_asset_with_status, SessionMessagesQuery,
 };
 use crate::auth::{
     constant_time_eq, extract_cookie, hash_client_ip, issue_manual_phrase_token,
@@ -18,7 +18,7 @@ use crate::db::{
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState};
 use crate::ws::broadcast_user_profile_refresh;
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -108,10 +108,30 @@ fn build_web_session_cookie(jwt: &str, https: bool) -> String {
 
 fn sanitize_next_path(raw: Option<&str>) -> String {
     let s = raw.unwrap_or("/cabinet").trim();
-    if s.starts_with('/') && !s.starts_with("//") && !s.contains('\r') && !s.contains('\n') {
-        s.to_string()
+    if s.contains('\\') || s.chars().any(|c| c.is_control()) {
+        return "/cabinet".to_string();
+    }
+    if matches!(s, "/" | "/cabinet" | "/sessions" | "/privacy" | "/rules") {
+        return s.to_string();
+    }
+    if let Some(ticket) = s.strip_prefix("/cabinet?ticket=") {
+        if !ticket.is_empty()
+            && ticket.len() <= 128
+            && ticket
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return format!("/cabinet?ticket={ticket}");
+        }
+    }
+    "/cabinet".to_string()
+}
+
+fn append_auth_error(next: &str, code: &str) -> String {
+    if next.contains('?') {
+        format!("{next}&auth_error={code}")
     } else {
-        "/cabinet".to_string()
+        format!("{next}?auth_error={code}")
     }
 }
 
@@ -143,6 +163,65 @@ pub async fn legal_js() -> Response {
         "application/javascript; charset=utf-8",
         include_str!("../legal.js"),
     )
+}
+
+pub async fn error_css() -> Response {
+    static_asset("text/css; charset=utf-8", include_str!("../error.css"))
+}
+
+pub async fn error_js() -> Response {
+    static_asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../error.js"),
+    )
+}
+
+pub async fn not_found_fallback(uri: axum::http::Uri) -> Response {
+    let path = uri.path();
+    if path.starts_with("/api/") || path == "/ws" {
+        return AppError::NotFound("Endpoint not found".to_string()).into_response();
+    }
+    static_asset_with_status(
+        StatusCode::NOT_FOUND,
+        "text/html; charset=utf-8",
+        include_str!("../error.html"),
+    )
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RpcConfigResponse {
+    pub discord_app_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RpcPlaceResponse {
+    pub discord_app_id: Option<String>,
+    pub place_id: String,
+    pub game_name: Option<String>,
+    pub icon_url: Option<String>,
+}
+
+pub async fn rpc_config_handler(State(state): State<AppState>) -> Json<RpcConfigResponse> {
+    Json(RpcConfigResponse {
+        discord_app_id: state.config.discord_app_id.clone(),
+    })
+}
+
+pub async fn rpc_place_info_handler(
+    State(state): State<AppState>,
+    Path(place_id): Path<String>,
+) -> Result<Json<RpcPlaceResponse>, AppError> {
+    let pid = place_id.trim().to_string();
+    if pid.is_empty() || pid.len() > 24 || !pid.chars().all(|c| c.is_ascii_digit()) {
+        return Err(AppError::BadRequest("Invalid place_id".to_string()));
+    }
+    let info = state.resolve_place_rpc_info(&pid).await;
+    Ok(Json(RpcPlaceResponse {
+        discord_app_id: state.config.discord_app_id.clone(),
+        place_id: pid,
+        game_name: info.game_name,
+        icon_url: info.icon_url,
+    }))
 }
 
 pub async fn web_me_handler(
@@ -237,11 +316,11 @@ pub async fn google_oauth_start(
 ) -> Response {
     let next = sanitize_next_path(query.next.as_deref());
     let Some(ref client_id) = state.config.google_client_id else {
-        let dest = format!("{next}?auth_error=google_not_configured");
+        let dest = append_auth_error(&next, "google_not_configured");
         return (StatusCode::FOUND, [(LOCATION, dest)]).into_response();
     };
     if state.config.google_client_secret.is_none() {
-        let dest = format!("{next}?auth_error=google_not_configured");
+        let dest = append_auth_error(&next, "google_not_configured");
         return (StatusCode::FOUND, [(LOCATION, dest)]).into_response();
     }
 
@@ -307,7 +386,7 @@ pub async fn google_oauth_callback(
         format!("{OAUTH_STATE_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/api/web/auth/google; Max-Age=0")
     };
     let redirect_err = |next: &str, code: &str, clr: &str| -> Response {
-        let mut resp = (StatusCode::FOUND, [(LOCATION, format!("{next}?auth_error={code}"))]).into_response();
+        let mut resp = (StatusCode::FOUND, [(LOCATION, append_auth_error(next, code))]).into_response();
         resp.headers_mut()
             .insert(SET_COOKIE, HeaderValue::from_str(clr).unwrap());
         resp
@@ -786,7 +865,10 @@ pub async fn web_sessions_handler(
     let visible_rooms: Vec<_> = base
         .active_rooms
         .into_iter()
-        .filter(|r| !r.hidden_on_site)
+        .filter(|r| {
+            !r.hidden_on_site
+                && (r.room_id.starts_with("inst:") || r.room_id.starts_with("world:"))
+        })
         .collect();
     let profiles = list_web_account_profiles(&state.pool, &state.config, &web.account_id).await?;
     Ok(Json(serde_json::json!({
@@ -802,14 +884,19 @@ pub async fn web_session_messages_handler(
     Query(query): Query<SessionMessagesQuery>,
 ) -> Result<Json<super::admin_routes::AdminSessionMessagesResponse>, AppError> {
     let (_, room_id) = parse_scoped_key(&query.scoped_key)?;
-    if room_id.starts_with("dm:") {
+    if !(room_id.starts_with("inst:") || room_id.starts_with("world:")) {
         return Err(AppError::Forbidden(
-            "Личные переписки недоступны через общий список комнат".to_string(),
+            "Личные переписки и закрытые каналы недоступны через общий список комнат".to_string(),
         ));
     }
     if state.hub.is_room_hidden_on_site(&query.scoped_key).await {
         return Err(AppError::Forbidden(
-            "Этот приватный сервер скрыт из списка сессий".to_string(),
+            "Этот сервер скрыт из списка сессий".to_string(),
+        ));
+    }
+    if !state.hub.has_room(&query.scoped_key).await {
+        return Err(AppError::NotFound(
+            "Сервер уже закрыт или неактивен".to_string(),
         ));
     }
     Ok(Json(
@@ -830,14 +917,19 @@ pub async fn web_session_send_handler(
     Json(req): Json<WebChatSendRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let (_, room_id) = parse_scoped_key(&req.scoped_key)?;
-    if room_id.starts_with("dm:") {
+    if !(room_id.starts_with("inst:") || room_id.starts_with("world:")) {
         return Err(AppError::Forbidden(
-            "Отправка в чужие личные сообщения запрещена".to_string(),
+            "Отправка в чужие личные сообщения и закрытые каналы запрещена".to_string(),
         ));
     }
     if state.hub.is_room_hidden_on_site(&req.scoped_key).await {
         return Err(AppError::Forbidden(
-            "Этот приватный сервер скрыт из списка сессий".to_string(),
+            "Этот сервер скрыт из списка сессий".to_string(),
+        ));
+    }
+    if !state.hub.has_room(&req.scoped_key).await {
+        return Err(AppError::NotFound(
+            "Сервер уже закрыт или неактивен".to_string(),
         ));
     }
 
@@ -852,7 +944,7 @@ pub async fn web_session_send_handler(
                     .to_string(),
             )
         })?;
-    let author = get_linked_profile_for_web_send(&state.pool, &state.config, &web.account_id, pid)
+    let mut author = get_linked_profile_for_web_send(&state.pool, &state.config, &web.account_id, pid)
         .await?
         .ok_or_else(|| {
             AppError::Forbidden("Выбранный профиль не привязан к вашему кабинету".to_string())
@@ -870,6 +962,13 @@ pub async fn web_session_send_handler(
             "Выбранный профиль заблокирован: {reason}"
         )));
     }
+    if state.msg_limiter.check(&author.id).await.is_err() {
+        return Err(AppError::TooManyRequests(
+            "Вы отправляете сообщения слишком быстро".to_string(),
+        ));
+    }
+    author.badges.clear();
+    author.can_hide_server = false;
 
     let chat_msg = dispatch_web_chat_message(&state, &req.scoped_key, &req.text, author).await?;
     Ok(Json(serde_json::json!({
@@ -1054,19 +1153,21 @@ pub async fn web_events_sse(
                         let safe_evt: Option<AdminLiveEvent> = if is_web_authed {
                             match evt {
                                 AdminLiveEvent::RoomsChanged
-                                | AdminLiveEvent::PresenceChanged { .. }
-                                | AdminLiveEvent::UserChanged { .. } => Some(evt),
+                                | AdminLiveEvent::PresenceChanged { .. } => {
+                                    Some(AdminLiveEvent::RoomsChanged)
+                                }
                                 AdminLiveEvent::RoomAnnouncement { ref scoped_key, .. } => {
                                     let hidden = match scoped_key {
                                         Some(sk) => {
-                                            sk.contains("|dm:") || hub.is_room_hidden_on_site(sk).await
+                                            !(sk.contains("|inst:") || sk.contains("|world:"))
+                                                || hub.is_room_hidden_on_site(sk).await
                                         }
                                         None => false,
                                     };
                                     if hidden { None } else { Some(evt) }
                                 }
                                 AdminLiveEvent::RoomMessage { ref scoped_key, .. } => {
-                                    if scoped_key.contains("|dm:")
+                                    if !(scoped_key.contains("|inst:") || scoped_key.contains("|world:"))
                                         || hub.is_room_hidden_on_site(scoped_key).await
                                     {
                                         None
@@ -1133,5 +1234,187 @@ mod tests {
             base64url_nopad(&digest),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[test]
+    fn sanitize_next_path_blocks_open_redirects_and_allows_safe_paths() {
+        assert_eq!(sanitize_next_path(Some("/sessions")), "/sessions");
+        assert_eq!(sanitize_next_path(Some("/privacy")), "/privacy");
+        assert_eq!(
+            sanitize_next_path(Some("/cabinet?ticket=abc_123-XYZ")),
+            "/cabinet?ticket=abc_123-XYZ"
+        );
+        assert_eq!(sanitize_next_path(Some("/cabinet?tab=1")), "/cabinet");
+        assert_eq!(sanitize_next_path(Some("/cabinet?ticket=bad/path")), "/cabinet");
+        assert_eq!(sanitize_next_path(Some("//evil.com")), "/cabinet");
+        assert_eq!(sanitize_next_path(Some("/\\evil.com")), "/cabinet");
+        assert_eq!(sanitize_next_path(Some("https://evil.com")), "/cabinet");
+        assert_eq!(sanitize_next_path(Some("/admin")), "/cabinet");
+        assert_eq!(sanitize_next_path(None), "/cabinet");
+    }
+
+    #[tokio::test]
+    async fn not_found_fallback_returns_html_for_pages_and_json_for_api() {
+        use axum::body::to_bytes;
+
+        let page_resp = not_found_fallback("/does-not-exist".parse().unwrap()).await;
+        assert_eq!(page_resp.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            page_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let page_bytes = to_bytes(page_resp.into_body(), 1024 * 1024).await.unwrap();
+        let page_html = String::from_utf8(page_bytes.to_vec()).unwrap();
+        assert!(page_html.contains("404"));
+        assert!(page_html.contains("/error.css"));
+
+        let api_resp = not_found_fallback("/api/missing".parse().unwrap()).await;
+        assert_eq!(api_resp.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            api_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+
+        let ws_resp = not_found_fallback("/ws/other".parse().unwrap()).await;
+        assert_eq!(ws_resp.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn web_session_send_and_messages_enforce_scope_and_ram_only_game_history() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        let cfg = crate::config::AppConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            database_url: "sqlite::memory:".to_string(),
+            jwt_secret: "test-jwt-secret-key-at-least-32-bytes!".to_string(),
+            ip_hash_salt: "test-salt".to_string(),
+            admin_api_key: "admin-key-at-least-32-characters-long!".to_string(),
+            admin_allowed_ips: Vec::new(),
+            admin_usernames: vec!["kaip0v".to_string()],
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_days: 30,
+            allowed_build_codes: Vec::new(),
+            allow_opensource_build: true,
+            releases_dir: std::path::PathBuf::from("releases"),
+            public_base_url: "https://chatoverlay.online".to_string(),
+            google_client_id: None,
+            google_client_secret: None,
+            discord_app_id: Some("123456789012345678".to_string()),
+        };
+        let state = AppState::new(pool.clone(), cfg.clone());
+
+        let cab = crate::db::create_email_web_account(&pool, "sec-web@example.com", "pw", "SecCab")
+            .await
+            .unwrap();
+        let (uid1, _) = crate::db::admin_create_or_link_roblox_account(
+            &pool,
+            "99887766",
+            "SecRbx",
+            "SecDisplay",
+            Some(&cab.id),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let scoped_game = crate::state::scoped_room_key("ver1", "inst:123:evicted");
+        let scoped_dm = crate::state::scoped_room_key("ver1", "dm:u1:u2");
+        let author = crate::db::get_linked_profile_for_web_send(&pool, &cfg, &cab.id, &uid1)
+            .await
+            .unwrap()
+            .unwrap();
+        let game_msg = chatoverlay_shared::ChatMessage {
+            id: "gm-1".into(),
+            room_id: "inst:123:evicted".into(),
+            author: author.clone(),
+            text: "old server msg".into(),
+            kind: chatoverlay_shared::MessageKind::Normal,
+            created_at: chrono::Utc::now().timestamp_millis(),
+            from_web: false,
+        };
+        let dm_msg = chatoverlay_shared::ChatMessage {
+            id: "dm-1".into(),
+            room_id: "dm:u1:u2".into(),
+            author,
+            text: "saved dm msg".into(),
+            kind: chatoverlay_shared::MessageKind::Normal,
+            created_at: chrono::Utc::now().timestamp_millis(),
+            from_web: false,
+        };
+        crate::db::insert_chat_message(&pool, "ver1", &game_msg).await.unwrap();
+        crate::db::insert_chat_message(&pool, "ver1", &dm_msg).await.unwrap();
+
+        // Evicted game room must NOT reload messages from 7-day SQLite storage
+        let game_hist = crate::routes::admin_routes::build_session_messages_response(&state, scoped_game.clone())
+            .await
+            .unwrap();
+        assert!(game_hist.messages.is_empty());
+
+        // DM room keeps 7-day SQLite history fallback
+        let dm_hist = crate::routes::admin_routes::build_session_messages_response(&state, scoped_dm.clone())
+            .await
+            .unwrap();
+        assert_eq!(dm_hist.messages.len(), 1);
+
+        // Sending via web cabinet rejects DM / chan and inactive game rooms
+        let web = WebUser {
+            account_id: cab.id.clone(),
+            csrf: "csrf".into(),
+        };
+        let dm_err = web_session_send_handler(
+            State(state.clone()),
+            web.clone(),
+            Json(WebChatSendRequest {
+                scoped_key: scoped_dm,
+                text: "nope".into(),
+                profile_user_id: Some(uid1.clone()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(dm_err, AppError::Forbidden(_)));
+
+        let chan_err = web_session_send_handler(
+            State(state.clone()),
+            web.clone(),
+            Json(WebChatSendRequest {
+                scoped_key: crate::state::scoped_room_key("ver1", "chan:staff"),
+                text: "nope".into(),
+                profile_user_id: Some(uid1.clone()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(chan_err, AppError::Forbidden(_)));
+
+        let inactive_err = web_session_send_handler(
+            State(state.clone()),
+            web,
+            Json(WebChatSendRequest {
+                scoped_key: scoped_game,
+                text: "hello?".into(),
+                profile_user_id: Some(uid1),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(inactive_err, AppError::NotFound(_)));
+
+        // RPC config & place validation
+        let rpc_cfg = rpc_config_handler(State(state.clone())).await;
+        assert_eq!(rpc_cfg.0.discord_app_id.as_deref(), Some("123456789012345678"));
+        let bad_place = rpc_place_info_handler(State(state), Path("bad/place".to_string()))
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_place, AppError::BadRequest(_)));
     }
 }

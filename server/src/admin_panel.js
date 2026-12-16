@@ -649,6 +649,9 @@
       if (acc.has_google) {
         title.appendChild(mk('span', { className: 'tag tag-mint' }, 'Google'));
       }
+      if (acc.can_hide_server) {
+        title.appendChild(mk('span', { className: 'tag tag-mint' }, 'Скрытие серверов'));
+      }
       if (acc.pending_requests_count > 0) {
         title.appendChild(mk('span', { className: 'tag tag-amber' }, 'Заявки: ' + acc.pending_requests_count));
       }
@@ -757,6 +760,17 @@
       el('accEditDisplayName').value = acc.display_name || '';
     }
 
+    const hideBanner = el('accHideServerBanner');
+    const hideStatus = el('accHideServerStatus');
+    const hideBtn = el('btnToggleAccHideServer');
+    if (hideBanner && hideStatus && hideBtn) {
+      const granted = Boolean(acc.can_hide_server);
+      hideBanner.classList.toggle('is-verified', granted);
+      hideStatus.textContent = granted ? 'Статус: доступ выдан' : 'Статус: не выдан';
+      hideBtn.textContent = granted ? 'Забрать доступ' : 'Выдать доступ';
+      hideBtn.className = granted ? 'sm danger' : 'sm ok';
+    }
+
     const profs = acc.linked_profiles || [];
     el('accModalLinkedCount').textContent = String(profs.length);
     const profList = el('accModalProfilesList');
@@ -828,6 +842,24 @@
         row.appendChild(mk('span', { className: stCls }, stLabel));
         reqList.appendChild(row);
       }
+    }
+  }
+
+  async function toggleAccountHideServer(accountId, enabled) {
+    if (!accountId) return;
+    try {
+      await api('/api/admin/accounts/' + encodeURIComponent(accountId) + '/hide-server', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: Boolean(enabled) })
+      });
+      setStatus(enabled ? 'Доступ к скрытию серверов выдан' : 'Доступ к скрытию серверов забран');
+      await Promise.all([
+        loadAccountsPage(accountsPage),
+        refreshAccountModalIfOpen(true),
+        refreshModalIfOpen(true)
+      ]);
+    } catch (e) {
+      setStatus('Ошибка: ' + e.message, true);
     }
   }
 
@@ -1607,9 +1639,19 @@
         cabBox.appendChild(mk('div', { className: 'muted' }, 'Не привязан к веб-кабинету (почте)'));
       } else {
         const wc = d.web_cabinet;
-        const headRow = mk('div', { className: 'dev-row' });
-        headRow.appendChild(mk('strong', null, wc.email || 'Без email'));
-        headRow.appendChild(mk('span', { className: 'muted' }, ' • Кабинет: ' + wc.display_name + (wc.has_google ? ' (Google)' : '')));
+        const headRow = mk('div', { className: 'dev-row row between' });
+        const headLeft = mk('div');
+        headLeft.appendChild(mk('strong', null, wc.email || 'Без email'));
+        headLeft.appendChild(mk('span', { className: 'muted' }, ' • Кабинет: ' + wc.display_name + (wc.has_google ? ' (Google)' : '')));
+        headRow.appendChild(headLeft);
+
+        const hideWrap = mk('div', { className: 'row' });
+        const granted = Boolean(wc.can_hide_server);
+        hideWrap.appendChild(mk('span', { className: granted ? 'tag tag-mint' : 'tag' }, granted ? 'Скрытие серверов: выдан' : 'Скрытие серверов: нет'));
+        const toggleBtn = mk('button', { className: granted ? 'sm danger' : 'sm ok', type: 'button' }, granted ? 'Забрать доступ' : 'Выдать доступ');
+        toggleBtn.addEventListener('click', () => toggleAccountHideServer(wc.account_id, !granted));
+        hideWrap.appendChild(toggleBtn);
+        headRow.appendChild(hideWrap);
         cabBox.appendChild(headRow);
 
         const profs = wc.linked_profiles || [];
@@ -1998,6 +2040,13 @@
 
   el('btnCloseAccountModal').addEventListener('click', closeAccountModal);
   el('btnSaveAccount').addEventListener('click', saveAccountDisplayName);
+  if (el('btnToggleAccHideServer')) {
+    el('btnToggleAccHideServer').addEventListener('click', () => {
+      if (!currentAccountDetail) return;
+      const acc = currentAccountDetail.account;
+      toggleAccountHideServer(acc.id, !acc.can_hide_server);
+    });
+  }
   if (el('btnAccLinkProfile')) el('btnAccLinkProfile').addEventListener('click', adminLinkAccountProfile);
   if (el('accLinkExistingSelect')) {
     el('accLinkExistingSelect').addEventListener('change', () => {

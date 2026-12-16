@@ -21,6 +21,16 @@ pub fn embedded_update_pubkey() -> [u8; 32] {
     build_secrets::embedded_update_pubkey()
 }
 
+pub fn embedded_discord_app_id() -> Option<String> {
+    let raw = build_secrets::embedded_discord_app_id();
+    let trimmed = raw.trim();
+    if (17..=22).contains(&trimmed.len()) && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -41,6 +51,11 @@ pub struct AppConfig {
     pub show_typing_indicator: bool,
     /// Launch ChatOverlay automatically with Windows (disabled by default).
     pub autostart_windows: bool,
+    /// Enable Discord Rich Presence via local Discord IPC / arRPC bridge (disabled by default, toggled in tray).
+    pub discord_rpc_enabled: bool,
+    /// Optional Discord Application ID override for Rich Presence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discord_app_id: Option<String>,
     /// Message text size multiplier inside chat feeds (0.75..=1.35, default 1.0).
     pub chat_font_scale: f32,
     /// 0.0 = Auto-scale based on game window height; 0.70..=1.40 = manual UI scale.
@@ -60,6 +75,8 @@ impl Default for AppConfig {
             show_username: false,
             show_typing_indicator: false,
             autostart_windows: false,
+            discord_rpc_enabled: false,
+            discord_app_id: None,
             chat_font_scale: 1.0,
             ui_scale: 0.0,
         }

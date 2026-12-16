@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Страница не найдена — ChatOverlay</title>
+  <link rel="icon" href="/favicon.ico?v=0.1.8-app" sizes="any" />
+  <link rel="icon" href="/logo.svg?v=0.1.8-app" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=0.1.8-app" />
+  <link rel="stylesheet" href="/web-common.css" />
+  <link rel="stylesheet" href="/error.css" />
+</head>
+<body>
+  <div class="page-stage error-stage">
+    <div class="hero-grid-bg" aria-hidden="true"></div>
+    <div class="page-glow-left" aria-hidden="true"></div>
+    <div class="page-glow-right" aria-hidden="true"></div>
+
+    <main class="error-center">
+      <section class="surface-card error-card" aria-live="polite">
+        <a href="/" class="brand error-brand" aria-label="На главную ChatOverlay">
+          <img src="/logo.svg?v=0.1.8-app" class="brand-logo" alt="ChatOverlay" width="32" height="32" />
+          <span class="brand-name">ChatOverlay</span>
+        </a>
+
+        <div class="error-code-wrap">
+          <span id="errorCodeText" class="error-code tabular">404</span>
+          <span id="errorBadge" class="tag tag-mint">Не найдено</span>
+        </div>
+
+        <h1 id="errorTitle" class="error-title">Страница не найдена</h1>
+        <p id="errorDesc" class="error-desc">Вы перешли на несуществующий адрес — ссылка устарела, перемещена или была набрана с опечаткой. Проверьте адрес или вернитесь на главную.</p>
+
+        <div class="error-actions">
+          <a id="errorPrimaryBtn" href="/" class="btn-primary-lit">На главную</a>
+          <a href="/sessions" class="btn-glass">Активные сессии</a>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/error.js"></script>
+</body>
+</html>

@@ -2,6 +2,7 @@
 
 mod blur;
 mod config;
+mod discord_rpc;
 mod emoji;
 mod game_adapter;
 mod hwid;

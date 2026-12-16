@@ -7,6 +7,7 @@ use crate::game_adapter::GameLogAdapter;
 use crate::hwid::compute_hwid_hash;
 use crate::logger::export_log_for_viewing;
 use crate::net::{NetCommand, NetEvent, NetHandle};
+use crate::discord_rpc::{DiscordRpcHandle, RpcSnapshot};
 use crate::tray::{TrayAction, TrayHandle};
 use crate::updater::{CURRENT_VERSION, GITHUB_RELEASES_URL};
 use crate::win32::{OverlayWin32, TargetWindowState};
@@ -182,6 +183,7 @@ pub struct ChatOverlayApp {
     config: AppConfig,
     win32: OverlayWin32,
     tray: TrayHandle,
+    discord_rpc: DiscordRpcHandle,
     game_logs: GameLogAdapter,
     net: NetHandle,
     device_key: String,
@@ -367,10 +369,16 @@ impl ChatOverlayApp {
             config.target_process_name.clone(),
             config.only_when_game_active,
         );
-        let tray = TrayHandle::spawn(cc.egui_ctx.clone(), win32.own_hwnd_shared.clone());
+        let tray = TrayHandle::spawn(
+            cc.egui_ctx.clone(),
+            win32.own_hwnd_shared.clone(),
+            config.discord_rpc_enabled,
+        );
 
         let effective_api = config.effective_api_base();
         let effective_ws = config.effective_ws_url();
+        let discord_rpc =
+            DiscordRpcHandle::spawn(effective_api.clone(), config.discord_app_id.clone());
         let net = NetHandle::spawn(
             effective_api.clone(),
             effective_ws,
@@ -427,6 +435,7 @@ impl ChatOverlayApp {
             config,
             win32,
             tray,
+            discord_rpc,
             game_logs,
             net,
             device_key,
@@ -691,12 +700,10 @@ impl ChatOverlayApp {
             self.report_draft = None;
             self.context_menu = None;
             if let Some(new_room) = detected_room {
-                let is_private = self.game_logs.state.is_private_or_teleported;
-                self.active_room_site_visible = !is_private;
-                tracing::info!(room_id = %new_room, is_private, "Subscribing to detected room");
+                self.active_room_site_visible = true;
+                tracing::info!(room_id = %new_room, "Subscribing to detected room");
                 self.net.send(NetCommand::SubscribeRoom {
                     room_id: new_room.clone(),
-                    is_private,
                 });
                 self.active_room_id = Some(new_room);
             } else {
@@ -809,7 +816,6 @@ impl ChatOverlayApp {
             });
             self.net.send(NetCommand::SubscribeRoom {
                 room_id: rid.clone(),
-                is_private: false,
             });
         }
         self.chat_collapsed = false;
@@ -890,7 +896,6 @@ impl ChatOverlayApp {
             });
             self.net.send(NetCommand::SubscribeRoom {
                 room_id: saved.room_id,
-                is_private: false,
             });
         }
         if let Some(active_dm) = cached.active_dm_room_id {
@@ -1071,6 +1076,7 @@ impl ChatOverlayApp {
                         author.custom_nick = user.custom_nick.clone();
                         author.custom_suffix = user.custom_suffix.clone();
                         author.custom_suffix_color = user.custom_suffix_color.clone();
+                        author.can_hide_server = user.can_hide_server;
                     };
                     for m in &mut self.messages {
                         if m.author.id == user.id {
@@ -1134,7 +1140,6 @@ impl ChatOverlayApp {
                         });
                         self.net.send(NetCommand::SubscribeRoom {
                             room_id: room_id.clone(),
-                            is_private: false,
                         });
                         if !is_active {
                             notify = true;
@@ -1360,6 +1365,27 @@ impl ChatOverlayApp {
                     self.modal = ModalPanel::Settings;
                     self.win32.focus_overlay();
                 }
+                TrayAction::ToggleDiscordRpc(enabled) => {
+                    self.config.discord_rpc_enabled = enabled;
+                    self.config.save();
+                    self.tray.set_discord_rpc_enabled(enabled);
+                    let (label, color) = if enabled {
+                        (
+                            "Discord Rich Presence включён",
+                            Color32::from_rgb(0x4E, 0xCC, 0xA3),
+                        )
+                    } else {
+                        (
+                            "Discord Rich Presence выключен",
+                            Color32::from_rgb(0x94, 0xA3, 0xB8),
+                        )
+                    };
+                    self.toast = Some((
+                        label.to_string(),
+                        color,
+                        Instant::now() + Duration::from_secs(3),
+                    ));
+                }
             }
         }
     }
@@ -1496,6 +1522,7 @@ impl ChatOverlayApp {
                     custom_suffix_color: None,
                     verified_note: None,
                     web_linked: false,
+                    can_hide_server: false,
                 };
                 self.current_user = Some(seed_user.clone());
                 self.messages.push_back(ChatMessage {
@@ -1529,6 +1556,7 @@ impl ChatOverlayApp {
                         custom_suffix_color: None,
                         verified_note: None,
                         web_linked: false,
+                        can_hide_server: false,
                     },
                     text: "*достаёт ключи от Bayro и заводит двигатель*".into(),
                     kind: MessageKind::RpAction,
@@ -1557,6 +1585,7 @@ impl ChatOverlayApp {
                         custom_suffix_color: None,
                         verified_note: None,
                         web_linked: false,
+                        can_hide_server: false,
                     },
                     text: "// @Tester1 всё ровно работает".into(),
                     kind: MessageKind::Ooc,
@@ -1629,6 +1658,7 @@ impl ChatOverlayApp {
                 custom_suffix_color: None,
                 verified_note: None,
                 web_linked: false,
+                can_hide_server: false,
             });
             self.messages.push_back(ChatMessage {
                 id: "e2e-1".into(),
@@ -1661,6 +1691,7 @@ impl ChatOverlayApp {
                     custom_suffix_color: None,
                     verified_note: None,
                     web_linked: false,
+                    can_hide_server: false,
                 },
                 text: "*достаёт ключи от Bayro и заводит двигатель*".into(),
                 kind: MessageKind::RpAction,
@@ -1689,6 +1720,7 @@ impl ChatOverlayApp {
                     custom_suffix_color: None,
                     verified_note: None,
                     web_linked: false,
+                    can_hide_server: false,
                 },
                 text: "// @Tester1 всё ровно работает".into(),
                 kind: MessageKind::Ooc,
@@ -1795,6 +1827,7 @@ impl ChatOverlayApp {
                         custom_suffix_color: None,
                         verified_note: None,
                         web_linked: false,
+                        can_hide_server: false,
                     });
                     self.messages.push_back(ChatMessage {
                         id: format!("e2e-extra-{idx}"),
@@ -1857,6 +1890,7 @@ impl ChatOverlayApp {
 
         if self.pending_relaunch_close {
             self.pending_relaunch_close = false;
+            self.discord_rpc.shutdown();
             self.tray.cleanup_now();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -1880,6 +1914,20 @@ impl ChatOverlayApp {
         let target = self
             .win32
             .query_target_window(&self.config.target_process_name);
+        let in_inst_room = self
+            .active_room_id
+            .as_deref()
+            .map(|r| r.starts_with("inst:"))
+            .unwrap_or(false);
+        self.discord_rpc.update_state(RpcSnapshot {
+            enabled: self.config.discord_rpc_enabled,
+            roblox_running: target.running_and_visible
+                || (in_inst_room && self.game_logs.state.place_id.is_some()),
+            place_id: self.game_logs.state.place_id.clone(),
+            job_id: self.game_logs.state.job_id.clone(),
+            room_site_visible: self.active_room_site_visible,
+            room_online_count: self.room_online_count,
+        });
         let should_show = if self.config.only_when_game_active {
             target.running_and_visible && target.foreground
         } else {
@@ -4462,8 +4510,60 @@ impl ChatOverlayApp {
                 });
                 ui.add_space(4.0 * scale);
 
-                // ── Предпросмотр профиля (вверху, без лишнего текста, borderless) ──
+                // ── Скрытие текущего сервера (первый пункт настроек, при выданном доступе) ──
                 let card_bg = Color32::from_rgba_unmultiplied(0, 0, 0, 115);
+                let can_hide_server = self
+                    .current_user
+                    .as_ref()
+                    .map(|u| u.can_hide_server)
+                    .unwrap_or(false);
+                if can_hide_server {
+                    let active_inst_room = self
+                        .active_room_id
+                        .clone()
+                        .filter(|r| r.starts_with("inst:"));
+                    egui::Frame::new()
+                        .fill(card_bg)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let mut hide_on_site = !self.active_room_site_visible;
+                                let changed = ui
+                                    .add_enabled(
+                                        active_inst_room.is_some(),
+                                        egui::Checkbox::new(
+                                            &mut hide_on_site,
+                                            RichText::new("Скрыть нынешний сервер")
+                                                .font(semibold_font(12.0 * scale))
+                                                .color(Color32::WHITE),
+                                        ),
+                                    )
+                                    .changed();
+                                if changed {
+                                    if let Some(active_room) = active_inst_room {
+                                        self.active_room_site_visible = !hide_on_site;
+                                        self.net.send(NetCommand::SetRoomVisibility {
+                                            room_id: active_room,
+                                            visible_on_site: !hide_on_site,
+                                        });
+                                    }
+                                } else if active_inst_room.is_none() {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new("зайдите на сервер")
+                                                .size(10.5 * scale)
+                                                .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
+                                        );
+                                    });
+                                }
+                            });
+                        });
+                    ui.add_space(6.0 * scale);
+                }
+
+                // ── Предпросмотр профиля (вверху, без лишнего текста, borderless) ──
                 let time_sec = ctx.input(|i| i.time);
                 {
                     let nick = self
@@ -4713,38 +4813,6 @@ impl ChatOverlayApp {
                                         }
                                     });
                                 });
-                                if let Some(active_room) = self
-                                    .active_room_id
-                                    .clone()
-                                    .filter(|r| r.starts_with("inst:"))
-                                {
-                                    ui.add_space(4.0 * scale);
-                                    ui.horizontal(|ui| {
-                                        let mut show_on_site = self.active_room_site_visible;
-                                        if ui
-                                            .checkbox(
-                                                &mut show_on_site,
-                                                RichText::new("Отображать этот сервер на сайте")
-                                                    .size(11.5 * scale)
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .changed()
-                                        {
-                                            self.active_room_site_visible = show_on_site;
-                                            self.net.send(NetCommand::SetRoomVisibility {
-                                                room_id: active_room,
-                                                visible_on_site: show_on_site,
-                                            });
-                                        }
-                                        if self.game_logs.state.is_private_or_teleported {
-                                            ui.label(
-                                                RichText::new("(телепорт-сервер)")
-                                                    .size(10.5 * scale)
-                                                    .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
-                                            );
-                                        }
-                                    });
-                                }
                             });
                     }
                 }
@@ -6425,19 +6493,56 @@ fn suggest_mention_members(
     ranked.into_iter().take(limit).map(|(_, _, u)| u).collect()
 }
 
+fn is_safe_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\')
+}
+
 fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    if !is_safe_external_url(trimmed) {
+        tracing::warn!(url = %trimmed, "Blocked unsafe external URL launch");
+        return;
+    }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::PCWSTR;
+
+        let wide_url: Vec<u16> = OsStr::new(trimmed)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            ShellExecuteW(
+                None,
+                windows::core::w!("open"),
+                PCWSTR(wide_url.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
     }
 }
 
@@ -7193,6 +7298,7 @@ mod tests {
             custom_suffix_color: None,
             verified_note: None,
             web_linked: false,
+            can_hide_server: false,
         };
         // Custom nick overrides both DisplayName and Username
         assert_eq!(effective_user_nick(&u, false), "OverrideNick");
@@ -7224,6 +7330,7 @@ mod tests {
             custom_suffix_color: None,
             verified_note: None,
             web_linked: false,
+            can_hide_server: false,
         }
     }
 
@@ -7237,6 +7344,7 @@ mod tests {
             config: cfg,
             win32: OverlayWin32::mock(),
             tray: TrayHandle::mock(),
+            discord_rpc: DiscordRpcHandle::mock(),
             game_logs: GameLogAdapter::mock(),
             net,
             device_key: "test-device".into(),
@@ -7558,6 +7666,7 @@ mod tests {
             custom_suffix_color: None,
             verified_note: None,
             web_linked: false,
+            can_hide_server: false,
         };
         let expanded = app.emoji.replace_shortcodes_in_text(target_author.custom_prefix.as_deref().unwrap());
         assert_eq!(expanded, "🐱");
@@ -7673,6 +7782,7 @@ mod tests {
             custom_suffix_color: None,
             verified_note: None,
             web_linked: false,
+            can_hide_server: false,
         };
         app.messages.push_back(ChatMessage {
             id: "m_bob".into(),
@@ -7839,6 +7949,7 @@ mod tests {
             custom_suffix_color: None,
             verified_note: None,
             web_linked: false,
+            can_hide_server: false,
         };
         let _ = evt_tx.send(NetEvent::RoomMembersInfo {
             room_id: "inst:1:1".into(),
@@ -7886,6 +7997,7 @@ mod tests {
                 custom_suffix_color: Some("#FFD166".into()),
                 verified_note: None,
                 web_linked: false,
+                can_hide_server: false,
             },
             text: "Test message".into(),
             kind: MessageKind::Normal,
@@ -8111,5 +8223,37 @@ mod tests {
         }
         step_frames(&ctx, &mut app, &mut t, 2, vec![]);
         assert!(app.current_user.as_ref().unwrap().web_linked);
+    }
+
+    #[test]
+    fn hide_server_toggle_in_settings_and_safe_external_url() {
+        assert!(is_safe_external_url("https://chatoverlay.online/cabinet?tab=1"));
+        assert!(is_safe_external_url("http://127.0.0.1:8080/test"));
+        assert!(!is_safe_external_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("https://example.com & calc.exe"));
+        assert!(!is_safe_external_url("https://"));
+
+        let ctx = egui::Context::default();
+        let (mut app, mut cmd_rx) = make_test_app(&ctx);
+        if let Some(ref mut cur) = app.current_user {
+            cur.verified = false;
+            cur.can_hide_server = true;
+        }
+        app.active_room_id = Some("inst:891852901:job1".into());
+        app.active_room_site_visible = true;
+        app.modal = ModalPanel::Settings;
+        app.bg_fade = 1.0;
+        let mut t = 1.0_f64;
+
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+        assert!(app.current_user.as_ref().unwrap().can_hide_server);
+        assert!(!app.current_user.as_ref().unwrap().verified);
+
+        // Emulate RoomVisibility server push keeping server hidden even if someone else joins
+        app.active_room_site_visible = false;
+        step_frames(&ctx, &mut app, &mut t, 1, vec![]);
+        assert!(!app.active_room_site_visible);
+        while cmd_rx.try_recv().is_ok() {}
     }
 }

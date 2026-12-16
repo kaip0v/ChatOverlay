@@ -1,0 +1,1 @@
+ALTER TABLE web_accounts ADD COLUMN can_hide_server INTEGER NOT NULL DEFAULT 0;

@@ -10,11 +10,9 @@ pub struct GameSessionState {
     pub game_user_id: Option<String>,
     pub game_username: Option<String>,
     pub game_display_name: Option<String>,
-    pub is_private_or_teleported: bool,
     active_network_clients: u32,
     seen_network_client_lifecycle: bool,
     teleported_pending_cleanup: bool,
-    pending_teleport: bool,
     last_join_uptime_ms: Option<i64>,
 }
 
@@ -327,19 +325,7 @@ fn clear_active_room(state: &mut GameSessionState) -> bool {
     let was_active = state.place_id.is_some() || state.job_id.is_some();
     state.place_id = None;
     state.job_id = None;
-    state.is_private_or_teleported = false;
-    state.pending_teleport = false;
     was_active
-}
-
-/// Place IDs where in-game teleports (e.g. custom/hosted servers) should auto-hide the room
-/// from the public website session list. Add additional Place IDs manually as needed.
-pub const TELEPORT_HIDE_PLACE_IDS: &[&str] = &[
-    "891852901", // Greenville
-];
-
-pub fn is_teleport_hide_place(place_id: &str) -> bool {
-    TELEPORT_HIDE_PLACE_IDS.contains(&place_id.trim())
 }
 
 /// Parses standard Roblox client log entries for PlaceId, JobId, UserId, and disconnect events.
@@ -350,18 +336,8 @@ pub fn parse_log_line(line: &str, state: &mut GameSessionState) -> bool {
         state.seen_network_client_lifecycle = true;
         state.active_network_clients = state.active_network_clients.saturating_add(1);
     }
-    if line.contains("launchUGCGameInternal") {
-        state.pending_teleport = false;
-    }
     if line.contains("SessionTransitionFSM] Teleported.") {
         state.teleported_pending_cleanup = true;
-        state.pending_teleport = true;
-    }
-    if line.contains("UgcExperienceController: doTeleport:")
-        || line.contains("\"IsTeleport\":true")
-        || line.contains("\"IsTeleport\"%3atrue")
-    {
-        state.pending_teleport = true;
     }
 
     // Example: "! Joining game '12345678-1234-1234-1234-1234567890ab' place 123456789 at 1.2.3.4"
@@ -378,19 +354,10 @@ pub fn parse_log_line(line: &str, state: &mut GameSessionState) -> bool {
                         .collect::<String>()
                 })
                 .filter(|p| !p.is_empty());
-            let effective_place = parsed_place
-                .as_deref()
-                .or(state.place_id.as_deref())
-                .unwrap_or("");
 
             if !job.is_empty() && state.job_id.as_deref() != Some(job) {
                 state.job_id = Some(job.to_string());
-                state.is_private_or_teleported =
-                    state.pending_teleport && is_teleport_hide_place(effective_place);
-                state.pending_teleport = false;
                 changed = true;
-            } else if !job.is_empty() {
-                state.pending_teleport = false;
             }
             if let Some(place) = parsed_place {
                 if state.place_id.as_deref() != Some(&place) {
@@ -622,35 +589,16 @@ mod tests {
     }
 
     #[test]
-    fn detects_teleported_custom_servers_without_false_positive_on_creator_warning() {
+    fn teleport_cleanup_disconnect_preserves_joined_room() {
         let mut st = GameSessionState::default();
         parse_log_line("2026-12-14T19:03:05Z [FLog::SingleSurfaceApp] launchUGCGameInternal", &mut st);
         parse_log_line("2026-12-14T19:03:06Z [FLog::Output] ! Joining game 'public-job' place 891852901 at 10.30.3.76", &mut st);
-        assert!(!st.is_private_or_teleported);
+        assert_eq!(st.job_id.as_deref(), Some("public-job"));
 
-        // Private server metadata / warnings on public servers must NOT flag room as private
-        parse_log_line("Warning [FLog::CreatorWarning] Warning: PrivateServerId cannot be checked on the client, please check on the server.", &mut st);
-        parse_log_line("https://games.roblox.com/v1/games/891852901/privateServerLinkCode=&ReservedServerAccessCode=null&VipServerId=0", &mut st);
-        parse_log_line("2026-12-14T19:05:06Z [FLog::Output] ! Joining game 'public-job-after-meta' place 891852901 at 10.30.3.76", &mut st);
-        assert!(!st.is_private_or_teleported);
-
-        // Teleport / custom server hop from inside whitelisted Greenville -> marks new room as hidden
-        parse_log_line("2026-12-14T19:18:44Z [FLog::UgcExperienceController] UgcExperienceController: doTeleport: joinScriptUrl https://assetgame.roblox.com/Game/Join.ashx?ticket={\"GameId\":\"7e2e5b3f\",\"IsTeleport\":true,\"JoinTypeId\":4}", &mut st);
+        // Teleport followed by old Client:Disconnect must keep the new room active
         parse_log_line("2026-12-14T19:18:44Z [FLog::SessionTransitionFSM] Teleported.", &mut st);
         parse_log_line("2026-12-14T19:18:44Z [FLog::Output] ! Joining game '7e2e5b3f-346e-43e0-b2d0-0ddcedd340cf' place 891852901 at 3.127.135.17", &mut st);
-        assert!(st.is_private_or_teleported);
-
-        // Non-whitelisted places do NOT auto-hide on teleports
-        parse_log_line("2026-12-14T19:19:00Z [FLog::SingleSurfaceApp] leaveUGCGameInternal", &mut st);
-        parse_log_line("2026-12-14T19:19:05Z [FLog::UgcExperienceController] UgcExperienceController: doTeleport: https://example", &mut st);
-        parse_log_line("2026-12-14T19:19:06Z [FLog::Output] ! Joining game 'other-place-job' place 999999999 at 10.30.3.76", &mut st);
-        assert!(!st.is_private_or_teleported);
-
-        // Leaving resets back to false on next normal app launch
-        parse_log_line("2026-12-14T19:20:00Z [FLog::SingleSurfaceApp] leaveUGCGameInternal", &mut st);
-        assert!(!st.is_private_or_teleported);
-        parse_log_line("2026-12-14T19:20:05Z [FLog::SingleSurfaceApp] launchUGCGameInternal", &mut st);
-        parse_log_line("2026-12-14T19:20:06Z [FLog::Output] ! Joining game 'public-job-2' place 891852901 at 10.30.3.76", &mut st);
-        assert!(!st.is_private_or_teleported);
+        parse_log_line("2026-12-14T19:18:45Z [FLog::Network] Client:Disconnect", &mut st);
+        assert_eq!(st.job_id.as_deref(), Some("7e2e5b3f-346e-43e0-b2d0-0ddcedd340cf"));
     }
 }

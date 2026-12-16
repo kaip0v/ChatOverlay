@@ -63,6 +63,8 @@ pub struct UserSummary {
     pub custom_suffix_color: Option<String>,
     #[serde(default)]
     pub web_linked: bool,
+    #[serde(default)]
+    pub can_hide_server: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,8 +115,6 @@ pub enum ClientPacket {
     },
     SubscribeRoom {
         room_id: String,
-        #[serde(default)]
-        is_private: bool,
     },
     SetRoomVisibility {
         room_id: String,
@@ -475,6 +475,8 @@ pub struct AdminWebCabinetInfo {
     pub email: Option<String>,
     pub display_name: String,
     pub has_google: bool,
+    #[serde(default)]
+    pub can_hide_server: bool,
     pub linked_profiles: Vec<AdminWebCabinetProfile>,
 }
 
@@ -520,10 +522,17 @@ pub struct AdminWebAccountItem {
     pub display_name: String,
     pub has_google: bool,
     pub has_password: bool,
+    #[serde(default)]
+    pub can_hide_server: bool,
     pub created_at: i64,
     pub last_login_at: i64,
     pub pending_requests_count: i64,
     pub linked_profiles: Vec<AdminWebAccountLinkedProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminSetHideServerRequest {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -772,6 +781,7 @@ mod tests {
                     custom_suffix_color: None,
                     verified_note: Some("Owner".to_string()),
                     web_linked: true,
+                    can_hide_server: false,
                 },
                 text: "Hello world".to_string(),
                 kind: MessageKind::Normal,
@@ -812,6 +822,7 @@ mod tests {
             custom_suffix_color: None,
             verified_note: None,
             web_linked: false,
+            can_hide_server: false,
         };
         for pkt in [
             ServerPacket::RoomMembers {
@@ -878,6 +889,7 @@ mod tests {
             custom_suffix_color: None,
             verified_note: None,
             web_linked: false,
+            can_hide_server: false,
         };
         let msg = ChatMessage {
             id: "m-web".to_string(),
@@ -899,15 +911,16 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_room_is_private_is_backwards_compatible() {
+    fn subscribe_room_ignores_legacy_is_private_field() {
         #[derive(Serialize, Deserialize)]
         #[serde(tag = "op", content = "d", rename_all = "SCREAMING_SNAKE_CASE")]
         enum LegacyClientPacket {
-            SubscribeRoom { room_id: String },
+            SubscribeRoom { room_id: String, is_private: bool },
         }
 
         let old_bytes = rmp_serde::to_vec_named(&LegacyClientPacket::SubscribeRoom {
             room_id: "inst:100:abc".to_string(),
+            is_private: true,
         })
         .unwrap();
         let decoded = decode_client_packet(&old_bytes).unwrap();
@@ -915,7 +928,6 @@ mod tests {
             decoded,
             ClientPacket::SubscribeRoom {
                 room_id: "inst:100:abc".to_string(),
-                is_private: false,
             }
         );
 

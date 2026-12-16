@@ -168,18 +168,20 @@ pub async fn fetch_user_summary_with_admin(
     } else {
         None
     };
-    let web_linked = sqlx::query(
+    let web_row = sqlx::query(
         r#"
-        SELECT 1 FROM web_account_links
-        WHERE user_id = ?1 OR (?2 IS NOT NULL AND roblox_user_id = ?2)
-        LIMIT 1
+        SELECT COALESCE(MAX(wa.can_hide_server), 0) AS can_hide, COUNT(*) AS cnt
+        FROM web_account_links wal
+        JOIN web_accounts wa ON wa.id = wal.web_account_id
+        WHERE wal.user_id = ?1 OR (?2 IS NOT NULL AND wal.roblox_user_id = ?2)
         "#,
     )
     .bind(&uid)
     .bind(effective_ext_id.as_deref())
-    .fetch_optional(pool)
-    .await?
-    .is_some();
+    .fetch_one(pool)
+    .await?;
+    let web_linked = web_row.try_get::<i64, _>("cnt").unwrap_or(0) > 0;
+    let can_hide_server = web_row.try_get::<i64, _>("can_hide").unwrap_or(0) != 0;
     let badges = fetch_user_badges_by_ext_id(pool, effective_ext_id.as_deref()).await?;
 
     let active_badge = match raw_active_badge.as_deref() {
@@ -208,6 +210,7 @@ pub async fn fetch_user_summary_with_admin(
             custom_suffix_color: row.try_get("custom_suffix_color")?,
             verified_note,
             web_linked,
+            can_hide_server,
         },
         is_admin,
     )))
@@ -241,6 +244,7 @@ pub async fn fetch_public_user_summaries(
         }
         if let Some(mut summary) = fetch_user_summary(pool, config, uid, channel_server_id).await? {
             summary.badges.clear();
+            summary.can_hide_server = false;
             out.push(summary);
         }
     }
@@ -1415,6 +1419,7 @@ fn fallback_user_summary(user_id: &str, username: &str, display_name: &str, ext_
         custom_suffix_color: None,
         verified_note: None,
         web_linked: false,
+        can_hide_server: false,
     }
 }
 
@@ -1626,6 +1631,7 @@ pub async fn fetch_web_admin_sender(
         custom_suffix_color: None,
         verified_note: None,
         web_linked: false,
+        can_hide_server: false,
     })
 }
 
@@ -3346,7 +3352,7 @@ pub async fn fetch_user_detail(
     let web_cabinet = {
         let link_acc = sqlx::query(
             r#"
-            SELECT wa.id, wa.email, wa.display_name, wa.google_sub
+            SELECT wa.id, wa.email, wa.display_name, wa.google_sub, wa.can_hide_server
             FROM web_account_links wal
             JOIN web_accounts wa ON wa.id = wal.web_account_id
             WHERE wal.user_id = ?1 OR (?2 IS NOT NULL AND wal.roblox_user_id = ?2)
@@ -3363,6 +3369,7 @@ pub async fn fetch_user_detail(
             let email: Option<String> = wa_row.try_get("email")?;
             let display_name: String = wa_row.try_get("display_name")?;
             let google_sub: Option<String> = wa_row.try_get("google_sub")?;
+            let can_hide_server: i64 = wa_row.try_get("can_hide_server").unwrap_or(0);
             let prof_rows = sqlx::query(
                 r#"
                 SELECT user_id, roblox_user_id, roblox_username, roblox_display_name, link_method, linked_at
@@ -3390,6 +3397,7 @@ pub async fn fetch_user_detail(
                 email,
                 display_name,
                 has_google: google_sub.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                can_hide_server: can_hide_server != 0,
                 linked_profiles,
             })
         } else {
@@ -3519,6 +3527,7 @@ pub struct WebAccountRow {
     pub email: Option<String>,
     pub has_google: bool,
     pub has_password: bool,
+    pub can_hide_server: bool,
     pub display_name: String,
     pub created_at: i64,
     pub last_login_at: i64,
@@ -3561,7 +3570,7 @@ pub async fn get_web_account_by_id(
 ) -> Result<Option<WebAccountRow>, AppError> {
     let row = sqlx::query(
         r#"
-        SELECT id, email, google_sub, password_hash, display_name, created_at, last_login_at
+        SELECT id, email, google_sub, password_hash, can_hide_server, display_name, created_at, last_login_at
         FROM web_accounts
         WHERE id = ?1
         LIMIT 1
@@ -3576,11 +3585,13 @@ pub async fn get_web_account_by_id(
     };
     let google_sub: Option<String> = r.try_get("google_sub")?;
     let pw_hash: Option<String> = r.try_get("password_hash")?;
+    let can_hide: i64 = r.try_get("can_hide_server").unwrap_or(0);
     Ok(Some(WebAccountRow {
         id: r.try_get("id")?,
         email: r.try_get("email")?,
         has_google: google_sub.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
         has_password: pw_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        can_hide_server: can_hide != 0,
         display_name: r.try_get("display_name")?,
         created_at: r.try_get("created_at")?,
         last_login_at: r.try_get("last_login_at")?,
@@ -3625,6 +3636,7 @@ pub async fn create_email_web_account(
         email: Some(email.to_string()),
         has_google: false,
         has_password: true,
+        can_hide_server: false,
         display_name: display_name.to_string(),
         created_at: now_ms,
         last_login_at: now_ms,
@@ -3638,7 +3650,7 @@ pub async fn authenticate_email_web_account(
 ) -> Result<Option<(WebAccountRow, String)>, AppError> {
     let row = sqlx::query(
         r#"
-        SELECT id, email, google_sub, password_hash, display_name, created_at, last_login_at
+        SELECT id, email, google_sub, password_hash, can_hide_server, display_name, created_at, last_login_at
         FROM web_accounts
         WHERE LOWER(email) = LOWER(?1)
         LIMIT 1
@@ -3658,6 +3670,7 @@ pub async fn authenticate_email_web_account(
         ));
     };
     let google_sub: Option<String> = r.try_get("google_sub")?;
+    let can_hide: i64 = r.try_get("can_hide_server").unwrap_or(0);
     let id: String = r.try_get("id")?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let _ = sqlx::query("UPDATE web_accounts SET last_login_at = ?2 WHERE id = ?1")
@@ -3672,6 +3685,7 @@ pub async fn authenticate_email_web_account(
             email: r.try_get("email")?,
             has_google: google_sub.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
             has_password: true,
+            can_hide_server: can_hide != 0,
             display_name: r.try_get("display_name")?,
             created_at: r.try_get("created_at")?,
             last_login_at: now_ms,
@@ -3688,7 +3702,7 @@ pub async fn upsert_google_web_account(
 ) -> Result<WebAccountRow, AppError> {
     let now_ms = chrono::Utc::now().timestamp_millis();
     if let Some(row) = sqlx::query(
-        "SELECT id, created_at FROM web_accounts WHERE google_sub = ?1 LIMIT 1",
+        "SELECT id, created_at, can_hide_server FROM web_accounts WHERE google_sub = ?1 LIMIT 1",
     )
     .bind(google_sub)
     .fetch_optional(pool)
@@ -3696,6 +3710,7 @@ pub async fn upsert_google_web_account(
     {
         let id: String = row.try_get("id")?;
         let created_at: i64 = row.try_get("created_at")?;
+        let can_hide: i64 = row.try_get("can_hide_server").unwrap_or(0);
         sqlx::query(
             "UPDATE web_accounts SET email = COALESCE(?2, email), password_hash = NULL, display_name = ?3, last_login_at = ?4 WHERE id = ?1",
         )
@@ -3710,6 +3725,7 @@ pub async fn upsert_google_web_account(
             email: email.map(str::to_string),
             has_google: true,
             has_password: false,
+            can_hide_server: can_hide != 0,
             display_name: display_name.to_string(),
             created_at,
             last_login_at: now_ms,
@@ -3718,7 +3734,7 @@ pub async fn upsert_google_web_account(
 
     if let Some(em) = email {
         if let Some(row) = sqlx::query(
-            "SELECT id, created_at FROM web_accounts WHERE LOWER(email) = LOWER(?1) LIMIT 1",
+            "SELECT id, created_at, can_hide_server FROM web_accounts WHERE LOWER(email) = LOWER(?1) LIMIT 1",
         )
         .bind(em)
         .fetch_optional(pool)
@@ -3726,6 +3742,7 @@ pub async fn upsert_google_web_account(
         {
             let id: String = row.try_get("id")?;
             let created_at: i64 = row.try_get("created_at")?;
+            let can_hide: i64 = row.try_get("can_hide_server").unwrap_or(0);
             // Password auth is disabled: attach verified google_sub and wipe any password_hash.
             sqlx::query(
                 "UPDATE web_accounts SET google_sub = ?2, password_hash = NULL, display_name = ?3, last_login_at = ?4 WHERE id = ?1",
@@ -3741,6 +3758,7 @@ pub async fn upsert_google_web_account(
                 email: Some(em.to_string()),
                 has_google: true,
                 has_password: false,
+                can_hide_server: can_hide != 0,
                 display_name: display_name.to_string(),
                 created_at,
                 last_login_at: now_ms,
@@ -3768,6 +3786,7 @@ pub async fn upsert_google_web_account(
         email: email.map(str::to_string),
         has_google: true,
         has_password: false,
+        can_hide_server: false,
         display_name: display_name.to_string(),
         created_at: now_ms,
         last_login_at: now_ms,
@@ -4741,12 +4760,14 @@ fn web_account_item_from_row(
 ) -> Result<AdminWebAccountItem, AppError> {
     let google_sub: Option<String> = r.try_get("google_sub")?;
     let pw_hash: Option<String> = r.try_get("password_hash")?;
+    let can_hide: i64 = r.try_get("can_hide_server").unwrap_or(0);
     Ok(AdminWebAccountItem {
         id: r.try_get("id")?,
         email: r.try_get("email")?,
         display_name: r.try_get("display_name")?,
         has_google: google_sub.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
         has_password: pw_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        can_hide_server: can_hide != 0,
         created_at: r.try_get("created_at")?,
         last_login_at: r.try_get("last_login_at")?,
         pending_requests_count: r.try_get("pending_requests_count")?,
@@ -4807,6 +4828,7 @@ pub async fn list_web_accounts_paginated(
             wa.email,
             wa.google_sub,
             wa.password_hash,
+            wa.can_hide_server,
             wa.display_name,
             wa.created_at,
             wa.last_login_at,
@@ -4867,6 +4889,7 @@ pub async fn fetch_web_account_detail(
             wa.email,
             wa.google_sub,
             wa.password_hash,
+            wa.can_hide_server,
             wa.display_name,
             wa.created_at,
             wa.last_login_at,
@@ -4937,6 +4960,28 @@ pub async fn update_web_account_display_name(
         return Err(AppError::NotFound("Веб-аккаунт не найден".to_string()));
     }
     Ok(clean)
+}
+
+pub async fn set_web_account_hide_server(
+    pool: &SqlitePool,
+    account_id: &str,
+    enabled: bool,
+) -> Result<Vec<String>, AppError> {
+    let res = sqlx::query("UPDATE web_accounts SET can_hide_server = ?2 WHERE id = ?1")
+        .bind(account_id)
+        .bind(if enabled { 1_i64 } else { 0_i64 })
+        .execute(pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Веб-аккаунт не найден".to_string()));
+    }
+    let user_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM web_account_links WHERE web_account_id = ?1",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(user_ids)
 }
 
 pub async fn find_local_roblox_profile(
@@ -5128,6 +5173,7 @@ mod tests {
             public_base_url: "https://chatoverlay.online".to_string(),
             google_client_id: None,
             google_client_secret: None,
+            discord_app_id: None,
         }
     }
 

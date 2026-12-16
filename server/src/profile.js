@@ -127,6 +127,12 @@
         tag.textContent = 'Google';
         tag.classList.remove('hidden');
       }
+      if (el('accountHideServerTag')) {
+        const hTag = el('accountHideServerTag');
+        const hasHide = Boolean(acc.can_hide_server);
+        hTag.textContent = hasHide ? 'Скрытие серверов: доступно' : 'Скрытие серверов: нет доступа';
+        hTag.className = hasHide ? 'tag tag-mint' : 'tag';
+      }
       if (el('accountEmailBlur')) {
         el('accountEmailBlur').textContent = acc.email || 'не указана';
       }

@@ -13,9 +13,9 @@ use crate::db::{
     list_player_diagnostics, list_user_ids_for_target, list_users_paginated,
     list_web_accounts_paginated, load_recent_room_messages, load_report_chat_transcript,
     purge_user_messages_from_db, reject_manual_link_request, revoke_badge, revoke_global_ban,
-    revoke_verification, set_user_custom_tags, set_user_role_color, toggle_chat_announcement,
-    unlink_web_account_profile, update_web_account_display_name, ActiveBanRow,
-    ManualLinkRequestAdminView,
+    revoke_verification, set_user_custom_tags, set_user_role_color, set_web_account_hide_server,
+    toggle_chat_announcement, unlink_web_account_profile, update_web_account_display_name,
+    ActiveBanRow, ManualLinkRequestAdminView,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState, KickSignal};
@@ -31,10 +31,10 @@ use chatoverlay_shared::{
     AdminAnnouncementRequest, AdminAnnouncementView, AdminBadgeRequest, AdminBanRequest,
     AdminColorRequest, AdminCreateRobloxAccountRequest, AdminCustomTagsRequest,
     AdminLinkWebAccountProfileRequest, AdminPlayerDiagnosticView,
-    AdminReportView, AdminSecurityAlertView, AdminUnlinkWebAccountRequest,
-    AdminUpdateWebAccountRequest, AdminUserDetailView, AdminUsersPage, AdminVerifyRequest,
-    AdminWebAccountDetail, AdminWebAccountsPage, ChatAnnouncement, ChatMessage, ServerPacket,
-    UpdateManifest, UserSummary,
+    AdminReportView, AdminSecurityAlertView, AdminSetHideServerRequest,
+    AdminUnlinkWebAccountRequest, AdminUpdateWebAccountRequest, AdminUserDetailView,
+    AdminUsersPage, AdminVerifyRequest, AdminWebAccountDetail, AdminWebAccountsPage,
+    ChatAnnouncement, ChatMessage, ServerPacket, UpdateManifest, UserSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -59,14 +59,22 @@ fn admin_csp_headers() -> [(&'static str, &'static str); 6] {
     ]
 }
 
-pub(super) fn static_asset(content_type: &'static str, body: &'static str) -> Response {
-    let mut resp = (StatusCode::OK, body).into_response();
+pub(super) fn static_asset_with_status(
+    status: StatusCode,
+    content_type: &'static str,
+    body: &'static str,
+) -> Response {
+    let mut resp = (status, body).into_response();
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     for (k, v) in admin_csp_headers() {
         headers.insert(k, HeaderValue::from_static(v));
     }
     resp
+}
+
+pub(super) fn static_asset(content_type: &'static str, body: &'static str) -> Response {
+    static_asset_with_status(StatusCode::OK, content_type, body)
 }
 
 fn static_bytes(content_type: &'static str, body: &'static [u8]) -> Response {
@@ -1089,18 +1097,28 @@ pub(super) async fn build_session_messages_response(
     scoped_key: String,
 ) -> Result<AdminSessionMessagesResponse, AppError> {
     let (version_tag, room_id) = parse_scoped_key(&scoped_key)?;
-    let mut messages =
-        load_recent_room_messages(&state.pool, &state.config, &version_tag, &room_id, 120).await?;
-
-    if let Some(ram_msgs) = state.hub.get_room_recent_messages(&scoped_key).await {
-        let mut seen: HashSet<String> = messages.iter().map(|m| m.id.clone()).collect();
-        for m in ram_msgs {
-            if seen.insert(m.id.clone()) {
-                messages.push(m);
+    let mut messages = if room_id.starts_with("dm:") {
+        let mut db_msgs =
+            load_recent_room_messages(&state.pool, &state.config, &version_tag, &room_id, 120)
+                .await?;
+        if let Some(ram_msgs) = state.hub.get_room_recent_messages(&scoped_key).await {
+            let mut seen: HashSet<String> = db_msgs.iter().map(|m| m.id.clone()).collect();
+            for m in ram_msgs {
+                if seen.insert(m.id.clone()) {
+                    db_msgs.push(m);
+                }
             }
+            db_msgs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         }
-        messages.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    }
+        db_msgs
+    } else {
+        state
+            .hub
+            .get_room_recent_messages(&scoped_key)
+            .await
+            .unwrap_or_default()
+    };
+    let _ = &mut messages;
 
     let snapshots = state.hub.list_active_rooms().await;
     let member_ids = snapshots
@@ -1458,6 +1476,28 @@ pub async fn update_account_handler(
     })))
 }
 
+pub async fn set_account_hide_server_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(account_id): Path<String>,
+    Json(req): Json<AdminSetHideServerRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let linked_uids =
+        set_web_account_hide_server(&state.pool, &account_id, req.enabled).await?;
+    for uid in linked_uids {
+        state.hub.invalidate_cached_user(&uid).await;
+        broadcast_user_profile_refresh(&state, &uid).await;
+        state.emit_admin_event(AdminLiveEvent::UserChanged { user_id: Some(uid) });
+    }
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(account_id),
+    });
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "can_hide_server": req.enabled,
+    })))
+}
+
 pub async fn unlink_account_profile_handler(
     State(state): State<AppState>,
     _admin: AdminUser,
@@ -1714,6 +1754,7 @@ mod tests {
             public_base_url: "https://chatoverlay.online".to_string(),
             google_client_id: None,
             google_client_secret: None,
+            discord_app_id: None,
         }
     }
 
@@ -1757,7 +1798,7 @@ mod tests {
         let scoped = crate::state::scoped_room_key("ver1", "inst:555:abc");
         let (mut room_rx, _, _, _, _, _) = state
             .hub
-            .subscribe(&scoped, 1, "u_p1", Vec::new(), false)
+            .subscribe(&scoped, 1, "u_p1", Vec::new())
             .await;
 
         let admin = AdminUser {
@@ -1822,7 +1863,7 @@ mod tests {
         let scoped = crate::state::scoped_room_key("ver1", "inst:777:xyz");
         let _sub = state
             .hub
-            .subscribe(&scoped, 1, "u_ann", Vec::new(), false)
+            .subscribe(&scoped, 1, "u_ann", Vec::new())
             .await;
 
         let ad = crate::db::create_chat_announcement(
@@ -1960,22 +2001,64 @@ mod tests {
         let scoped_priv = crate::state::scoped_room_key("ver1", "inst:891852901:priv-job");
         let (_, _, _, _, _, visible_initial) = state
             .hub
-            .subscribe(&scoped_priv, 77, &uid1, Vec::new(), true)
+            .subscribe(&scoped_priv, 77, &uid1, Vec::new())
             .await;
-        assert!(!visible_initial);
-        assert!(state.hub.is_room_hidden_on_site(&scoped_priv).await);
+        assert!(visible_initial);
+        assert!(!state.hub.is_room_hidden_on_site(&scoped_priv).await);
 
         let admin = AdminUser {
             username: "admin-web".to_string(),
         };
+        let sess_visible = build_active_sessions_response(&state).await.unwrap();
+        assert_eq!(sess_visible.active_rooms.len(), 1);
+        assert!(!sess_visible.active_rooms[0].hidden_on_site);
+
+        assert!(state.hub.set_room_site_visibility(&scoped_priv, false).await);
+        assert!(state.hub.is_room_hidden_on_site(&scoped_priv).await);
         let sess_hidden = build_active_sessions_response(&state).await.unwrap();
-        assert_eq!(sess_hidden.active_rooms.len(), 1);
         assert!(sess_hidden.active_rooms[0].hidden_on_site);
 
-        assert!(state.hub.set_room_site_visibility(&scoped_priv, true).await);
+        // Another client joining later must NOT unhide or reset the hidden state
+        let (_, _, _, _, _, visible_for_joiner) = state
+            .hub
+            .subscribe(&scoped_priv, 88, "u_other", Vec::new())
+            .await;
+        assert!(!visible_for_joiner);
+        assert!(state.hub.is_room_hidden_on_site(&scoped_priv).await);
+
+        // First client leaving while second remains must keep the room hidden
+        assert!(state.hub.unsubscribe(&scoped_priv, 77).await.is_some());
+        assert!(state.hub.is_room_hidden_on_site(&scoped_priv).await);
+
+        // Last client leaving evicts the room and resets visibility for future sessions
+        assert!(state.hub.unsubscribe(&scoped_priv, 88).await.is_none());
         assert!(!state.hub.is_room_hidden_on_site(&scoped_priv).await);
-        let sess_visible = build_active_sessions_response(&state).await.unwrap();
-        assert!(!sess_visible.active_rooms[0].hidden_on_site);
+        let (_, _, _, _, _, visible_after_reset) = state
+            .hub
+            .subscribe(&scoped_priv, 99, &uid1, Vec::new())
+            .await;
+        assert!(visible_after_reset);
+
+        // Cabinet hide-server permission toggle
+        let linked = set_web_account_hide_server(&pool, &cab.id, true)
+            .await
+            .unwrap();
+        assert_eq!(linked, vec![uid1.clone()]);
+        let (summary_granted, _) =
+            crate::db::fetch_user_summary_with_admin(&pool, &state.config, &uid1, None)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(summary_granted.can_hide_server);
+        set_web_account_hide_server(&pool, &cab.id, false)
+            .await
+            .unwrap();
+        let (summary_revoked, _) =
+            crate::db::fetch_user_summary_with_admin(&pool, &state.config, &uid1, None)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(!summary_revoked.can_hide_server);
         let _ = admin;
     }
 }

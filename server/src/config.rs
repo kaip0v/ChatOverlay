@@ -19,6 +19,7 @@ pub struct AppConfig {
     pub public_base_url: String,
     pub google_client_id: Option<String>,
     pub google_client_secret: Option<String>,
+    pub discord_app_id: Option<String>,
 }
 
 impl AppConfig {
@@ -112,6 +113,10 @@ impl AppConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let discord_app_id = env::var("CHATOVERLAY_DISCORD_APP_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| (17..=22).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit()));
 
         Ok(Self {
             bind_addr,
@@ -129,6 +134,7 @@ impl AppConfig {
             public_base_url,
             google_client_id,
             google_client_secret,
+            discord_app_id,
         })
     }
 

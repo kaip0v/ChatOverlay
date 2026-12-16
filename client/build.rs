@@ -42,7 +42,7 @@ fn load_secret_build_code() -> Option<String> {
     None
 }
 
-fn load_endpoints_from_env_or_file() -> (String, String) {
+fn load_endpoints_from_env_or_file() -> (String, String, String) {
     let mut api_base = std::env::var("CHATOVERLAY_API_BASE")
         .ok()
         .map(|s| s.trim().to_string())
@@ -51,6 +51,10 @@ fn load_endpoints_from_env_or_file() -> (String, String) {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let mut discord_app_id = std::env::var("CHATOVERLAY_DISCORD_APP_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| (17..=22).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit()));
 
     let env_path = PathBuf::from("..").join(".endpoints.env");
     if let Ok(raw) = std::fs::read_to_string(&env_path) {
@@ -69,6 +73,12 @@ fn load_endpoints_from_env_or_file() -> (String, String) {
                     api_base = Some(val.to_string());
                 } else if key == "CHATOVERLAY_WS_URL" && ws_url.is_none() {
                     ws_url = Some(val.to_string());
+                } else if key == "CHATOVERLAY_DISCORD_APP_ID"
+                    && discord_app_id.is_none()
+                    && (17..=22).contains(&val.len())
+                    && val.chars().all(|c| c.is_ascii_digit())
+                {
+                    discord_app_id = Some(val.to_string());
                 }
             }
         }
@@ -77,6 +87,7 @@ fn load_endpoints_from_env_or_file() -> (String, String) {
     (
         api_base.unwrap_or_else(|| "http://127.0.0.1:8080".to_string()),
         ws_url.unwrap_or_else(|| "ws://127.0.0.1:8080/ws".to_string()),
+        discord_app_id.unwrap_or_default(),
     )
 }
 
@@ -135,6 +146,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CHATOVERLAY_BUILD_CODE");
     println!("cargo:rerun-if-env-changed=CHATOVERLAY_API_BASE");
     println!("cargo:rerun-if-env-changed=CHATOVERLAY_WS_URL");
+    println!("cargo:rerun-if-env-changed=CHATOVERLAY_DISCORD_APP_ID");
     println!("cargo:rerun-if-env-changed=CHATOVERLAY_UPDATE_PUBLIC_KEY");
 
     let effective_code = if let Some(code) = load_secret_build_code() {
@@ -150,14 +162,15 @@ fn main() {
         "opensource-selfbuild-0000000000000000000000000000000000000000000".to_string()
     };
 
-    let (api_base, ws_url) = load_endpoints_from_env_or_file();
+    let (api_base, ws_url, discord_app_id) = load_endpoints_from_env_or_file();
     let pubkey = decode_hex_32(&load_update_pubkey_hex());
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let secrets_rs = format!(
-        "{}\n{}\n{}\npub fn embedded_update_pubkey() -> [u8; 32] {{ {pubkey:?} }}\n",
+        "{}\n{}\n{}\n{}\npub fn embedded_update_pubkey() -> [u8; 32] {{ {pubkey:?} }}\n",
         format_xor_const("embedded_build_code", &effective_code, 0x5A),
         format_xor_const("embedded_api_base", &api_base, 0x3C),
         format_xor_const("embedded_ws_url", &ws_url, 0x7E),
+        format_xor_const("embedded_discord_app_id", &discord_app_id, 0x4D),
     );
     std::fs::write(out_dir.join("build_secrets.rs"), secrets_rs)
         .expect("Failed to write build_secrets.rs");

@@ -2,13 +2,14 @@
 pub enum TrayAction {
     ToggleChat,
     OpenSettings,
+    ToggleDiscordRpc(bool),
 }
 
 #[cfg(windows)]
 mod platform {
     use super::TrayAction;
     use crate::logger::export_log_for_viewing;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
     use windows::core::PCWSTR;
@@ -29,11 +30,11 @@ mod platform {
         GetMessageW, GetSystemMetrics, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage,
         RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
         TranslateMessage, CW_USEDEFAULT, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON,
-        LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON,
-        SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-        WNDCLASSW,
+        LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON,
+        SM_CYSMICON, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+        WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+        WM_RBUTTONUP, WNDCLASSW,
     };
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -41,10 +42,12 @@ mod platform {
     const CMD_SETTINGS: usize = 1002;
     const CMD_OPEN_LOG: usize = 1003;
     const CMD_QUIT: usize = 1004;
+    const CMD_TOGGLE_RPC: usize = 1005;
 
     static mut TRAY_TX: Option<mpsc::Sender<TrayAction>> = None;
     static mut TRAY_CTX: Option<egui::Context> = None;
     static mut OWN_OVERLAY_HWND: Option<Arc<AtomicIsize>> = None;
+    static DISCORD_RPC_ENABLED: AtomicBool = AtomicBool::new(false);
     static mut CURRENT_TRAY_HICON: isize = 0;
     static mut WM_TASKBAR_CREATED: u32 = 0;
 
@@ -54,7 +57,12 @@ mod platform {
     }
 
     impl TrayHandle {
-        pub fn spawn(ctx: egui::Context, own_overlay_hwnd: Arc<AtomicIsize>) -> Self {
+        pub fn spawn(
+            ctx: egui::Context,
+            own_overlay_hwnd: Arc<AtomicIsize>,
+            discord_rpc_enabled: bool,
+        ) -> Self {
+            DISCORD_RPC_ENABLED.store(discord_rpc_enabled, Ordering::SeqCst);
             let (tx, rx) = mpsc::channel();
             let tray_hwnd_raw = Arc::new(AtomicIsize::new(0));
             let hwnd_slot = Arc::clone(&tray_hwnd_raw);
@@ -68,6 +76,10 @@ mod platform {
                 })
                 .expect("Failed to spawn tray thread");
             Self { rx, tray_hwnd_raw }
+        }
+
+        pub fn set_discord_rpc_enabled(&self, enabled: bool) {
+            DISCORD_RPC_ENABLED.store(enabled, Ordering::SeqCst);
         }
 
         pub fn try_recv(&self) -> Option<TrayAction> {
@@ -133,11 +145,20 @@ mod platform {
         };
         let t_toggle = to_wide_null("Открыть / скрыть чат");
         let t_settings = to_wide_null("Настройки");
+        let t_rpc = to_wide_null("Discord Rich Presence");
         let t_log = to_wide_null("Открыть ChatOverlay.log");
         let t_quit = to_wide_null("Выход (закрыть ChatOverlay)");
 
+        let rpc_flags = if DISCORD_RPC_ENABLED.load(Ordering::Relaxed) {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_CHAT, PCWSTR(t_toggle.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, PCWSTR(t_settings.as_ptr()));
+        let _ = AppendMenuW(menu, rpc_flags, CMD_TOGGLE_RPC, PCWSTR(t_rpc.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_LOG, PCWSTR(t_log.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(t_quit.as_ptr()));
@@ -161,6 +182,11 @@ mod platform {
         match cmd.0 as usize {
             CMD_TOGGLE_CHAT => emit_action(TrayAction::ToggleChat),
             CMD_SETTINGS => emit_action(TrayAction::OpenSettings),
+            CMD_TOGGLE_RPC => {
+                let next = !DISCORD_RPC_ENABLED.load(Ordering::SeqCst);
+                DISCORD_RPC_ENABLED.store(next, Ordering::SeqCst);
+                emit_action(TrayAction::ToggleDiscordRpc(next));
+            }
             CMD_OPEN_LOG => {
                 let path = export_log_for_viewing();
                 tracing::info!(path = %path.display(), "Opening exported log from tray");
@@ -460,9 +486,10 @@ mod platform {
 
     pub struct TrayHandle;
     impl TrayHandle {
-        pub fn spawn(_: egui::Context, _: Arc<AtomicIsize>) -> Self {
+        pub fn spawn(_: egui::Context, _: Arc<AtomicIsize>, _: bool) -> Self {
             Self
         }
+        pub fn set_discord_rpc_enabled(&self, _: bool) {}
         pub fn try_recv(&self) -> Option<TrayAction> {
             None
         }
