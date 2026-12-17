@@ -1,3 +1,4 @@
+use crate::i18n::AppLanguage;
 use directories::ProjectDirs;
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,10 @@ pub fn embedded_discord_app_id() -> Option<String> {
     }
 }
 
+fn default_false() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -51,11 +56,16 @@ pub struct AppConfig {
     pub show_typing_indicator: bool,
     /// Launch ChatOverlay automatically with Windows (disabled by default).
     pub autostart_windows: bool,
-    /// Enable Discord Rich Presence via local Discord IPC / arRPC bridge (disabled by default, toggled in tray).
+    /// Enable Discord Rich Presence via local Discord IPC / arRPC bridge (enabled by default, toggled in overlay Settings).
     pub discord_rpc_enabled: bool,
+    /// One-time migration flag so existing installs get Discord RPC enabled by default once.
+    #[serde(default = "default_false")]
+    pub discord_rpc_default_enabled_v2: bool,
     /// Optional Discord Application ID override for Rich Presence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discord_app_id: Option<String>,
+    /// UI language preference (Auto detects Windows system locale; Ru / En override).
+    pub language: AppLanguage,
     /// Message text size multiplier inside chat feeds (0.75..=1.35, default 1.0).
     pub chat_font_scale: f32,
     /// 0.0 = Auto-scale based on game window height; 0.70..=1.40 = manual UI scale.
@@ -75,8 +85,10 @@ impl Default for AppConfig {
             show_username: false,
             show_typing_indicator: false,
             autostart_windows: false,
-            discord_rpc_enabled: false,
+            discord_rpc_enabled: true,
+            discord_rpc_default_enabled_v2: true,
             discord_app_id: None,
+            language: AppLanguage::Auto,
             chat_font_scale: 1.0,
             ui_scale: 0.0,
         }
@@ -144,6 +156,11 @@ impl AppConfig {
                         cfg.ws_url = None;
                         migrated = true;
                     }
+                }
+                if !cfg.discord_rpc_default_enabled_v2 {
+                    cfg.discord_rpc_enabled = true;
+                    cfg.discord_rpc_default_enabled_v2 = true;
+                    migrated = true;
                 }
                 if migrated {
                     cfg.save();

@@ -8,6 +8,8 @@
   let currentTicket = null;
   let manualPhraseToken = '';
   let toastTimer = null;
+  let lastProfiles = [];
+  let lastManualRequests = [];
 
   function showToast(msg, isError) {
     const t = el('toastNotice');
@@ -25,18 +27,18 @@
     const banner = el('authBanner');
     if (!err || !banner) return;
     const msgs = {
-      google_not_configured: 'Вход через Google временно недоступен.',
-      google_denied: 'Вы отменили вход через Google.',
-      email_unverified: 'Google не подтвердил ваш email.'
+      google_not_configured: CO.t('Вход через Google временно недоступен.', 'Google sign-in is temporarily unavailable.'),
+      google_denied: CO.t('Вы отменили вход через Google.', 'You cancelled Google sign-in.'),
+      email_unverified: CO.t('Google не подтвердил ваш email.', 'Google has not verified your email.')
     };
-    banner.textContent = msgs[err] || ('Ошибка входа через Google: ' + err);
+    banner.textContent = msgs[err] || (CO.t('Ошибка входа через Google: ', 'Google sign-in error: ') + err);
     banner.classList.remove('hidden');
   }
 
   function methodLabel(method) {
-    if (method === 'overlay_ticket') return 'Кнопка в оверлее';
-    if (method === 'overlay_code') return 'Код из оверлея';
-    if (method === 'manual') return 'Ручная заявка';
+    if (method === 'overlay_ticket') return CO.t('Кнопка в оверлее', 'Overlay button');
+    if (method === 'overlay_code') return CO.t('Код из оверлея', 'Overlay code');
+    if (method === 'manual') return CO.t('Ручная заявка', 'Manual request');
     return method;
   }
 
@@ -45,10 +47,15 @@
     const countTag = el('profilesCountTag');
     while (list.firstChild) list.removeChild(list.firstChild);
     const arr = Array.isArray(profiles) ? profiles : [];
-    countTag.textContent = arr.length + ' ' + (arr.length === 1 ? 'профиль' : (arr.length >= 2 && arr.length <= 4 ? 'профиля' : 'профилей'));
+    lastProfiles = arr;
+    if (CO.getLang() === 'en') {
+      countTag.textContent = arr.length + ' ' + (arr.length === 1 ? 'profile' : 'profiles');
+    } else {
+      countTag.textContent = arr.length + ' ' + (arr.length === 1 ? 'профиль' : (arr.length >= 2 && arr.length <= 4 ? 'профиля' : 'профилей'));
+    }
 
     if (arr.length === 0) {
-      list.appendChild(mk('div', 'card-hint', 'Пока нет ни одного привязанного профиля. Привяжите профиль через приложение ChatOverlay справа.'));
+      list.appendChild(mk('div', 'card-hint', CO.t('Пока нет ни одного привязанного профиля. Привяжите профиль через приложение ChatOverlay справа.', 'No linked profiles yet. Link a profile using the methods on the right.')));
       return;
     }
 
@@ -66,7 +73,7 @@
       main.appendChild(mk('div', 'profile-item-meta tabular', '@' + p.roblox_username + ' · Roblox ID: ' + p.roblox_user_id + ' · ' + methodLabel(p.link_method)));
 
       const actions = mk('div', 'profile-item-actions');
-      const unlinkBtn = mk('button', 'btn-danger-ghost', 'Отвязать');
+      const unlinkBtn = mk('button', 'btn-danger-ghost', CO.t('Отвязать', 'Unlink'));
       unlinkBtn.type = 'button';
       unlinkBtn.addEventListener('click', () => unlinkProfile(p.roblox_user_id));
 
@@ -126,12 +133,6 @@
         const tag = el('accountMethodTag');
         tag.textContent = 'Google';
         tag.classList.remove('hidden');
-      }
-      if (el('accountHideServerTag')) {
-        const hTag = el('accountHideServerTag');
-        const hasHide = Boolean(acc.can_hide_server);
-        hTag.textContent = hasHide ? 'Скрытие серверов: доступно' : 'Скрытие серверов: нет доступа';
-        hTag.className = hasHide ? 'tag tag-mint' : 'tag';
       }
       if (el('accountEmailBlur')) {
         el('accountEmailBlur').textContent = acc.email || 'не указана';
@@ -214,16 +215,19 @@
     if (!root) return;
     while (root.firstChild) root.removeChild(root.firstChild);
     const arr = Array.isArray(requests) ? requests : [];
+    lastManualRequests = arr;
     const hasPending = arr.some((r) => r.status === 'pending');
     if (el('btnOpenManualModal')) {
       el('btnOpenManualModal').disabled = hasPending;
       el('btnOpenManualModal').textContent = hasPending
-        ? 'Заявка на проверке'
-        : 'Привязать через описание Roblox';
+        ? CO.t('Заявка на проверке', 'Request pending review')
+        : CO.t('Привязать через описание Roblox', 'Link via Roblox About');
     }
     if (el('btnSubmitManualLink')) {
       el('btnSubmitManualLink').disabled = hasPending;
-      el('btnSubmitManualLink').textContent = hasPending ? 'Заявка уже на проверке' : 'Отправить заявку';
+      el('btnSubmitManualLink').textContent = hasPending
+        ? CO.t('Заявка уже на проверке', 'Request already pending')
+        : CO.t('Отправить заявку', 'Submit request');
     }
     if (!arr.length) return;
 
@@ -236,12 +240,12 @@
       const stTag = mk(
         'span',
         'tag ' + (r.status === 'approved' ? 'tag-mint' : r.status === 'rejected' ? 'tag-danger' : 'tag-amber'),
-        r.status === 'approved' ? 'Привязан' : r.status === 'rejected' ? 'Отклонена' : 'На проверке'
+        r.status === 'approved' ? CO.t('Привязан', 'Linked') : r.status === 'rejected' ? CO.t('Отклонена', 'Rejected') : CO.t('На проверке', 'Pending')
       );
       right.appendChild(stTag);
 
       if (r.status === 'pending') {
-        const cancelBtn = mk('button', 'btn-danger-ghost', 'Отменить');
+        const cancelBtn = mk('button', 'btn-danger-ghost', CO.t('Отменить', 'Cancel'));
         cancelBtn.type = 'button';
         cancelBtn.addEventListener('click', () => cancelManualLinkRequest(r.id));
         right.appendChild(cancelBtn);
@@ -249,9 +253,9 @@
       top.appendChild(right);
       card.appendChild(top);
 
-      card.appendChild(mk('div', 'manual-req-phrase', 'Слова: ' + r.phrase));
-      const metaParts = ['Отправлено ' + formatRequestDate(r.created_at)];
-      if (r.contact) metaParts.push('Контакт: ' + r.contact);
+      card.appendChild(mk('div', 'manual-req-phrase', CO.t('Слова: ', 'Words: ') + r.phrase));
+      const metaParts = [CO.t('Отправлено ', 'Sent ') + formatRequestDate(r.created_at)];
+      if (r.contact) metaParts.push(CO.t('Контакт: ', 'Contact: ') + r.contact);
       if (r.resolved_roblox_user_id) metaParts.push('ID: ' + r.resolved_roblox_user_id);
       card.appendChild(mk('div', 'manual-req-meta', metaParts.join(' · ')));
 
@@ -260,12 +264,15 @@
           mk(
             'div',
             'manual-req-wait',
-            'Заявку проверяет живой модератор — подтверждение может занять некоторое время.'
+            CO.t(
+              'Заявку проверяет живой модератор — подтверждение может занять некоторое время.',
+              'Requests are reviewed manually by a moderator — approval may take some time.'
+            )
           )
         );
       }
       if (r.admin_note) {
-        card.appendChild(mk('div', 'manual-req-note', 'Причина: ' + r.admin_note));
+        card.appendChild(mk('div', 'manual-req-note', CO.t('Причина: ', 'Note: ') + r.admin_note));
       }
       root.appendChild(card);
     }
@@ -396,10 +403,18 @@
       btn.setAttribute('aria-pressed', revealed ? 'true' : 'false');
     });
   }
+  if (el('btnCabinetLogout')) {
+    el('btnCabinetLogout').addEventListener('click', () => CO.logout());
+  }
 
   renderAuthErrorBanner();
   CO.boot({
     onMe: applySessionState,
-    onLogout: () => CO.loadMe()
+    onLogout: () => CO.loadMe(),
+    onLangChange: () => {
+      renderAuthErrorBanner();
+      renderProfiles(lastProfiles);
+      renderManualRequests(lastManualRequests);
+    }
   });
 })();

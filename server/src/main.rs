@@ -33,7 +33,13 @@ async fn watch_release_manifest_loop(state: AppState) {
             if last_sig.as_ref() != Some(&sig) {
                 last_sig = Some(sig);
                 if let Ok(raw) = tokio::fs::read_to_string(&manifest_path).await {
-                    if let Ok(manifest) = serde_json::from_str::<UpdateManifest>(&raw) {
+                    if let Ok(mut manifest) = serde_json::from_str::<UpdateManifest>(&raw) {
+                        if manifest.size_bytes.is_none() {
+                            let exe_path = state.config.releases_dir.join("ChatOverlay.exe");
+                            if let Ok(exe_meta) = tokio::fs::metadata(&exe_path).await {
+                                manifest.size_bytes = Some(exe_meta.len());
+                            }
+                        }
                         let changed = {
                             let mut guard = state.latest_manifest.write().await;
                             let prev = guard.as_ref().map(|m| (m.version.clone(), m.sha256.clone()));

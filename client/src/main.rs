@@ -6,6 +6,7 @@ mod discord_rpc;
 mod emoji;
 mod game_adapter;
 mod hwid;
+mod i18n;
 mod logger;
 mod net;
 mod tray;
@@ -20,7 +21,7 @@ fn show_fatal_startup_dialog(message: &str) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
-    let title: Vec<u16> = "ChatOverlay — ошибка запуска"
+    let title: Vec<u16> = i18n::t("ChatOverlay — ошибка запуска", "ChatOverlay — Startup Error")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -45,6 +46,8 @@ fn main() -> eframe::Result<()> {
     let _log_path = logger::init_logging();
     logger::install_panic_hook();
     updater::cleanup_old_update_artifacts();
+    let startup_cfg = config::AppConfig::load();
+    i18n::apply_language_pref(startup_cfg.language);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("ChatOverlay")

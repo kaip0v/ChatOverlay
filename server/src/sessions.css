@@ -111,6 +111,15 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sessions-counts-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .sidebar-title-row h1 {
@@ -128,6 +137,13 @@
   color: var(--ink-telemetry);
   background: rgba(52, 211, 168, 0.12);
   border: 1px solid rgba(52, 211, 168, 0.28);
+  white-space: nowrap;
+}
+
+.count-pill-hidden {
+  color: #a4adbc;
+  background: rgba(142, 151, 168, 0.12);
+  border: 1px solid rgba(142, 151, 168, 0.26);
 }
 
 .sidebar-controls {

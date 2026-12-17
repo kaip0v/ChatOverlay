@@ -862,19 +862,29 @@ pub async fn web_sessions_handler(
     web: WebUser,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let base = build_active_sessions_response(&state).await?;
-    let visible_rooms: Vec<_> = base
-        .active_rooms
-        .into_iter()
-        .filter(|r| {
-            !r.hidden_on_site
-                && (r.room_id.starts_with("inst:") || r.room_id.starts_with("world:"))
-        })
-        .collect();
+    let mut hidden_servers_count: u64 = 0;
+    let mut hidden_in_game_count: u64 = 0;
+    let mut visible_rooms = Vec::new();
+    for r in base.active_rooms {
+        if !(r.room_id.starts_with("inst:") || r.room_id.starts_with("world:")) {
+            continue;
+        }
+        if r.hidden_on_site {
+            if r.online_count > 0 {
+                hidden_servers_count += 1;
+                hidden_in_game_count += u64::from(r.online_count);
+            }
+        } else {
+            visible_rooms.push(r);
+        }
+    }
     let profiles = list_web_account_profiles(&state.pool, &state.config, &web.account_id).await?;
     Ok(Json(serde_json::json!({
         "active_rooms": visible_rooms,
         "recent_rooms": [],
         "profiles": profiles,
+        "hidden_servers_count": hidden_servers_count,
+        "hidden_in_game_count": hidden_in_game_count,
     })))
 }
 

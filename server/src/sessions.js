@@ -12,6 +12,8 @@
   let roomsRefreshTimer = null;
   let toastTimer = null;
   let activeRooms = [];
+  let hiddenServersCount = 0;
+  let hiddenInGameCount = 0;
   let selectedScopedKey = null;
   let currentMessages = [];
   let currentAnnouncements = [];
@@ -44,6 +46,8 @@
       stopFallbackPoll();
       linkedProfiles = [];
       activeRooms = [];
+      hiddenServersCount = 0;
+      hiddenInGameCount = 0;
       selectedScopedKey = null;
       currentMessages = [];
       currentAnnouncements = [];
@@ -89,12 +93,12 @@
     if (!ms) return '—';
     const diff = Math.max(0, Date.now() - ms);
     const sec = Math.floor(diff / 1000);
-    if (sec < 60) return 'только что';
+    if (sec < 60) return CO.t('только что', 'just now');
     const min = Math.floor(sec / 60);
-    if (min < 60) return min + ' мин назад';
+    if (min < 60) return min + CO.t(' мин назад', 'm ago');
     const hrs = Math.floor(min / 60);
-    if (hrs < 24) return hrs + ' ч назад';
-    return Math.floor(hrs / 24) + ' д назад';
+    if (hrs < 24) return hrs + CO.t(' ч назад', 'h ago');
+    return Math.floor(hrs / 24) + CO.t(' д назад', 'd ago');
   }
 
   function shortJobCode(job) {
@@ -108,21 +112,21 @@
       const parts = roomId.split(':');
       const place = parts[1] || '?';
       const job = parts[2] || '';
-      const cleanTitle = (gameName && gameName.trim()) ? gameName.trim() : ('Игра #' + place);
+      const cleanTitle = (gameName && gameName.trim()) ? gameName.trim() : (CO.t('Игра #', 'Game #') + place);
       return { kind: shortJobCode(job), fullId: job || place, title: cleanTitle };
     }
     if (roomId.startsWith('world:')) {
       const place = roomId.slice(6);
-      const cleanTitle = (gameName && gameName.trim()) ? gameName.trim() : ('Мир #' + place);
-      return { kind: 'Мир #' + place, fullId: place, title: cleanTitle };
+      const cleanTitle = (gameName && gameName.trim()) ? gameName.trim() : (CO.t('Мир #', 'World #') + place);
+      return { kind: CO.t('Мир #', 'World #') + place, fullId: place, title: cleanTitle };
     }
     if (roomId.startsWith('dm:')) {
-      return { kind: 'ЛС', fullId: roomId, title: 'Личные сообщения' };
+      return { kind: CO.t('ЛС', 'DM'), fullId: roomId, title: CO.t('Личные сообщения', 'Direct Messages') };
     }
     if (roomId.startsWith('chan:')) {
-      return { kind: 'Канал', fullId: roomId.slice(5), title: roomId.slice(5) };
+      return { kind: CO.t('Канал', 'Channel'), fullId: roomId.slice(5), title: roomId.slice(5) };
     }
-    return { kind: 'Комната', fullId: roomId, title: roomId };
+    return { kind: CO.t('Комната', 'Room'), fullId: roomId, title: roomId };
   }
 
   // Exact JS port of client/src/ui.rs::split_inline_rp_spans
@@ -164,7 +168,7 @@
     while (pop.firstChild) pop.removeChild(pop.firstChild);
     if (linkedProfiles.length <= 1) return;
 
-    pop.appendChild(mk('div', 'profile-menu-title', 'Отправлять от имени'));
+    pop.appendChild(mk('div', 'profile-menu-title', CO.t('Отправлять от имени', 'Send as')));
     for (const p of linkedProfiles) {
       const isSelected = p.user_id === selectedProfileUserId;
       const item = mk('button', 'profile-menu-item' + (isSelected ? ' is-active' : ''));
@@ -213,12 +217,12 @@
 
     if (!isWebUser || linkedProfiles.length === 0) {
       slot.appendChild(CO.createWebGlobeSvg(13));
-      slot.appendChild(mk('span', 'msg-nick', 'Нет профиля'));
+      slot.appendChild(mk('span', 'msg-nick', CO.t('Нет профиля', 'No profile')));
       if (btn) btn.classList.remove('is-switchable');
       if (caret) caret.classList.add('hidden');
       closeProfileMenu();
       if (noProfText) {
-        noProfText.textContent = 'Привяжите хотя бы один Roblox-профиль в личном кабинете, чтобы отправлять сообщения.';
+        noProfText.textContent = CO.t('Привяжите хотя бы один Roblox-профиль в личном кабинете, чтобы отправлять сообщения.', 'Link at least one Roblox profile in your cabinet to send messages.');
       }
       if (noProfNotice) noProfNotice.classList.remove('hidden');
       msgInput.disabled = true;
@@ -267,14 +271,24 @@
 
     const filteredActive = activeRooms.filter((r) => (r.online_count || 0) > 0 && matchesFilter(r));
     const totalOnline = activeRooms.reduce((acc, r) => acc + (r.online_count || 0), 0);
-    el('sessionsSummary').textContent = filteredActive.length + ' акт. · ' + totalOnline + ' в игре';
+    el('sessionsSummary').textContent = filteredActive.length + CO.t(' акт. · ', ' active · ') + totalOnline + CO.t(' в игре', ' in game');
+    const hiddenPill = el('sessionsHiddenSummary');
+    if (hiddenPill) {
+      if (hiddenServersCount > 0) {
+        hiddenPill.textContent = hiddenServersCount + CO.t(' скр. · ', ' hidden · ') + hiddenInGameCount + CO.t(' в игре', ' in game');
+        hiddenPill.title = CO.t('Скрытые серверы: ', 'Hidden servers: ') + hiddenServersCount + CO.t(' · игроков на скрытых серверах: ', ' · players on hidden servers: ') + hiddenInGameCount;
+        hiddenPill.classList.remove('hidden');
+      } else {
+        hiddenPill.classList.add('hidden');
+      }
+    }
 
     if (filteredActive.length === 0) {
-      container.appendChild(mk('div', 'rooms-section-label', 'Нет активных серверов'));
+      container.appendChild(mk('div', 'rooms-section-label', CO.t('Нет активных серверов', 'No active servers')));
       return;
     }
 
-    container.appendChild(mk('div', 'rooms-section-label', 'Активные серверы'));
+    container.appendChild(mk('div', 'rooms-section-label', CO.t('Активные серверы', 'Active servers')));
     for (const room of filteredActive) {
       const info = formatRoomLabel(room.room_id, room.game_name);
       const btn = mk('button', 'room-item' + (room.scoped_key === selectedScopedKey ? ' active' : ''));
@@ -282,7 +296,7 @@
 
       const top = mk('div', 'room-item-top');
       top.appendChild(mk('span', 'room-item-title', info.title));
-      top.appendChild(mk('span', 'room-online-chip', room.online_count + ' онлайн'));
+      top.appendChild(mk('span', 'room-online-chip', room.online_count + CO.t(' онлайн', ' online')));
       btn.appendChild(top);
 
       if (room.last_preview) {
@@ -304,7 +318,8 @@
     const row = mk('div', 'msg-row' + (isOffline ? ' is-offline' : ''));
     const content = mk('div', 'msg-content');
 
-    const nickEl = CO.renderIdentityInline(content, msg.author || {}, {
+    const author = msg.author || {};
+    CO.renderIdentityInline(content, author, {
       iconSize: 13,
       showGlobe: Boolean(msg.from_web),
       showOffline: isOffline
@@ -312,7 +327,13 @@
 
     const colon = mk('span', 'msg-colon', ':');
     if (!isOffline) {
-      colon.style.color = nickEl.style.color || '#d0d7e3';
+      const shown = (author.custom_nick && author.custom_nick.trim())
+        ? author.custom_nick.trim()
+        : (author.display_name || author.username || 'Player');
+      colon.style.color = CO.nickEndColor(
+        author.role_color,
+        author.external_username || author.username || shown
+      );
     }
     content.appendChild(colon);
 
@@ -382,7 +403,7 @@
       timeline.push({ kind: 'ann', ts: a.created_at || 0, item: a });
     }
     if (timeline.length === 0) {
-      chatFeed.appendChild(mk('div', 'rooms-section-label', 'В этой комнате пока нет сообщений.'));
+      chatFeed.appendChild(mk('div', 'rooms-section-label', CO.t('В этой комнате пока нет сообщений.', 'No messages in this room yet.')));
     } else {
       timeline.sort((x, y) => x.ts - y.ts);
       for (const entry of timeline) {
@@ -411,10 +432,10 @@
     if (idBtn) {
       idBtn.textContent = info.kind;
       idBtn.dataset.copyValue = info.kind;
-      idBtn.title = 'Нажмите, чтобы скопировать ID сервера (' + info.fullId + ')';
+      idBtn.title = CO.t('Нажмите, чтобы скопировать ID сервера (', 'Click to copy server ID (') + info.fullId + ')';
     }
     const count = onlineMembers ? onlineMembers.length : 0;
-    el('chatOnlineCount').textContent = count + ' онлайн';
+    el('chatOnlineCount').textContent = count + CO.t(' онлайн', ' online');
     if (el('membersPopCount')) {
       el('membersPopCount').textContent = String(count);
     }
@@ -446,7 +467,7 @@
           popList.appendChild(item);
         }
       } else {
-        popList.appendChild(mk('div', 'rooms-section-label', 'Нет активных игроков в комнате'));
+        popList.appendChild(mk('div', 'rooms-section-label', CO.t('Нет активных игроков в комнате', 'No active players in this room')));
       }
     }
   }
@@ -482,6 +503,8 @@
     try {
       const data = await CO.api('/api/web/sessions');
       activeRooms = (data.active_rooms || []).filter((r) => (r.online_count || 0) > 0);
+      hiddenServersCount = Number(data.hidden_servers_count || 0);
+      hiddenInGameCount = Number(data.hidden_in_game_count || 0);
       if (Array.isArray(data.profiles)) {
         linkedProfiles = data.profiles;
       }
@@ -738,6 +761,16 @@
         handleIncomingAnnouncement(evt.scoped_key, evt.announcement);
       } else if (evt.type === 'rooms_changed' || evt.type === 'presence_changed') {
         scheduleRoomsRefresh();
+      }
+    },
+    onLangChange: () => {
+      if (!isWebUser) return;
+      renderComposerIdentity();
+      renderRoomsList();
+      if (selectedScopedKey) {
+        const activeMatch = activeRooms.find((r) => r.scoped_key === selectedScopedKey);
+        renderRoomHeader(selectedScopedKey, activeMatch ? activeMatch.members : [], activeMatch ? activeMatch.game_name : null);
+        renderMessages(false);
       }
     }
   });

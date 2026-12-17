@@ -77,7 +77,8 @@
 * **Чат вашего сервера:** общайтесь с игроками, которые находятся с вами на одном игровом сервере.
 * **Личные сообщения и упоминания:** нажмите правой кнопкой мыши по сообщению, чтобы упомянуть игрока (`@ник`), написать в ЛС или отправить жалобу.
 * **Ролеплей-режим:** поддержка `*действий*`, `/me`, `/b` и `//`.
-* **Discord Rich Presence (по желанию):** переключатель в меню значка в трее (по умолчанию выключен) показывает текущую игру, её иконку и ссылку на ChatOverlay; на скрытых серверах детали сервера не раскрываются.
+* **Discord Rich Presence (по желанию):** включён по умолчанию (переключатель находится в настройках оверлея) — показывает текущую игру, её иконку, счётчик участников ChatOverlay на сервере и кнопки со ссылками на сайт и новости; на скрытых серверах детали сервера не раскрываются.
+* **Язык интерфейса (RU / EN):** автоматически подстраивается под язык Windows (или переключается вручную в настройках).
 * **Подстройка под экран:** автоматически масштабируется под Full HD, 2K и 4K, размер текста можно менять в настройках.
 * **Автообновления:** при выходе новой версии оверлей сам предложит обновиться в один клик.
 
@@ -102,7 +103,7 @@
   * `shared/Cargo.toml`, `shared/src/lib.rs`, `shared/src/protocol.rs`, `shared/src/sanitize.rs`
 * **Клиент Windows (`client/` → `ChatOverlay.exe`):**
   * Сборка и манифест: `client/Cargo.toml`, `client/build.rs`, `client/assets/app.rc`, `tools/build-release.ps1`
-  * Исходный код: `client/src/main.rs`, `client/src/ui.rs`, `client/src/net.rs`, `client/src/win32.rs`, `client/src/blur.rs`, `client/src/game_adapter.rs`, `client/src/discord_rpc.rs`, `client/src/tray.rs`, `client/src/config.rs`, `client/src/emoji.rs`, `client/src/hwid.rs`, `client/src/logger.rs`, `client/src/updater.rs`, `client/src/bin/release_signer.rs`
+  * Исходный код: `client/src/main.rs`, `client/src/ui.rs`, `client/src/net.rs`, `client/src/win32.rs`, `client/src/blur.rs`, `client/src/game_adapter.rs`, `client/src/discord_rpc.rs`, `client/src/i18n.rs`, `client/src/tray.rs`, `client/src/config.rs`, `client/src/emoji.rs`, `client/src/hwid.rs`, `client/src/logger.rs`, `client/src/updater.rs`, `client/src/bin/release_signer.rs`
   * Ресурсы: `client/assets/fonts/Montserrat-{Medium,SemiBold}.ttf`, `client/assets/emojis/{twemoji_32.png,twemoji_map.tsv}`, `assets/logo/*`
 * **Сервер и веб-интерфейс (`server/` → `chatoverlay-server`):**
   * Манифест и конфиг: `server/Cargo.toml`, `server/.env.example`

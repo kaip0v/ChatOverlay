@@ -7,13 +7,14 @@
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return '—';
     const mb = bytes / (1024 * 1024);
-    return mb >= 1 ? mb.toFixed(1) + ' МБ' : Math.round(bytes / 1024) + ' КБ';
+    return mb >= 1 ? mb.toFixed(1) + ' ' + CO.t('МБ', 'MB') : Math.round(bytes / 1024) + ' ' + CO.t('КБ', 'KB');
   }
 
   let previewProfiles = [];
   let previewTab = 'general';
   let isPassive = false;
   let isSettings = false;
+  let lastOverviewPayload = null;
 
   const FALLBACK_PROFILES = [
     { username: 'Nikita_V', display_name: 'Nikita', role_color: null, verified: false, active_badge: null },
@@ -23,15 +24,28 @@
   ];
 
   const PREVIEW_SCRIPTS = {
-    general: [
-      { kind: 'normal', globe: false, offline: false, text: 'Всем привет! Кто сейчас пойдёт на центральную площадь?' },
-      { kind: 'rp', globe: false, offline: false, text: '*осматривается по сторонам и убирает рацию*' },
-      { kind: 'ooc', globe: false, offline: true, mentionedIdx: 0, text: '// я ненадолго отойду, скоро вернусь в игру' },
-      { kind: 'normal', globe: true, offline: false, text: 'удобно отвечать с телефона прямо через сайт' }
-    ],
-    dm: [
-      { kind: 'normal', globe: false, offline: false, text: '[ЛС] заходи на наш сервер, мы уже на месте' }
-    ]
+    ru: {
+      general: [
+        { kind: 'normal', globe: false, offline: false, text: 'Всем привет! Кто сейчас пойдёт на центральную площадь?' },
+        { kind: 'rp', globe: false, offline: false, text: '*осматривается по сторонам и убирает рацию*' },
+        { kind: 'ooc', globe: false, offline: true, mentionedIdx: 0, text: '// я ненадолго отойду, скоро вернусь в игру' },
+        { kind: 'normal', globe: true, offline: false, text: 'удобно отвечать с телефона прямо через сайт' }
+      ],
+      dm: [
+        { kind: 'normal', globe: false, offline: false, text: '[ЛС] заходи на наш сервер, мы уже на месте' }
+      ]
+    },
+    en: {
+      general: [
+        { kind: 'normal', globe: false, offline: false, text: 'Hey everyone! Who is heading to the central square?' },
+        { kind: 'rp', globe: false, offline: false, text: '*looks around and holsters the radio*' },
+        { kind: 'ooc', globe: false, offline: true, mentionedIdx: 0, text: '// brb for a few mins, coming right back' },
+        { kind: 'normal', globe: true, offline: false, text: 'super handy to reply from mobile right on the site' }
+      ],
+      dm: [
+        { kind: 'normal', globe: false, offline: false, text: '[DM] hop onto our server, we are already here' }
+      ]
+    }
   };
   const userPreviewLines = [];
 
@@ -59,54 +73,11 @@
 
   function appendPreviewIdentity(inline, p, opts) {
     const o = opts || {};
-    if (o.globe) {
-      const gl = document.createElement('span');
-      gl.className = 'real-badge-inline';
-      gl.setAttribute('data-tip', 'Отправлено с браузера');
-      gl.appendChild(CO.createWebGlobeSvg(13));
-      inline.appendChild(gl);
-    }
-
-    const customPrefix = p.custom_prefix && p.custom_prefix.trim();
-    if (customPrefix) {
-      const pref = document.createElement('span');
-      pref.className = 'real-nick';
-      pref.textContent = customPrefix + ' ';
-      CO.applyNickColor(pref, p.custom_prefix_color || '#FFFFFF', customPrefix);
-      inline.appendChild(pref);
-    } else if (p.active_badge && p.active_badge !== 'verified') {
-      const bWrap = document.createElement('span');
-      bWrap.className = 'real-badge-inline';
-      bWrap.setAttribute('data-tip', 'Значок: ' + (CO.BADGE_LABELS[p.active_badge] || p.active_badge));
-      bWrap.appendChild(CO.createBadgeSvg(p.active_badge, 13));
-      inline.appendChild(bWrap);
-    }
-
-    const shown = (p.custom_nick && p.custom_nick.trim())
-      ? p.custom_nick.trim()
-      : (p.display_name || p.username || 'Player');
-    const nick = document.createElement('span');
-    nick.className = 'real-nick';
-    nick.textContent = shown;
-    CO.applyNickColor(nick, p.role_color, p.external_username || p.username || shown);
-    inline.appendChild(nick);
-
-    const customSuffix = p.custom_suffix && p.custom_suffix.trim();
-    if (customSuffix) {
-      const suf = document.createElement('span');
-      suf.className = 'real-nick';
-      suf.textContent = ' ' + customSuffix;
-      CO.applyNickColor(suf, p.custom_suffix_color || '#FFFFFF', customSuffix);
-      inline.appendChild(suf);
-    } else if (p.verified && !p.hide_verification) {
-      const v = document.createElement('span');
-      v.className = 'real-verified-inline';
-      v.setAttribute('data-tip', CO.verifiedTooltipText(p));
-      v.appendChild(CO.createBadgeSvg('verified', 13));
-      inline.appendChild(v);
-    }
-
-    return nick;
+    return CO.renderIdentityInline(inline, p, {
+      iconSize: 13,
+      showGlobe: Boolean(o.globe),
+      showOffline: Boolean(o.offline)
+    });
   }
 
   function renderPreviewMessages() {
@@ -117,9 +88,10 @@
     const pool = activePool();
     const firstShown = (pool[0].custom_nick && pool[0].custom_nick.trim()) || pool[0].display_name || pool[0].username;
     if (el('previewDmTab')) el('previewDmTab').textContent = '@' + firstShown;
-    if (el('chatTyping')) el('chatTyping').textContent = firstShown + ' печатает...';
+    if (el('chatTyping')) el('chatTyping').textContent = firstShown + CO.t(' печатает...', ' is typing...');
 
-    const baseList = (PREVIEW_SCRIPTS[previewTab] || []).map((entry, idx) => ({
+    const langScripts = PREVIEW_SCRIPTS[CO.getLang()] || PREVIEW_SCRIPTS.ru;
+    const baseList = (langScripts[previewTab] || []).map((entry, idx) => ({
       profile: pool[idx % pool.length],
       kind: entry.kind,
       globe: entry.globe,
@@ -138,18 +110,19 @@
       const inline = document.createElement('div');
       inline.className = 'real-msg-inline';
 
-      if (m.offline) {
-        const off = document.createElement('span');
-        off.className = 'real-offline-icon';
-        off.appendChild(CO.createOfflineRingSvg(12));
-        inline.appendChild(off);
-      }
-
-      const nickEl = appendPreviewIdentity(inline, m.profile, { globe: m.globe });
+      appendPreviewIdentity(inline, m.profile, { globe: m.globe, offline: m.offline });
 
       const colon = document.createElement('span');
       colon.className = 'real-colon';
-      colon.style.color = nickEl.style.color || '#d0d7e3';
+      if (!m.offline) {
+        const shown = (m.profile.custom_nick && m.profile.custom_nick.trim())
+          ? m.profile.custom_nick.trim()
+          : (m.profile.display_name || m.profile.username || 'Player');
+        colon.style.color = CO.nickEndColor(
+          m.profile.role_color,
+          m.profile.external_username || m.profile.username || shown
+        );
+      }
       colon.textContent = ':';
       inline.appendChild(colon);
 
@@ -168,7 +141,7 @@
     const pool = activePool();
     const p = pool[0];
     if (el('previewSettingsRobloxId')) {
-      el('previewSettingsRobloxId').textContent = p.external_user_id ? ('Roblox ID: ' + p.external_user_id) : 'Профиль в игре';
+      el('previewSettingsRobloxId').textContent = p.external_user_id ? ('Roblox ID: ' + p.external_user_id) : CO.t('Профиль в игре', 'In-game profile');
     }
     const line = el('previewSettingsProfileLine');
     if (line) {
@@ -178,6 +151,7 @@
   }
 
   function handleOverview(data) {
+    lastOverviewPayload = data;
     const inGame = data.in_game_online ?? 0;
     const rooms = data.active_rooms ?? 0;
     const total = data.total_online ?? 0;
@@ -225,8 +199,12 @@
     if (isPassive && isSettings) setPreviewSettings(false);
     el('realOverlayWrap').classList.toggle('is-passive', isPassive);
     el('modeToggleBtn').setAttribute('aria-pressed', isPassive ? 'true' : 'false');
-    el('modeIndicatorBadge').textContent = isPassive ? 'Пассивный (клики в игру)' : 'Активный ввод (/)';
-    el('modeToggleLabel').textContent = isPassive ? 'Вернуть активный ввод' : 'Проверить пассивный режим (клики в игру)';
+    el('modeIndicatorBadge').textContent = isPassive
+      ? CO.t('Пассивный (клики в игру)', 'Passive (clicks pass through)')
+      : CO.t('Активный ввод (/)', 'Active input (/)');
+    el('modeToggleLabel').textContent = isPassive
+      ? CO.t('Вернуть активный ввод', 'Restore active input')
+      : CO.t('Проверить пассивный режим (клики в игру)', 'Test passive mode (click-through)');
   }
 
   document.querySelectorAll('.real-tab').forEach((tab) => {
@@ -351,6 +329,12 @@
   renderPreviewSettingsProfile();
   initPreviewReveals();
   CO.boot({
-    onOverview: handleOverview
+    onOverview: handleOverview,
+    onLangChange: () => {
+      renderPreviewMessages();
+      renderPreviewSettingsProfile();
+      setPreviewPassive(isPassive);
+      if (lastOverviewPayload) handleOverview(lastOverviewPayload);
+    }
   });
 })();

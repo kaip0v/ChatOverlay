@@ -389,6 +389,27 @@
   user-select: text;
 }
 
+.btn-cabinet-logout {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-pill);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+
+.btn-cabinet-logout:hover {
+  color: #fca5a5;
+  border-color: rgba(242, 95, 92, 0.42);
+  background: rgba(242, 95, 92, 0.12);
+}
+
 .prof-badge-wrap {
   display: inline-flex;
   align-items: center;

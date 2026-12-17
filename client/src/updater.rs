@@ -76,47 +76,48 @@ pub fn verify_manifest_and_binary(
     pubkey_bytes: &[u8; 32],
 ) -> Result<(), String> {
     if pubkey_bytes.iter().all(|&b| b == 0) {
-        return Err("Ключ проверки обновлений не настроен в этой сборке".to_string());
+        return Err(crate::i18n::t("Ключ проверки обновлений не настроен в этой сборке", "Update verification key is not configured in this build").to_string());
     }
 
     let current_ver = Version::parse(current_version_str.trim())
-        .map_err(|e| format!("Некорректная текущая версия: {e}"))?;
+        .map_err(|e| format!("{}: {e}", crate::i18n::t("Некорректная текущая версия", "Invalid current version")))?;
     let target_ver = Version::parse(manifest.version.trim())
-        .map_err(|e| format!("Некорректная версия в манифесте: {e}"))?;
+        .map_err(|e| format!("{}: {e}", crate::i18n::t("Некорректная версия в манифесте", "Invalid manifest version")))?;
     if target_ver <= current_ver {
         return Err(format!(
-            "Отказ от понижения или повторной установки версии ({target_ver} <= {current_ver})"
+            "{} ({target_ver} <= {current_ver})",
+            crate::i18n::t("Отказ от понижения или повторной установки версии", "Refusing downgrade or reinstall")
         ));
     }
 
     if !is_allowed_download_url(&manifest.download_url) {
-        return Err("Небезопасный URL загрузки обновления (требуется HTTPS)".to_string());
+        return Err(crate::i18n::t("Небезопасный URL загрузки обновления (требуется HTTPS)", "Unsafe update download URL (HTTPS required)").to_string());
     }
     if let Some(ref mirror) = manifest.mirror_url {
         if !is_allowed_download_url(mirror) {
-            return Err("Небезопасный mirror URL обновления (требуется HTTPS)".to_string());
+            return Err(crate::i18n::t("Небезопасный mirror URL обновления (требуется HTTPS)", "Unsafe update mirror URL (HTTPS required)").to_string());
         }
     }
 
     if binary_bytes.is_empty() || binary_bytes.len() > MAX_UPDATE_BINARY_BYTES {
-        return Err("Некорректный размер файла обновления".to_string());
+        return Err(crate::i18n::t("Некорректный размер файла обновления", "Invalid update file size").to_string());
     }
 
     let actual_sha = hex::encode(Sha256::digest(binary_bytes));
     let expected_sha = manifest.sha256.trim().to_ascii_lowercase();
     if expected_sha.len() != 64 || !constant_time_eq_bytes(actual_sha.as_bytes(), expected_sha.as_bytes())
     {
-        return Err("Контрольная сумма SHA-256 обновления не совпала".to_string());
+        return Err(crate::i18n::t("Контрольная сумма SHA-256 обновления не совпала", "Update SHA-256 checksum mismatch").to_string());
     }
 
     let sig_bytes = BASE64_STD
         .decode(manifest.signature.trim())
-        .map_err(|_| "Некорректный формат Ed25519-подписи обновления".to_string())?;
+        .map_err(|_| crate::i18n::t("Некорректный формат Ed25519-подписи обновления", "Invalid update Ed25519 signature format").to_string())?;
     let payload = update_signing_payload(&manifest.version, &actual_sha);
     let verifier = UnparsedPublicKey::new(&ED25519, pubkey_bytes);
     verifier
         .verify(payload.as_bytes(), &sig_bytes)
-        .map_err(|_| "Криптографическая подпись обновления недействительна".to_string())?;
+        .map_err(|_| crate::i18n::t("Криптографическая подпись обновления недействительна", "Cryptographic update signature is invalid").to_string())?;
 
     Ok(())
 }
@@ -325,6 +326,7 @@ mod tests {
             mandatory: false,
             notes: Some("Release notes".to_string()),
             published_at: None,
+            size_bytes: Some(binary.len() as u64),
         };
         (manifest, binary, pubkey)
     }

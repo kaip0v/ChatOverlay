@@ -208,8 +208,14 @@ async fn latest_update_manifest(State(state): State<AppState>) -> Result<Respons
     let raw = tokio::fs::read_to_string(&manifest_path)
         .await
         .map_err(|_| AppError::NotFound("Update manifest not published yet".to_string()))?;
-    let manifest: UpdateManifest = serde_json::from_str(&raw)
+    let mut manifest: UpdateManifest = serde_json::from_str(&raw)
         .map_err(|e| AppError::Internal(format!("Invalid update manifest JSON: {e}")))?;
+    if manifest.size_bytes.is_none() {
+        let exe_path = state.config.releases_dir.join("ChatOverlay.exe");
+        if let Ok(exe_meta) = tokio::fs::metadata(&exe_path).await {
+            manifest.size_bytes = Some(exe_meta.len());
+        }
+    }
 
     let mut resp = Json(manifest).into_response();
     resp.headers_mut()

@@ -491,6 +491,12 @@ pub struct AdminWebAccountLinkedProfile {
     #[serde(default)]
     pub verified: bool,
     #[serde(default)]
+    pub verified_note: Option<String>,
+    #[serde(default)]
+    pub hide_verification: bool,
+    #[serde(default)]
+    pub active_badge: Option<String>,
+    #[serde(default)]
     pub is_banned: bool,
     #[serde(default)]
     pub is_online: bool,
@@ -500,6 +506,12 @@ pub struct AdminWebAccountLinkedProfile {
     pub custom_prefix: Option<String>,
     #[serde(default)]
     pub custom_prefix_color: Option<String>,
+    #[serde(default)]
+    pub custom_nick: Option<String>,
+    #[serde(default)]
+    pub custom_suffix: Option<String>,
+    #[serde(default)]
+    pub custom_suffix_color: Option<String>,
     #[serde(default)]
     pub role_color: Option<String>,
 }
@@ -693,6 +705,8 @@ pub struct UpdateManifest {
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 /// Canonical string signed with the release Ed25519 key:

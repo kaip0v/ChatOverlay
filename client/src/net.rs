@@ -453,7 +453,7 @@ async fn network_loop(
                                                     );
                                                 }
                                                 ServerPacket::ReportSubmitted { .. } => {
-                                                    emit(&evt_tx, &ctx, NetEvent::Notice("Жалоба отправлена модератору".to_string()));
+                                                    emit(&evt_tx, &ctx, NetEvent::Notice(crate::i18n::t("Жалоба отправлена модератору", "Report sent to moderators").to_string()));
                                                 }
                                                 ServerPacket::TypingState {
                                                     room_id,
@@ -907,7 +907,7 @@ async fn handle_cmd(
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
-                    emit(evt_tx, ctx, NetEvent::Notice("Блокировка применена".to_string()));
+                    emit(evt_tx, ctx, NetEvent::Notice(crate::i18n::t("Блокировка применена", "Ban applied").to_string()));
                 }
                 Ok(resp) => emit(evt_tx, ctx, NetEvent::Error(parse_http_error(resp).await)),
                 Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),
@@ -924,7 +924,7 @@ async fn handle_cmd(
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
-                    emit(evt_tx, ctx, NetEvent::Notice("Жалоба отклонена".to_string()));
+                    emit(evt_tx, ctx, NetEvent::Notice(crate::i18n::t("Жалоба отклонена", "Report dismissed").to_string()));
                 }
                 Ok(resp) => emit(evt_tx, ctx, NetEvent::Error(parse_http_error(resp).await)),
                 Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),
@@ -932,7 +932,7 @@ async fn handle_cmd(
         }
         NetCommand::CreateWebLinkTicket => {
             let Some(tok) = st.access_token.as_ref() else {
-                emit(evt_tx, ctx, NetEvent::Error("Дождитесь подключения к серверу".to_string()));
+                emit(evt_tx, ctx, NetEvent::Error(crate::i18n::t("Дождитесь подключения к серверу", "Wait for server connection").to_string()));
                 return;
             };
             match http
@@ -955,7 +955,7 @@ async fn handle_cmd(
                                 },
                             );
                         } else {
-                            emit(evt_tx, ctx, NetEvent::Error("Некорректный ответ сервера".to_string()));
+                            emit(evt_tx, ctx, NetEvent::Error(crate::i18n::t("Некорректный ответ сервера", "Invalid server response").to_string()));
                         }
                     }
                 }
@@ -965,7 +965,7 @@ async fn handle_cmd(
         }
         NetCommand::RedeemWebLinkCode { code } => {
             let Some(tok) = st.access_token.as_ref() else {
-                emit(evt_tx, ctx, NetEvent::Error("Дождитесь подключения к серверу".to_string()));
+                emit(evt_tx, ctx, NetEvent::Error(crate::i18n::t("Дождитесь подключения к серверу", "Wait for server connection").to_string()));
                 return;
             };
             match http
@@ -1015,7 +1015,7 @@ async fn handle_cmd(
                 emit(
                     &evt_upd,
                     &ctx_upd,
-                    NetEvent::UpdateProgress(format!("Скачивание v{}...", manifest.version)),
+                    NetEvent::UpdateProgress(format!("{} v{}...", crate::i18n::t("Скачивание", "Downloading"), manifest.version)),
                 );
                 let pubkey = embedded_update_pubkey();
                 match download_and_verify_update(&http_upd, &manifest, &pubkey).await {
@@ -1023,7 +1023,7 @@ async fn handle_cmd(
                         emit(
                             &evt_upd,
                             &ctx_upd,
-                            NetEvent::UpdateProgress("Установка и перезапуск...".to_string()),
+                            NetEvent::UpdateProgress(crate::i18n::t("Установка и перезапуск...", "Installing and restarting...").to_string()),
                         );
                         match apply_self_update_and_relaunch(&bytes) {
                             Ok(()) => {

@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/web-common.css" />
   <link rel="stylesheet" href="/cabinet.css" />
 </head>
-<body>
+<body data-doc-title-i18n="cab.doc_title">
   <div class="page-stage">
     <div class="hero-grid-bg" aria-hidden="true"></div>
     <div class="page-glow-left" aria-hidden="true"></div>
@@ -25,28 +25,26 @@
           </a>
 
           <nav id="topNav" class="nav-pills" aria-label="Разделы">
-            <a href="/" class="nav-pill">Главная</a>
-            <a href="/privacy" class="nav-pill">Приватность</a>
-            <a href="/sessions" class="nav-pill">Сессии и чат</a>
+            <a href="/" class="nav-pill" data-i18n="nav.home">Главная</a>
+            <a href="/privacy" class="nav-pill" data-i18n="nav.privacy">Приватность</a>
+            <a href="/sessions" class="nav-pill" data-i18n="nav.sessions">Сессии и чат</a>
           </nav>
 
           <div class="topbar-right">
-            <div id="topLivePill" class="live-pill tabular" title="В игре / всего запущено клиентов">
+            <div id="topLivePill" class="live-pill tabular" title="В игре / всего запущено клиентов" data-i18n-title="nav.live_title">
               <span class="status-dot" aria-hidden="true"></span>
               <span id="topOnlineCount">0 в игре · 0 онлайн</span>
             </div>
-            <a href="/cabinet" class="btn-cabinet-nav is-active" aria-current="page">Личный кабинет</a>
-            <button id="btnLogout" class="btn-top-action hidden" type="button">Выйти</button>
-            <button type="button" class="menu-toggle" id="menuToggleBtn" aria-expanded="false" aria-controls="mobileMenuPanel">Меню</button>
+            <a href="/cabinet" class="btn-cabinet-nav is-active" aria-current="page" data-i18n="nav.cabinet">Личный кабинет</a>
+            <button type="button" class="menu-toggle" id="menuToggleBtn" aria-expanded="false" aria-controls="mobileMenuPanel" data-i18n="nav.menu">Меню</button>
           </div>
         </div>
 
         <nav id="mobileMenuPanel" class="mobile-menu-panel hidden" aria-label="Мобильное меню">
-          <a href="/" class="mobile-menu-link">Главная</a>
-          <a href="/privacy" class="mobile-menu-link">Приватность</a>
-          <a href="/sessions" class="mobile-menu-link">Сессии и чат</a>
-          <a href="/cabinet" class="mobile-menu-link is-active">Личный кабинет</a>
-          <button id="btnMobileLogout" type="button" class="mobile-menu-link mobile-logout-btn hidden">Выйти</button>
+          <a href="/" class="mobile-menu-link" data-i18n="nav.home">Главная</a>
+          <a href="/privacy" class="mobile-menu-link" data-i18n="nav.privacy">Приватность</a>
+          <a href="/sessions" class="mobile-menu-link" data-i18n="nav.sessions">Сессии и чат</a>
+          <a href="/cabinet" class="mobile-menu-link is-active" data-i18n="nav.cabinet">Личный кабинет</a>
         </nav>
       </div>
     </header>
@@ -56,8 +54,8 @@
       <section id="authStage" class="auth-stage hidden" aria-label="Вход и регистрация">
         <div class="surface-card auth-card">
           <div class="auth-head">
-            <h1 class="auth-title">Вход в личный кабинет</h1>
-            <p class="auth-sub">Привязывайте один или несколько Roblox-профилей, чтобы общаться с игроками прямо на сайте.</p>
+            <h1 class="auth-title" data-i18n="cab.gate_title">Вход в личный кабинет</h1>
+            <p class="auth-sub" data-i18n="cab.gate_sub">Привязывайте один или несколько Roblox-профилей, чтобы общаться с игроками прямо на сайте.</p>
           </div>
 
           <div id="authBanner" class="auth-banner hidden"></div>
@@ -68,9 +66,9 @@
               <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
                 <path fill="#EA4335" d="M12 10.2v3.9h5.4c-.2 1.3-1.5 3.9-5.4 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.8 3.5 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.9 9.1-9.3 0-.6-.1-1.1-.2-1.6H12z"/>
               </svg>
-              <span>Войти через Google</span>
+              <span data-i18n="cab.google_btn">Войти через Google</span>
             </a>
-            <p class="google-tip">
+            <p class="google-tip" data-i18n-html="cab.google_tip_html">
               Вход на сайт работает только через <strong>Google</strong> — так ваш кабинет надёжно защищён без хранения паролей, а доступ легко восстановить с любого устройства.
             </p>
           </div>
@@ -81,11 +79,11 @@
       <section id="cabinetWorkspace" class="cabinet-workspace hidden" aria-label="Управление профилями">
         <div class="cabinet-head">
           <div>
-            <h1 class="cabinet-title">Личный кабинет</h1>
-            <p class="cabinet-sub" id="cabinetAccountSub">Вы можете привязать сразу несколько Roblox-профилей и свободно переключаться между ними на вкладке <a href="/sessions" class="inline-link">Сессии и чат</a>.</p>
+            <h1 class="cabinet-title" data-i18n="cab.title">Личный кабинет</h1>
+            <p class="cabinet-sub" id="cabinetAccountSub" data-i18n-html="cab.sub_html">Вы можете привязать сразу несколько Roblox-профилей и свободно переключаться между ними на вкладке <a href="/sessions" class="inline-link">Сессии и чат</a>.</p>
           </div>
           <div class="cabinet-head-actions">
-            <a href="/sessions" class="btn-primary-lit btn-sm">Открыть веб-чат</a>
+            <a href="/sessions" class="btn-primary-lit btn-sm" data-i18n="cab.open_chat">Открыть веб-чат</a>
           </div>
         </div>
 
@@ -94,13 +92,13 @@
             <span class="status-dot" aria-hidden="true"></span>
             <strong id="accountNameLabel">—</strong>
             <span id="accountMethodTag" class="tag tag-mint hidden">Google</span>
-            <span id="accountHideServerTag" class="tag hidden">Скрытие серверов: не выдано</span>
           </div>
           <div class="account-strip-right">
-            <span class="account-email-caption">Почта кабинета:</span>
+            <span class="account-email-caption" data-i18n="cab.email_lbl">Почта кабинета:</span>
             <button id="emailPrivacyBtn" type="button" class="email-privacy-btn" aria-pressed="false" title="Нажмите на почту, чтобы показать или скрыть">
               <span id="accountEmailBlur" class="email-privacy-text">—</span>
             </button>
+            <button id="btnCabinetLogout" type="button" class="btn-cabinet-logout" data-i18n="nav.logout">Выйти</button>
           </div>
         </section>
 
@@ -108,16 +106,16 @@
         <section id="ticketCard" class="surface-card ticket-card hidden" aria-label="Подтверждение привязки из оверлея">
           <div class="card-head">
             <div class="card-head-title">
-              <h2>Подтвердить привязку из оверлея ChatOverlay</h2>
+              <h2 data-i18n="cab.ticket_title">Подтвердить привязку из оверлея ChatOverlay</h2>
             </div>
-            <span class="tag tag-mint">Запрос из приложения</span>
+            <span class="tag tag-mint" data-i18n="cab.ticket_tag">Запрос из приложения</span>
           </div>
-          <p class="ticket-desc">
+          <p class="ticket-desc" data-i18n="cab.ticket_desc">
             Проверьте профиль и сравните 6-значный код с окном настроек в игре, затем нажмите «Подтвердить привязку».
           </p>
           <div class="ticket-info-grid tabular">
             <div class="kv-item">
-              <span class="kv-label">Roblox профиль</span>
+              <span class="kv-label" data-i18n="cab.ticket_prof">Roblox профиль</span>
               <strong id="ticketProfileName" class="kv-value">—</strong>
             </div>
             <div class="kv-item">
@@ -125,13 +123,13 @@
               <strong id="ticketProfileId" class="kv-value">—</strong>
             </div>
             <div class="kv-item">
-              <span class="kv-label">Код сверки</span>
+              <span class="kv-label" data-i18n="cab.ticket_code">Код сверки</span>
               <strong id="ticketConfirmCode" class="kv-value code-accent">—</strong>
             </div>
           </div>
           <div class="ticket-actions">
-            <button id="btnConfirmTicket" type="button" class="btn-primary-lit btn-sm">Подтвердить привязку</button>
-            <button id="btnDismissTicket" type="button" class="btn-glass btn-sm">Отмена</button>
+            <button id="btnConfirmTicket" type="button" class="btn-primary-lit btn-sm" data-i18n="cab.ticket_confirm">Подтвердить привязку</button>
+            <button id="btnDismissTicket" type="button" class="btn-glass btn-sm" data-i18n="cab.cancel">Отмена</button>
           </div>
         </section>
 
@@ -140,11 +138,11 @@
           <section class="surface-card cab-card" aria-label="Привязанные профили Roblox">
             <div class="card-head">
               <div class="card-head-title">
-                <h2>Привязанные профили Roblox</h2>
+                <h2 data-i18n="cab.linked_title">Привязанные профили Roblox</h2>
               </div>
               <span id="profilesCountTag" class="tag tag-blue">0 профилей</span>
             </div>
-            <p class="card-hint">Все привязанные профили доступны в выпадающем списке при отправке сообщений на сайте.</p>
+            <p class="card-hint" data-i18n="cab.linked_hint">Все привязанные профили доступны в выпадающем списке при отправке сообщений на сайте.</p>
             <div id="profilesList" class="profiles-list"></div>
           </section>
 
@@ -154,21 +152,21 @@
             <section class="surface-card cab-card" aria-label="Привязка через оверлей">
               <div class="card-head">
                 <div class="card-head-title">
-                  <h2>Способ 1 · Через оверлей в игре</h2>
+                  <h2 data-i18n="cab.m1_title">Способ 1 · Через оверлей в игре</h2>
                 </div>
-                <span class="tag tag-mint">Быстро</span>
+                <span class="tag tag-mint" data-i18n="cab.m1_tag">Быстро</span>
               </div>
-              <p class="card-hint">
+              <p class="card-hint" data-i18n-html="cab.m1_hint_html">
                 Откройте настройки оверлея и нажмите <strong>«Привязать к сайту»</strong> (откроет этот кабинет для подтверждения) — или сгенерируйте одноразовый код ниже и введите его в настройках оверлея.
               </p>
               <div class="code-gen-row">
-                <button id="btnGenOverlayCode" type="button" class="btn-primary-lit btn-sm">Сгенерировать код для оверлея</button>
+                <button id="btnGenOverlayCode" type="button" class="btn-primary-lit btn-sm" data-i18n="cab.m1_btn">Сгенерировать код для оверлея</button>
               </div>
               <div id="generatedCodeBox" class="generated-code-box hidden">
                 <div class="code-value tabular" id="generatedCodeValue">—</div>
                 <div class="code-meta">
-                  <span id="generatedCodeMeta">Действует 5 минут</span>
-                  <button id="btnCopyGenCode" type="button" class="btn-glass btn-sm">Копировать</button>
+                  <span id="generatedCodeMeta" data-i18n="cab.m1_ttl">Действует 5 минут</span>
+                  <button id="btnCopyGenCode" type="button" class="btn-glass btn-sm" data-i18n="cab.copy">Копировать</button>
                 </div>
               </div>
             </section>
@@ -177,15 +175,15 @@
             <section class="surface-card cab-card" aria-label="Ручная проверка профиля Roblox">
               <div class="card-head">
                 <div class="card-head-title">
-                  <h2>Способ 2 · Через описание Roblox</h2>
+                  <h2 data-i18n="cab.m2_title">Способ 2 · Через описание Roblox</h2>
                 </div>
-                <span class="tag tag-blue">Модерация</span>
+                <span class="tag tag-blue" data-i18n="cab.m2_tag">Модерация</span>
               </div>
-              <p class="card-hint">
+              <p class="card-hint" data-i18n-html="cab.m2_hint_html">
                 Если у вас нет доступа к игре с оверлеем, подтвердите аккаунт через раздел <strong>About</strong> в профиле Roblox. Заявку проверит живой модератор вручную.
               </p>
               <div class="code-gen-row">
-                <button id="btnOpenManualModal" type="button" class="btn-primary-lit btn-sm">Привязать через описание Roblox</button>
+                <button id="btnOpenManualModal" type="button" class="btn-primary-lit btn-sm" data-i18n="cab.m2_btn">Привязать через описание Roblox</button>
               </div>
               <div id="manualRequestsList" class="manual-requests-list"></div>
             </section>
@@ -199,18 +197,18 @@
       <div class="surface-card cab-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="manualModalTitle">
         <div class="cab-modal-head">
           <div>
-            <h2 id="manualModalTitle" class="cab-modal-title">Привязка через описание Roblox</h2>
-            <p class="cab-modal-sub">Вставьте кодовые слова в описание профиля (About) и отправьте заявку.</p>
+            <h2 id="manualModalTitle" class="cab-modal-title" data-i18n="cab.modal_title">Привязка через описание Roblox</h2>
+            <p class="cab-modal-sub" data-i18n="cab.modal_sub">Вставьте кодовые слова в описание профиля (About) и отправьте заявку.</p>
           </div>
           <button id="btnCloseManualModal" type="button" class="cab-modal-close" aria-label="Закрыть">×</button>
         </div>
 
         <div class="manual-words-panel">
-          <div class="kv-label">Кодовые слова для раздела About в Roblox</div>
+          <div class="kv-label" data-i18n="cab.modal_words">Кодовые слова для раздела About в Roblox</div>
           <code id="manualWordsBox" class="manual-words-text">загрузка...</code>
           <div class="manual-words-actions">
-            <button id="btnCopyManualWords" type="button" class="btn-glass btn-sm">Копировать</button>
-            <button id="btnRefreshManualWords" type="button" class="btn-glass btn-sm">Обновить слова</button>
+            <button id="btnCopyManualWords" type="button" class="btn-glass btn-sm" data-i18n="cab.copy">Копировать</button>
+            <button id="btnRefreshManualWords" type="button" class="btn-glass btn-sm" data-i18n="cab.modal_refresh">Обновить слова</button>
           </div>
         </div>
 
@@ -220,6 +218,7 @@
             class="field-input"
             maxlength="20"
             placeholder="Ваш никнейм в Roblox (например PlayerOne)"
+            data-i18n-ph="cab.modal_user_ph"
             autocomplete="off"
             required
           />
@@ -228,14 +227,15 @@
             class="field-input"
             maxlength="64"
             placeholder="Контакт для связи (Telegram / Discord, необязательно)"
+            data-i18n-ph="cab.modal_contact_ph"
             autocomplete="off"
           />
-          <div class="manual-moderator-note">
+          <div class="manual-moderator-note" data-i18n="cab.modal_note">
             Заявки проверяет живой модератор вручную — рассмотрение может занять некоторое время. Не удаляйте слова из описания до привязки аккаунта.
           </div>
           <div class="cab-modal-footer">
-            <button id="btnCancelManualModal" type="button" class="btn-glass btn-sm">Отмена</button>
-            <button id="btnSubmitManualLink" type="submit" class="btn-primary-lit btn-sm">Отправить заявку</button>
+            <button id="btnCancelManualModal" type="button" class="btn-glass btn-sm" data-i18n="cab.cancel">Отмена</button>
+            <button id="btnSubmitManualLink" type="submit" class="btn-primary-lit btn-sm" data-i18n="cab.modal_submit">Отправить заявку</button>
           </div>
         </form>
       </div>

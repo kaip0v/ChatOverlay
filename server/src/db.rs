@@ -1900,6 +1900,12 @@ pub struct ActiveBanRow {
     pub id: String,
     pub user_id: Option<String>,
     pub external_user_id: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub external_username: Option<String>,
     pub has_ip: bool,
     pub has_hwid: bool,
     pub reason: String,
@@ -2039,10 +2045,67 @@ pub async fn list_active_bans(pool: &SqlitePool) -> Result<Vec<ActiveBanRow>, Ap
     let now_ms = chrono::Utc::now().timestamp_millis();
     let rows = sqlx::query(
         r#"
-        SELECT id, user_id, external_user_id, ip_hash, hwid_hash, reason, banned_by, expires_at, created_at
-        FROM global_bans
-        WHERE expires_at IS NULL OR expires_at > ?1
-        ORDER BY created_at DESC
+        SELECT
+            gb.id,
+            gb.user_id,
+            gb.external_user_id,
+            gb.ip_hash,
+            gb.hwid_hash,
+            gb.reason,
+            gb.banned_by,
+            gb.expires_at,
+            gb.created_at,
+            COALESCE(
+                NULLIF(u_direct.username, ''),
+                (
+                    SELECT NULLIF(u2.username, '')
+                    FROM users u2
+                    LEFT JOIN external_links el2 ON el2.user_id = u2.id
+                    WHERE gb.external_user_id IS NOT NULL
+                      AND (u2.log_external_user_id = gb.external_user_id OR el2.external_user_id = gb.external_user_id)
+                    ORDER BY COALESCE(u2.last_seen_at, u2.created_at) DESC
+                    LIMIT 1
+                )
+            ) AS username,
+            COALESCE(
+                NULLIF(u_direct.custom_nick, ''),
+                NULLIF(u_direct.display_name, ''),
+                NULLIF(u_direct.username, ''),
+                (
+                    SELECT COALESCE(NULLIF(u2.custom_nick, ''), NULLIF(u2.display_name, ''), NULLIF(u2.username, ''))
+                    FROM users u2
+                    LEFT JOIN external_links el2 ON el2.user_id = u2.id
+                    WHERE gb.external_user_id IS NOT NULL
+                      AND (u2.log_external_user_id = gb.external_user_id OR el2.external_user_id = gb.external_user_id)
+                    ORDER BY COALESCE(u2.last_seen_at, u2.created_at) DESC
+                    LIMIT 1
+                )
+            ) AS display_name,
+            COALESCE(
+                NULLIF(el_direct.external_username, ''),
+                NULLIF(u_direct.log_external_username, ''),
+                (
+                    SELECT COALESCE(NULLIF(el2.external_username, ''), NULLIF(u2.log_external_username, ''), NULLIF(wal.roblox_username, ''))
+                    FROM users u2
+                    LEFT JOIN external_links el2 ON el2.user_id = u2.id
+                    LEFT JOIN web_account_links wal ON wal.roblox_user_id = gb.external_user_id
+                    WHERE gb.external_user_id IS NOT NULL
+                      AND (u2.log_external_user_id = gb.external_user_id OR el2.external_user_id = gb.external_user_id)
+                    ORDER BY COALESCE(u2.last_seen_at, u2.created_at) DESC
+                    LIMIT 1
+                ),
+                (
+                    SELECT NULLIF(wal.roblox_username, '')
+                    FROM web_account_links wal
+                    WHERE gb.external_user_id IS NOT NULL AND wal.roblox_user_id = gb.external_user_id
+                    LIMIT 1
+                )
+            ) AS external_username
+        FROM global_bans gb
+        LEFT JOIN users u_direct ON u_direct.id = gb.user_id
+        LEFT JOIN external_links el_direct ON el_direct.user_id = u_direct.id
+        WHERE gb.expires_at IS NULL OR gb.expires_at > ?1
+        ORDER BY gb.created_at DESC
         LIMIT 100
         "#,
     )
@@ -2058,6 +2121,9 @@ pub async fn list_active_bans(pool: &SqlitePool) -> Result<Vec<ActiveBanRow>, Ap
             id: r.try_get("id")?,
             user_id: r.try_get("user_id")?,
             external_user_id: r.try_get("external_user_id")?,
+            username: r.try_get("username")?,
+            display_name: r.try_get("display_name")?,
+            external_username: r.try_get("external_username")?,
             has_ip: ip.is_some(),
             has_hwid: hwid.is_some(),
             reason: r.try_get("reason")?,
@@ -4681,9 +4747,19 @@ async fn load_linked_profiles_for_account(
             wal.linked_at,
             u.last_ip_hash,
             u.last_hwid_hash,
+            u.active_badge,
+            COALESCE(u.hide_verification, 0) AS hide_verification,
             u.custom_prefix,
             u.custom_prefix_color,
+            u.custom_nick,
+            u.custom_suffix,
+            u.custom_suffix_color,
             u.role_color,
+            (
+                SELECT v.note FROM verified_external_ids v
+                WHERE v.external_user_id = wal.roblox_user_id
+                LIMIT 1
+            ) AS verified_note,
             CASE
                 WHEN EXISTS (
                     SELECT 1 FROM external_links el
@@ -4712,6 +4788,7 @@ async fn load_linked_profiles_for_account(
         let last_ip: Option<String> = r.try_get("last_ip_hash")?;
         let last_hwid: Option<String> = r.try_get("last_hwid_hash")?;
         let is_verif: i64 = r.try_get("is_verif")?;
+        let hide_verif: i64 = r.try_get("hide_verification")?;
 
         let is_banned = sqlx::query(
             r#"
@@ -4745,9 +4822,15 @@ async fn load_linked_profiles_for_account(
             link_method: r.try_get("link_method")?,
             linked_at: r.try_get("linked_at")?,
             verified: is_verif != 0,
+            verified_note: r.try_get("verified_note")?,
+            hide_verification: hide_verif != 0,
+            active_badge: r.try_get("active_badge")?,
             is_banned,
             custom_prefix: r.try_get("custom_prefix")?,
             custom_prefix_color: r.try_get("custom_prefix_color")?,
+            custom_nick: r.try_get("custom_nick")?,
+            custom_suffix: r.try_get("custom_suffix")?,
+            custom_suffix_color: r.try_get("custom_suffix_color")?,
             role_color: r.try_get("role_color")?,
         });
     }

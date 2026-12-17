@@ -343,8 +343,14 @@
   margin-left: 4px;
 }
 
-.real-nick {
+.real-nick,
+.real-msg-line .msg-nick,
+.real-setting-profile-line .msg-nick {
   font-weight: 600;
+}
+
+.real-msg-line .msg-nick-grad {
+  filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.78));
 }
 
 .real-colon {

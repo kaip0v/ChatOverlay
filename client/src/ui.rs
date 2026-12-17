@@ -5,6 +5,7 @@ use crate::config::{
 use crate::emoji::{active_emoji_query, EmojiRegistry, TextOrEmoji};
 use crate::game_adapter::GameLogAdapter;
 use crate::hwid::compute_hwid_hash;
+use crate::i18n::{apply_language_pref, current_lang, t, AppLanguage, Lang};
 use crate::logger::export_log_for_viewing;
 use crate::net::{NetCommand, NetEvent, NetHandle};
 use crate::discord_rpc::{DiscordRpcHandle, RpcSnapshot};
@@ -372,7 +373,6 @@ impl ChatOverlayApp {
         let tray = TrayHandle::spawn(
             cc.egui_ctx.clone(),
             win32.own_hwnd_shared.clone(),
-            config.discord_rpc_enabled,
         );
 
         let effective_api = config.effective_api_base();
@@ -1245,25 +1245,35 @@ impl ChatOverlayApp {
                         .map(|m| m.version != manifest.version)
                         .unwrap_or(true);
                     self.update_busy = false;
-                    self.update_status_note = Some(format!("Доступна v{}", manifest.version));
+                    self.update_status_note = Some(format!(
+                        "{} v{}",
+                        t("Доступна", "Available"),
+                        manifest.version
+                    ));
                     if (manifest.mandatory || self.version_unsupported) && !self.update_busy {
                         self.update_busy = true;
                         self.available_update = Some(manifest.clone());
                         self.net.send(NetCommand::InstallUpdate(manifest));
                     } else {
                         if is_new_ver {
-                            self.push_info_toast(format!(
-                                "Вышло обновление v{} — нажмите «Обновить»",
-                                manifest.version
-                            ));
+                            self.push_info_toast(match current_lang() {
+                                Lang::Ru => format!("Вышло обновление v{} — нажмите «Обновить»", manifest.version),
+                                Lang::En => format!("Update v{} is available — click \"Update\"", manifest.version),
+                            });
                         }
                         self.available_update = Some(manifest);
                     }
                 }
                 NetEvent::UpdateUpToDate => {
                     self.update_busy = false;
-                    self.update_status_note = Some(format!("Установлена актуальная версия v{CURRENT_VERSION}"));
-                    self.push_info_toast(format!("Обновлений нет (v{CURRENT_VERSION})"));
+                    self.update_status_note = Some(match current_lang() {
+                        Lang::Ru => format!("Установлена актуальная версия v{CURRENT_VERSION}"),
+                        Lang::En => format!("Up to date (v{CURRENT_VERSION})"),
+                    });
+                    self.push_info_toast(match current_lang() {
+                        Lang::Ru => format!("Обновлений нет (v{CURRENT_VERSION})"),
+                        Lang::En => format!("No updates available (v{CURRENT_VERSION})"),
+                    });
                 }
                 NetEvent::UpdateProgress(msg) => {
                     self.update_busy = true;
@@ -1328,14 +1338,20 @@ impl ChatOverlayApp {
                     self.web_link_busy = false;
                     self.web_link_confirm_code = Some(confirm_code);
                     open_external_url(&open_url);
-                    self.push_toast("Откройте браузер для подтверждения привязки".to_string(), false);
+                    self.push_toast(
+                        t("Откройте браузер для подтверждения привязки", "Open your browser to confirm account linking").to_string(),
+                        false,
+                    );
                 }
                 NetEvent::WebLinkCodeRedeemed { roblox_username } => {
                     self.web_link_busy = false;
                     self.web_link_code_input.clear();
                     self.web_link_confirm_code = None;
                     self.push_toast(
-                        format!("@{roblox_username} успешно привязан к кабинету сайта"),
+                        match current_lang() {
+                            Lang::Ru => format!("@{roblox_username} успешно привязан к кабинету сайта"),
+                            Lang::En => format!("@{roblox_username} linked to your web cabinet"),
+                        },
                         false,
                     );
                 }
@@ -1364,27 +1380,6 @@ impl ChatOverlayApp {
                     self.pending_ui_scale = Some(self.config.ui_scale);
                     self.modal = ModalPanel::Settings;
                     self.win32.focus_overlay();
-                }
-                TrayAction::ToggleDiscordRpc(enabled) => {
-                    self.config.discord_rpc_enabled = enabled;
-                    self.config.save();
-                    self.tray.set_discord_rpc_enabled(enabled);
-                    let (label, color) = if enabled {
-                        (
-                            "Discord Rich Presence включён",
-                            Color32::from_rgb(0x4E, 0xCC, 0xA3),
-                        )
-                    } else {
-                        (
-                            "Discord Rich Presence выключен",
-                            Color32::from_rgb(0x94, 0xA3, 0xB8),
-                        )
-                    };
-                    self.toast = Some((
-                        label.to_string(),
-                        color,
-                        Instant::now() + Duration::from_secs(3),
-                    ));
                 }
             }
         }
@@ -1464,14 +1459,14 @@ impl ChatOverlayApp {
                     game_username: self.game_logs.state.game_username.clone(),
                     display_name: self.game_logs.state.game_display_name.clone(),
                 });
-                self.push_toast("Подключение к серверу...".to_string(), true);
+                self.push_toast(t("Подключение к серверу...", "Connecting to server...").to_string(), true);
             } else {
-                self.push_toast("Зайдите в игру, чтобы писать в чат".to_string(), true);
+                self.push_toast(t("Зайдите в игру, чтобы писать в чат", "Join a game to send messages").to_string(), true);
             }
             return;
         }
         let Some(room_id) = self.current_target_room_id() else {
-            self.push_toast("Зайдите на сервер игры, чтобы писать в чат".to_string(), true);
+            self.push_toast(t("Зайдите на сервер игры, чтобы писать в чат", "Join a game server to send messages").to_string(), true);
             self.input_text.clear();
             self.close_input();
             return;
@@ -1927,6 +1922,7 @@ impl ChatOverlayApp {
             job_id: self.game_logs.state.job_id.clone(),
             room_site_visible: self.active_room_site_visible,
             room_online_count: self.room_online_count,
+            lang: current_lang(),
         });
         let should_show = if self.config.only_when_game_active {
             target.running_and_visible && target.foreground
@@ -2157,9 +2153,9 @@ impl ChatOverlayApp {
                                     pill_tooltip = Some((
                                         r1,
                                         if self.chat_collapsed {
-                                            "Открыть чат"
+                                            t("Открыть чат", "Open chat")
                                         } else {
-                                            "Закрыть чат"
+                                            t("Закрыть чат", "Close chat")
                                         },
                                     ));
                                 }
@@ -2194,7 +2190,7 @@ impl ChatOverlayApp {
                                 if resp2.hovered() || self.modal != ModalPanel::None {
                                     if resp2.hovered() {
                                         top_hovered = true;
-                                        pill_tooltip = Some((r2, "Настройки"));
+                                        pill_tooltip = Some((r2, t("Настройки", "Settings")));
                                     }
                                     ui.painter().circle_filled(
                                         r2.center(),
@@ -2472,7 +2468,7 @@ impl ChatOverlayApp {
                                     if has_tabs {
                                         ui.add_space(28.0 * scale);
                                     }
-                                    let hint = match &self.active_tab {
+                                    match &self.active_tab {
                                         ChatTab::Dm(rid) => {
                                             let peer = self
                                                 .dm_threads
@@ -2485,27 +2481,96 @@ impl ChatOverlayApp {
                                                         .unwrap_or(t.peer_name.as_str())
                                                 })
                                                 .unwrap_or("игроком");
-                                            format!("Личный чат с {peer} — напишите сообщение ниже")
+                                            let hint = match current_lang() {
+                                                Lang::Ru => format!("Личный чат с {peer} — напишите сообщение ниже"),
+                                                Lang::En => format!("Private chat with {peer} — type a message below"),
+                                            };
+                                            shadowed_label(
+                                                ui,
+                                                &hint,
+                                                13.0 * scale,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, (190.0 * fade).round() as u8),
+                                                false,
+                                            );
+                                        }
+                                        ChatTab::General if self.active_room_id.is_some() => {
+                                            let hint = if self.config.bare_slash_hotkey {
+                                                t("Чат сервера — нажмите / чтобы написать", "Server chat — press / to type")
+                                            } else {
+                                                t("Чат сервера — нажмите на строку ввода, чтобы написать", "Server chat — click the input box to type")
+                                            };
+                                            shadowed_label(
+                                                ui,
+                                                hint,
+                                                13.0 * scale,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, (190.0 * fade).round() as u8),
+                                                false,
+                                            );
                                         }
                                         ChatTab::General => {
-                                            if self.active_room_id.is_some() {
-                                                if self.config.bare_slash_hotkey {
-                                                    "Чат сервера — нажмите / чтобы написать".to_string()
-                                                } else {
-                                                    "Чат сервера — нажмите на строку ввода, чтобы написать".to_string()
-                                                }
-                                            } else {
-                                                "Чат подключится автоматически при входе на сервер".to_string()
-                                            }
+                                            let card_alpha = (128.0 * fade).round() as u8;
+                                            let text_alpha = (238.0 * fade).round() as u8;
+                                            let sub_alpha = (195.0 * fade).round() as u8;
+                                            egui::Frame::NONE
+                                                .fill(Color32::from_rgba_unmultiplied(0, 0, 0, card_alpha))
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(rounding)
+                                                .inner_margin(Margin::symmetric(
+                                                    (11.0 * scale).round() as i8,
+                                                    (9.0 * scale).round() as i8,
+                                                ))
+                                                .show(ui, |ui| {
+                                                    ui.set_width((chat_width - 42.0 * scale).max(200.0));
+                                                    ui.spacing_mut().item_spacing.y = 4.5 * scale;
+                                                    ui.label(
+                                                        RichText::new(t(
+                                                            "Чат автоматически подключится при входе на сервер",
+                                                            "Chat will connect automatically when you join a server",
+                                                        ))
+                                                        .font(semibold_font(12.5 * scale))
+                                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, text_alpha)),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(t(
+                                                            "Если вы уже в игре, но чат не появился:\n• Закройте Roblox и ChatOverlay — значок ChatOverlay находится в трее (возле часов в правом нижнем углу экрана, нажмите ПКМ → «Выход»)\n• Запустите по очереди: сначала ChatOverlay, затем Roblox — либо перезайдите на сервер",
+                                                            "Already in a game, but chat didn't appear?\n• Close Roblox and ChatOverlay — find the ChatOverlay icon in the system tray (near the clock at the bottom-right, right-click → Exit)\n• Launch in order: ChatOverlay first, then Roblox — or rejoin the server",
+                                                        ))
+                                                        .size(11.5 * scale)
+                                                        .color(Color32::from_rgba_unmultiplied(214, 222, 235, sub_alpha)),
+                                                    );
+                                                    ui.add_space(1.5 * scale);
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                                                        ui.label(
+                                                            RichText::new(t("Проблема осталась?", "Still need help?"))
+                                                                .size(11.0 * scale)
+                                                                .color(Color32::from_rgba_unmultiplied(178, 188, 204, sub_alpha)),
+                                                        );
+                                                        let btn_fill = Color32::from_rgba_unmultiplied(
+                                                            0x22,
+                                                            0x9E,
+                                                            0xD9,
+                                                            (175.0 * fade).round() as u8,
+                                                        );
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new(t("Поддержка в Telegram", "Telegram Support"))
+                                                                        .font(semibold_font(11.0 * scale))
+                                                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, text_alpha)),
+                                                                )
+                                                                .fill(btn_fill)
+                                                                .corner_radius(btn_rounding),
+                                                            )
+                                                            .on_hover_text("https://t.me/getoverlay?direct")
+                                                            .clicked()
+                                                        {
+                                                            open_external_url("https://t.me/getoverlay?direct");
+                                                        }
+                                                    });
+                                                });
                                         }
-                                    };
-                                    shadowed_label(
-                                        ui,
-                                        &hint,
-                                        13.0 * scale,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, (190.0 * fade).round() as u8),
-                                        false,
-                                    );
+                                    }
                                 }
 
                                 let mut ann_idx = 0usize;
@@ -2670,9 +2735,9 @@ impl ChatOverlayApp {
                                                 )
                                             };
                                             let gen_label = if gen_unread {
-                                                format!("Общий ({})", self.unread_general)
+                                                format!("{} ({})", t("Общий", "General"), self.unread_general)
                                             } else {
-                                                "Общий".to_string()
+                                                t("Общий", "General").to_string()
                                             };
                                             egui::Frame::NONE
                                                 .fill(gen_bg)
@@ -3074,13 +3139,16 @@ impl ChatOverlayApp {
                                                             .unwrap_or(t.peer_name.as_str())
                                                     })
                                                     .unwrap_or("PM");
-                                                format!("Сообщение для {peer}...")
+                                                match current_lang() {
+                                                    Lang::Ru => format!("Сообщение для {peer}..."),
+                                                    Lang::En => format!("Message {peer}..."),
+                                                }
                                             }
                                             ChatTab::General => {
                                                 if self.config.bare_slash_hotkey {
-                                                    "Чтобы писать, нажмите сюда или на кнопку /".to_string()
+                                                    t("Чтобы писать, нажмите сюда или на кнопку /", "Click here or press / to type").to_string()
                                                 } else {
-                                                    "Чтобы писать, нажмите сюда".to_string()
+                                                    t("Чтобы писать, нажмите сюда", "Click here to type").to_string()
                                                 }
                                             }
                                         };
@@ -3620,9 +3688,12 @@ impl ChatOverlayApp {
                                     let label = if self.update_busy {
                                         self.update_status_note
                                             .clone()
-                                            .unwrap_or_else(|| "Обновление...".to_string())
+                                            .unwrap_or_else(|| t("Обновление...", "Updating...").to_string())
                                     } else {
-                                        format!("Доступно обновление v{}", manifest.version)
+                                        match current_lang() {
+                                            Lang::Ru => format!("Доступно обновление v{}", manifest.version),
+                                            Lang::En => format!("Update v{} available", manifest.version),
+                                        }
                                     };
                                     ui.label(
                                         RichText::new(label)
@@ -3634,7 +3705,7 @@ impl ChatOverlayApp {
                                             && ui
                                                 .add(
                                                     egui::Button::new(
-                                                        RichText::new("Обновить")
+                                                        RichText::new(t("Обновить", "Update"))
                                                             .font(semibold_font(11.5 * scale))
                                                             .color(Color32::WHITE),
                                                     )
@@ -3661,9 +3732,12 @@ impl ChatOverlayApp {
                                 ui.set_width(chat_width - 20.0 * scale);
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Сервер не отвечает — новости и обновления на GitHub")
-                                            .font(semibold_font(11.5 * scale))
-                                            .color(Color32::WHITE),
+                                        RichText::new(t(
+                                            "Сервер не отвечает — новости и обновления на GitHub",
+                                            "Server unreachable — news and updates on GitHub",
+                                        ))
+                                        .font(semibold_font(11.5 * scale))
+                                        .color(Color32::WHITE),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui
@@ -4101,7 +4175,7 @@ impl ChatOverlayApp {
                         let header_resp = show_extend_hover_tip(
                             ui.interact(header_frame.response.rect, header_id, egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand),
-                            "Нажмите, чтобы скопировать ник и ID",
+                            t("Нажмите, чтобы скопировать ник и ID", "Click to copy username and ID"),
                             scale,
                         );
                         ui.ctx()
@@ -4109,13 +4183,20 @@ impl ChatOverlayApp {
                         if header_resp.clicked() {
                             let label = format!("{shown_nick} (@{secondary_handle}, ID:{ext_id})");
                             ctx.copy_text(label);
-                            self.push_toast("Ник и ID скопированы".to_string(), false);
+                            self.push_toast(t("Ник и ID скопированы", "Username and ID copied").to_string(), false);
                             close_menu = true;
                         }
 
                         ui.add_space(2.0 * scale);
 
-                        if ctx_menu_action(ui, CtxIcon::Mention, &format!("Упомянуть (@{mention_handle})"), scale, item_r, false) {
+                        if ctx_menu_action(
+                            ui,
+                            CtxIcon::Mention,
+                            &format!("{} (@{mention_handle})", t("Упомянуть", "Mention")),
+                            scale,
+                            item_r,
+                            false,
+                        ) {
                             if !self.input_text.is_empty()
                                 && !self.input_text.chars().last().map(|c| c.is_whitespace()).unwrap_or(true)
                             {
@@ -4133,16 +4214,16 @@ impl ChatOverlayApp {
                         }
 
                         if !is_self {
-                            if ctx_menu_action(ui, CtxIcon::Dm, "Личное сообщение", scale, item_r, false) {
+                            if ctx_menu_action(ui, CtxIcon::Dm, t("Личное сообщение", "Direct message"), scale, item_r, false) {
                                 self.open_dm_with(&menu.message.author);
                                 opened_input_for_mention = true;
                                 close_menu = true;
                             }
                         }
 
-                        if ctx_menu_action(ui, CtxIcon::Copy, "Копировать сообщение", scale, item_r, false) {
+                        if ctx_menu_action(ui, CtxIcon::Copy, t("Копировать сообщение", "Copy message"), scale, item_r, false) {
                             ctx.copy_text(menu.message.text.clone());
-                            self.push_toast("Сообщение скопировано".to_string(), false);
+                            self.push_toast(t("Сообщение скопировано", "Message copied").to_string(), false);
                             close_menu = true;
                         }
 
@@ -4159,7 +4240,7 @@ impl ChatOverlayApp {
                             );
                             ui.add_space(2.0 * scale);
 
-                            if ctx_menu_action(ui, CtxIcon::Report, "Пожаловаться", scale, item_r, true) {
+                            if ctx_menu_action(ui, CtxIcon::Report, t("Пожаловаться", "Report"), scale, item_r, true) {
                                 self.report_draft = Some(ReportDraft {
                                     room_id: menu.message.room_id.clone(),
                                     message_id: menu.message.id.clone(),
@@ -4172,7 +4253,7 @@ impl ChatOverlayApp {
 
                             if self.is_admin {
                                 if let Some(ref eid) = menu.message.author.external_user_id {
-                                    if ctx_menu_action(ui, CtxIcon::Shield, "Модерация / Бан по ID", scale, item_r, true) {
+                                    if ctx_menu_action(ui, CtxIcon::Shield, t("Модерация / Бан по ID", "Moderation / Ban by ID"), scale, item_r, true) {
                                         self.admin_ban_ext_id = eid.clone();
                                         self.modal = ModalPanel::AdminReports;
                                         self.net.send(NetCommand::FetchReports);
@@ -4216,12 +4297,12 @@ impl ChatOverlayApp {
 
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("Пожаловаться на {}", draft.author_label))
+                RichText::new(format!("{} {}", t("Пожаловаться на", "Report"), draft.author_label))
                     .font(semibold_font(13.5 * scale))
                     .color(Color32::WHITE),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Отмена").clicked() {
+                if ui.button(t("Отмена", "Cancel")).clicked() {
                     close = true;
                 }
             });
@@ -4233,15 +4314,19 @@ impl ChatOverlayApp {
         );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            for quick in ["Спам / флуд", "Оскорбления", "Скам / ссылки"] {
+            let quick_reasons = match current_lang() {
+                Lang::Ru => ["Спам / флуд", "Оскорбления", "Скам / ссылки"],
+                Lang::En => ["Spam / flood", "Harassment", "Scam / links"],
+            };
+            for quick in quick_reasons {
                 if ui.button(quick).clicked() {
                     submit_reason = Some(quick.to_string());
                 }
             }
         });
         ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut draft.custom_reason).hint_text("Своя причина..."));
-            if ui.button("Отправить").clicked() && !draft.custom_reason.trim().is_empty() {
+            ui.add(TextEdit::singleline(&mut draft.custom_reason).hint_text(t("Своя причина...", "Custom reason...")));
+            if ui.button(t("Отправить", "Send")).clicked() && !draft.custom_reason.trim().is_empty() {
                 submit_reason = Some(draft.custom_reason.trim().to_string());
             }
         });
@@ -4285,7 +4370,7 @@ impl ChatOverlayApp {
                 // ── Заголовок ────────────────────────────────────────────────
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Настройки ChatOverlay  v{CURRENT_VERSION}"))
+                        RichText::new(format!("{}  v{CURRENT_VERSION}", t("Настройки ChatOverlay", "ChatOverlay Settings")))
                             .font(semibold_font(15.0 * scale))
                             .color(Color32::WHITE),
                     );
@@ -4299,16 +4384,16 @@ impl ChatOverlayApp {
                         };
                         ui.painter().rect_filled(x_rect, btn_rounding, x_bg);
                         draw_close_icon(ui.painter(), x_rect.center(), scale, Color32::WHITE);
-                        if show_extend_hover_tip(x_resp, "Закрыть настройки", scale).clicked() {
+                        if show_extend_hover_tip(x_resp, t("Закрыть настройки", "Close settings"), scale).clicked() {
                             self.pending_ui_scale = None;
                             self.modal = ModalPanel::None;
                             self.win32.return_focus_to_game();
                         }
 
                         let server_online_label = if self.active_room_id.is_some() {
-                            format!("На сервере: {}", self.room_online_count.max(1))
+                            format!("{}: {}", t("На сервере", "On server"), self.room_online_count.max(1))
                         } else {
-                            "На сервере: —".to_string()
+                            format!("{}: —", t("На сервере", "On server"))
                         };
                         let srv_resp = ui
                             .add(
@@ -4327,18 +4412,22 @@ impl ChatOverlayApp {
                         let was_open = ctx.memory(|m| m.data.get_temp::<bool>(was_open_id).unwrap_or(false));
                         let prev_popup_rect = ctx.memory(|m| m.area_rect(popup_id));
                         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                        let pointer_on_label = pointer_pos.is_some_and(|p| srv_resp.rect.expand(2.0 * scale).contains(p));
                         let pointer_in_popup = was_open
                             && prev_popup_rect.zip(pointer_pos).is_some_and(|(r, p)| {
-                                // Keep open when moving from the "На сервере: N" label down into the popup
-                                let with_bridge = egui::Rect::from_min_max(
-                                    Pos2::new(r.min.x.min(srv_resp.rect.min.x), srv_resp.rect.min.y.min(r.min.y)),
-                                    Pos2::new(r.max.x.max(srv_resp.rect.max.x), r.max.y),
-                                );
-                                with_bridge.expand(4.0 * scale).contains(p)
+                                // Only keep open inside the popup itself or the narrow gap directly under "На сервере: N"
+                                let in_popup = r.expand(2.0 * scale).contains(p);
+                                let gap_min_y = srv_resp.rect.max.y.min(r.min.y);
+                                let gap_max_y = r.min.y.max(srv_resp.rect.max.y);
+                                let in_gap = p.x >= srv_resp.rect.min.x - 2.0 * scale
+                                    && p.x <= srv_resp.rect.max.x + 2.0 * scale
+                                    && p.y >= gap_min_y
+                                    && p.y <= gap_max_y + 2.0 * scale;
+                                in_popup || in_gap
                             });
                         let now_sec = ctx.input(|i| i.time);
-                        let hover_until = if srv_resp.hovered() || pointer_in_popup {
-                            let next = now_sec + 0.14;
+                        let hover_until = if pointer_on_label || pointer_in_popup {
+                            let next = now_sec + 0.06;
                             ctx.memory_mut(|m| m.data.insert_temp(hover_until_id, next));
                             next
                         } else if was_open {
@@ -4347,34 +4436,38 @@ impl ChatOverlayApp {
                             0.0
                         };
                         let show_members_popup = now_sec <= hover_until;
+                        if show_members_popup != was_open {
+                            ctx.request_repaint();
+                        }
                         ctx.memory_mut(|m| m.data.insert_temp(was_open_id, show_members_popup));
                         if show_members_popup {
-                            let popup_w = 238.0 * scale;
+                            let popup_w = 248.0 * scale;
                             let screen = ctx.screen_rect();
-                            let raw_top_right = srv_resp.rect.right_bottom() + Vec2::new(0.0, 5.0 * scale);
+                            let raw_top_right = srv_resp.rect.right_bottom() + Vec2::new(0.0, 4.0 * scale);
                             let left = (raw_top_right.x - popup_w)
                                 .clamp(4.0, (screen.max.x - popup_w - 6.0).max(4.0));
                             let top = raw_top_right
                                 .y
                                 .clamp(4.0, (screen.max.y - 120.0 * scale).max(4.0));
                             let members_scroll_max_h =
-                                (screen.max.y - top - 36.0 * scale).max(180.0 * scale);
+                                (screen.max.y - top - 16.0 * scale).max(200.0 * scale);
                             let members = self.collect_online_member_profiles();
                             let time_sec = now_sec;
                             let item_r = CornerRadius::same((5.0 * scale).round() as u8);
                             let outer_r = CornerRadius::same((10.0 * scale).round() as u8);
+                            let est_list_h = (members.len() as f32) * (41.0 * scale) + 4.0 * scale;
                             let popup_area = egui::Area::new(popup_id)
                                 .fixed_pos(Pos2::new(left, top))
-                                .order(egui::Order::Foreground)
+                                .order(egui::Order::Tooltip)
                                 .show(ctx, |ui| {
                                     egui::Frame::NONE
-                                        .fill(Color32::from_rgba_unmultiplied(10, 11, 16, 168))
+                                        .fill(Color32::from_rgba_unmultiplied(10, 11, 16, 232))
                                         .stroke(Stroke::NONE)
                                         .shadow(egui::Shadow {
                                             offset: [0, 6],
                                             blur: 18,
                                             spread: 0,
-                                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
                                         })
                                         .corner_radius(outer_r)
                                         .inner_margin(Margin::same((6.0 * scale).round() as i8))
@@ -4382,9 +4475,9 @@ impl ChatOverlayApp {
                                             ui.set_width(popup_w);
                                             ui.spacing_mut().item_spacing.y = 3.0 * scale;
                                             let header_text = if self.active_room_id.is_some() {
-                                                format!("Игроки с ChatOverlay ({})", members.len())
+                                                format!("{} ({})", t("Игроки с ChatOverlay", "Players with ChatOverlay"), members.len())
                                             } else {
-                                                "Нет активного сервера Roblox".to_string()
+                                                t("Нет активного сервера Roblox", "No active Roblox server").to_string()
                                             };
                                             ui.label(
                                                 RichText::new(header_text)
@@ -4394,77 +4487,41 @@ impl ChatOverlayApp {
                                             if members.is_empty() {
                                                 ui.label(
                                                     RichText::new(if self.active_room_id.is_some() {
-                                                        "Загрузка списка участников..."
+                                                        t("Загрузка списка участников...", "Loading members...")
                                                     } else {
-                                                        "Зайдите на сервер в Roblox, чтобы увидеть игроков"
+                                                        t("Зайдите на сервер в Roblox, чтобы увидеть игроков", "Join a Roblox server to see players")
                                                     })
                                                     .size(10.5 * scale)
                                                     .color(Color32::from_rgb(0xC2, 0xCA, 0xD8)),
                                                 );
                                             } else {
-                                                ScrollArea::vertical()
-                                                    .id_salt("settings_room_members_scroll")
-                                                    .max_height(members_scroll_max_h)
-                                                    .auto_shrink([false, true])
-                                                    .show(ui, |ui| {
-                                                        ui.spacing_mut().item_spacing.y = 3.0 * scale;
-                                                        let nick_font = semibold_font(12.0 * scale);
-                                                        for member in &members {
-                                                            let card_id = ui.id().with(("srv_member", &member.id));
-                                                            let hovered = ui.ctx().memory(|m| {
-                                                                m.data.get_temp::<bool>(card_id).unwrap_or(false)
-                                                            });
-                                                            let card_frame = egui::Frame::NONE
-                                                                .fill(if hovered {
-                                                                    Color32::from_rgb(50, 53, 62)
-                                                                } else {
-                                                                    Color32::from_rgb(38, 40, 47)
-                                                                })
-                                                                .corner_radius(item_r)
-                                                                .inner_margin(Margin::symmetric(
-                                                                    (7.0 * scale).round() as i8,
-                                                                    (5.0 * scale).round() as i8,
-                                                                ))
-                                                                .show(ui, |ui| {
-                                                                    ui.set_width(ui.available_width());
-                                                                    self.render_user_nick_line(
-                                                                        ui,
-                                                                        member,
-                                                                        scale,
-                                                                        &nick_font,
-                                                                        time_sec,
-                                                                    );
-                                                                    let handle = member
-                                                                        .external_username
-                                                                        .as_deref()
-                                                                        .unwrap_or(&member.username);
-                                                                    let ext_id = member
-                                                                        .external_user_id
-                                                                        .as_deref()
-                                                                        .unwrap_or("—");
-                                                                    ui.label(
-                                                                        RichText::new(format!("@{handle} • ID: {ext_id}"))
-                                                                            .size(10.0 * scale)
-                                                                            .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
-                                                                    );
-                                                                });
-                                                            let resp = show_extend_hover_tip(
-                                                                ui.interact(
-                                                                    card_frame.response.rect,
-                                                                    card_id,
-                                                                    egui::Sense::click(),
-                                                                )
-                                                                .on_hover_cursor(egui::CursorIcon::PointingHand),
-                                                                "Нажмите, чтобы скопировать ник и ID",
-                                                                scale,
-                                                            );
-                                                            ui.ctx().memory_mut(|m| {
-                                                                m.data.insert_temp(card_id, resp.hovered())
-                                                            });
-                                                            if resp.clicked() {
-                                                                let shown = effective_user_nick(
+                                                let nick_font = semibold_font(12.0 * scale);
+                                                let mut render_cards = |ui: &mut egui::Ui| {
+                                                    ui.spacing_mut().item_spacing.y = 3.0 * scale;
+                                                    for member in &members {
+                                                        let card_id = ui.id().with(("srv_member", &member.id));
+                                                        let hovered = ui.ctx().memory(|m| {
+                                                            m.data.get_temp::<bool>(card_id).unwrap_or(false)
+                                                        });
+                                                        let card_frame = egui::Frame::NONE
+                                                            .fill(if hovered {
+                                                                Color32::from_rgb(50, 53, 62)
+                                                            } else {
+                                                                Color32::from_rgb(38, 40, 47)
+                                                            })
+                                                            .corner_radius(item_r)
+                                                            .inner_margin(Margin::symmetric(
+                                                                (7.0 * scale).round() as i8,
+                                                                (5.0 * scale).round() as i8,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(ui.available_width());
+                                                                self.render_user_nick_line(
+                                                                    ui,
                                                                     member,
-                                                                    self.config.show_username,
+                                                                    scale,
+                                                                    &nick_font,
+                                                                    time_sec,
                                                                 );
                                                                 let handle = member
                                                                     .external_username
@@ -4474,16 +4531,58 @@ impl ChatOverlayApp {
                                                                     .external_user_id
                                                                     .as_deref()
                                                                     .unwrap_or("—");
-                                                                ctx.copy_text(format!(
-                                                                    "{shown} (@{handle}, ID:{ext_id})"
-                                                                ));
-                                                                self.push_toast(
-                                                                    "Ник и ID скопированы".to_string(),
-                                                                    false,
+                                                                ui.label(
+                                                                    RichText::new(format!("@{handle} • ID: {ext_id}"))
+                                                                        .size(10.0 * scale)
+                                                                        .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
                                                                 );
-                                                            }
+                                                            });
+                                                        let resp = show_extend_hover_tip(
+                                                            ui.interact(
+                                                                card_frame.response.rect,
+                                                                card_id,
+                                                                egui::Sense::click(),
+                                                            )
+                                                            .on_hover_cursor(egui::CursorIcon::PointingHand),
+                                                            t("Нажмите, чтобы скопировать ник и ID", "Click to copy username and ID"),
+                                                            scale,
+                                                        );
+                                                        ui.ctx().memory_mut(|m| {
+                                                            m.data.insert_temp(card_id, resp.hovered())
+                                                        });
+                                                        if resp.clicked() {
+                                                            let shown = effective_user_nick(
+                                                                member,
+                                                                self.config.show_username,
+                                                            );
+                                                            let handle = member
+                                                                .external_username
+                                                                .as_deref()
+                                                                .unwrap_or(&member.username);
+                                                            let ext_id = member
+                                                                .external_user_id
+                                                                .as_deref()
+                                                                .unwrap_or("—");
+                                                            ctx.copy_text(format!(
+                                                                "{shown} (@{handle}, ID:{ext_id})"
+                                                            ));
+                                                            self.push_toast(
+                                                                t("Ник и ID скопированы", "Username and ID copied").to_string(),
+                                                                false,
+                                                            );
                                                         }
-                                                    });
+                                                    }
+                                                };
+                                                if est_list_h <= members_scroll_max_h {
+                                                    render_cards(ui);
+                                                } else {
+                                                    ScrollArea::vertical()
+                                                        .id_salt("settings_room_members_scroll")
+                                                        .max_height(members_scroll_max_h)
+                                                        .min_scrolled_height(members_scroll_max_h)
+                                                        .auto_shrink([false, false])
+                                                        .show(ui, render_cards);
+                                                }
                                             }
                                         });
                                 });
@@ -4494,7 +4593,7 @@ impl ChatOverlayApp {
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Модерация")
+                                        RichText::new(t("Модерация", "Moderation"))
                                             .font(semibold_font(12.0 * scale))
                                             .color(Color32::WHITE),
                                     )
@@ -4535,7 +4634,7 @@ impl ChatOverlayApp {
                                         active_inst_room.is_some(),
                                         egui::Checkbox::new(
                                             &mut hide_on_site,
-                                            RichText::new("Скрыть нынешний сервер")
+                                            RichText::new(t("Скрыть нынешний сервер", "Hide current server"))
                                                 .font(semibold_font(12.0 * scale))
                                                 .color(Color32::WHITE),
                                         ),
@@ -4552,7 +4651,7 @@ impl ChatOverlayApp {
                                 } else if active_inst_room.is_none() {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
-                                            RichText::new("зайдите на сервер")
+                                            RichText::new(t("зайдите на сервер", "join a server"))
                                                 .size(10.5 * scale)
                                                 .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
                                         );
@@ -4578,7 +4677,7 @@ impl ChatOverlayApp {
                             }
                         })
                         .or(self.game_logs.state.game_username.as_deref())
-                        .unwrap_or("Определяется...");
+                        .unwrap_or(t("Определяется...", "Detecting..."));
                     let uname = self
                         .current_user
                         .as_ref()
@@ -4656,7 +4755,7 @@ impl ChatOverlayApp {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("Профиль в чате")
+                                    RichText::new(t("Профиль в чате", "Chat Profile"))
                                         .font(semibold_font(11.5 * scale))
                                         .color(Color32::WHITE),
                                 );
@@ -4790,7 +4889,7 @@ impl ChatOverlayApp {
                                     ui.spacing_mut().item_spacing.x = 6.0 * scale;
                                     draw_verified_checkmark_inline(ui, scale * 0.95, verified_note.as_deref());
                                     ui.label(
-                                        RichText::new("Верификация")
+                                        RichText::new(t("Верификация", "Verification"))
                                             .font(semibold_font(12.5 * scale))
                                             .color(Color32::from_rgb(0x60, 0xA5, 0xFA)),
                                     );
@@ -4798,7 +4897,7 @@ impl ChatOverlayApp {
                                         if ui
                                             .checkbox(
                                                 &mut hide_verif,
-                                                RichText::new("Скрыть визуально для всех")
+                                                RichText::new(t("Скрыть визуально для всех", "Hide visually for everyone"))
                                                     .size(11.5 * scale)
                                                     .color(Color32::WHITE),
                                             )
@@ -4842,7 +4941,7 @@ impl ChatOverlayApp {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("Значок перед именем")
+                                    RichText::new(t("Значок перед именем", "Badge before name"))
                                         .font(semibold_font(12.5 * scale))
                                         .color(Color32::WHITE),
                                 );
@@ -4850,7 +4949,7 @@ impl ChatOverlayApp {
                                     let active_text = current_active
                                         .as_deref()
                                         .map(badge_label)
-                                        .unwrap_or("Скрыт");
+                                        .unwrap_or(t("Скрыт", "Hidden"));
                                     ui.label(
                                         RichText::new(active_text)
                                             .size(11.0 * scale)
@@ -4918,7 +5017,7 @@ impl ChatOverlayApp {
                                             egui::StrokeKind::Outside,
                                         );
                                     }
-                                    if show_extend_hover_tip(resp, "Скрыть значок", scale).clicked() {
+                                    if show_extend_hover_tip(resp, t("Скрыть значок", "Hide badge"), scale).clicked() {
                                         picked_badge = Some(None);
                                     }
                                 });
@@ -4946,7 +5045,7 @@ impl ChatOverlayApp {
                         ui.set_width(ui.available_width());
                         let mut changed = false;
                         ui.label(
-                            RichText::new("Поведение и внешний вид")
+                            RichText::new(t("Поведение и внешний вид", "Behavior & Appearance"))
                                 .font(semibold_font(12.5 * scale))
                                 .color(Color32::WHITE),
                         );
@@ -4954,7 +5053,7 @@ impl ChatOverlayApp {
                         changed |= ui
                             .checkbox(
                                 &mut self.config.rp_mode,
-                                RichText::new("Ролеплей режим (*текст*, /me, /b)")
+                                RichText::new(t("Ролеплей режим (*текст*, /me, /b)", "Roleplay mode (*text*, /me, /b)"))
                                     .size(12.0 * scale)
                                     .color(Color32::WHITE),
                             )
@@ -4962,7 +5061,7 @@ impl ChatOverlayApp {
                         changed |= ui
                             .checkbox(
                                 &mut self.config.bare_slash_hotkey,
-                                RichText::new("Открывать ввод по / (или . в RU раскладке)")
+                                RichText::new(t("Открывать ввод по / (или . в RU раскладке)", "Open chat input with / key"))
                                     .size(12.0 * scale)
                                     .color(Color32::WHITE),
                             )
@@ -4970,7 +5069,7 @@ impl ChatOverlayApp {
                         changed |= ui
                             .checkbox(
                                 &mut self.config.only_when_game_active,
-                                RichText::new("Показывать только при активном окне игры")
+                                RichText::new(t("Показывать только при активном окне игры", "Show only when game window is active"))
                                     .size(12.0 * scale)
                                     .color(Color32::WHITE),
                             )
@@ -4978,7 +5077,7 @@ impl ChatOverlayApp {
                         changed |= ui
                             .checkbox(
                                 &mut self.config.show_username,
-                                RichText::new("Отображать Username вместо DisplayName")
+                                RichText::new(t("Отображать Username вместо DisplayName", "Show Username instead of DisplayName"))
                                     .size(12.0 * scale)
                                     .color(Color32::WHITE),
                             )
@@ -4986,7 +5085,15 @@ impl ChatOverlayApp {
                         changed |= ui
                             .checkbox(
                                 &mut self.config.show_typing_indicator,
-                                RichText::new("Показывать индикатор печати («печатает...»)")
+                                RichText::new(t("Показывать индикатор печати («печатает...»)", "Show typing indicator (\"is typing...\")"))
+                                    .size(12.0 * scale)
+                                    .color(Color32::WHITE),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.discord_rpc_enabled,
+                                RichText::new(t("Статус игры в Discord (Rich Presence)", "Discord Rich Presence"))
                                     .size(12.0 * scale)
                                     .color(Color32::WHITE),
                             )
@@ -4994,7 +5101,7 @@ impl ChatOverlayApp {
                         if ui
                             .checkbox(
                                 &mut self.config.autostart_windows,
-                                RichText::new("Запускать вместе с Windows")
+                                RichText::new(t("Запускать вместе с Windows", "Launch with Windows"))
                                     .size(12.0 * scale)
                                     .color(Color32::WHITE),
                             )
@@ -5002,7 +5109,10 @@ impl ChatOverlayApp {
                         {
                             if let Err(err) = set_windows_autostart(self.config.autostart_windows) {
                                 tracing::warn!(error = %err, "Failed to update Windows autostart");
-                                self.push_toast("Не удалось изменить автозапуск Windows".to_string(), true);
+                                self.push_toast(
+                                    t("Не удалось изменить автозапуск Windows", "Failed to update Windows autostart").to_string(),
+                                    true,
+                                );
                             }
                             changed = true;
                         }
@@ -5011,7 +5121,33 @@ impl ChatOverlayApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0 * scale;
                             ui.label(
-                                RichText::new("Размер текста:")
+                                RichText::new(t("Язык / Language:", "Language / Язык:"))
+                                    .font(semibold_font(11.5 * scale))
+                                    .color(Color32::WHITE),
+                            );
+                            for (opt, lbl) in [
+                                (AppLanguage::Auto, t("Авто", "Auto")),
+                                (AppLanguage::Ru, "Русский"),
+                                (AppLanguage::En, "English"),
+                            ] {
+                                let selected = self.config.language == opt;
+                                if ui
+                                    .selectable_label(selected, RichText::new(lbl).color(Color32::WHITE))
+                                    .clicked()
+                                    && !selected
+                                {
+                                    self.config.language = opt;
+                                    apply_language_pref(opt);
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(3.0 * scale);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0 * scale;
+                            ui.label(
+                                RichText::new(t("Размер текста:", "Text size:"))
                                     .font(semibold_font(11.5 * scale))
                                     .color(Color32::WHITE),
                             );
@@ -5024,7 +5160,7 @@ impl ChatOverlayApp {
                                 changed = true;
                             }
                             if ui
-                                .selectable_label((self.config.chat_font_scale - 1.0).abs() < 0.02, RichText::new("Сброс").color(Color32::WHITE))
+                                .selectable_label((self.config.chat_font_scale - 1.0).abs() < 0.02, RichText::new(t("Сброс", "Reset")).color(Color32::WHITE))
                                 .clicked()
                             {
                                 self.config.chat_font_scale = 1.0;
@@ -5038,16 +5174,16 @@ impl ChatOverlayApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0 * scale;
                             ui.label(
-                                RichText::new("Масштаб чата:")
+                                RichText::new(t("Масштаб чата:", "Overlay scale:"))
                                     .font(semibold_font(11.5 * scale))
                                     .color(Color32::WHITE),
                             );
                             let is_auto = draft_scale <= 0.0;
-                            if ui.selectable_label(is_auto, RichText::new("Авто").color(Color32::WHITE)).clicked() && !is_auto {
+                            if ui.selectable_label(is_auto, RichText::new(t("Авто", "Auto")).color(Color32::WHITE)).clicked() && !is_auto {
                                 draft_scale = 0.0;
                                 scale_edited = true;
                             }
-                            if ui.selectable_label(!is_auto, RichText::new("Свой").color(Color32::WHITE)).clicked() && is_auto {
+                            if ui.selectable_label(!is_auto, RichText::new(t("Свой", "Custom")).color(Color32::WHITE)).clicked() && is_auto {
                                 draft_scale = 1.0;
                                 scale_edited = true;
                             }
@@ -5066,7 +5202,11 @@ impl ChatOverlayApp {
                             self.pending_ui_scale = Some(draft_scale);
                             if (draft_scale - self.config.ui_scale).abs() > 0.005 {
                                 self.push_info_toast(
-                                    "Размер чата изменён — нажмите «Готово», чтобы применить".to_string(),
+                                    t(
+                                        "Размер чата изменён — нажмите «Готово», чтобы применить",
+                                        "Overlay scale changed — click \"Done\" to apply",
+                                    )
+                                    .to_string(),
                                 );
                             }
                         }
@@ -5079,14 +5219,17 @@ impl ChatOverlayApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Очистить чат визуально")
+                                    RichText::new(t("Очистить чат визуально", "Clear chat locally"))
                                         .size(11.5 * scale)
                                         .color(Color32::WHITE),
                                 )
                                 .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 22))
                                 .corner_radius(btn_rounding),
                             )
-                            .on_hover_text("Скрыть текущие сообщения с экрана (не удаляет сообщения у других игроков)")
+                            .on_hover_text(t(
+                                "Скрыть текущие сообщения с экрана (не удаляет сообщения у других игроков)",
+                                "Hide current messages on your screen (does not delete them for others)",
+                            ))
                             .clicked()
                         {
                             self.clear_chat_visually();
@@ -5108,22 +5251,25 @@ impl ChatOverlayApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
-                                RichText::new("Привязка к кабинету на сайте")
+                                RichText::new(t("Привязка к кабинету на сайте", "Website Cabinet Link"))
                                     .font(semibold_font(12.5 * scale))
                                     .color(Color32::WHITE),
                             );
                             ui.add_space(3.0 * scale);
                             ui.label(
-                                RichText::new("Свяжите игровой профиль с кабинетом для общения с сайта.")
-                                    .size(11.0 * scale)
-                                    .color(Color32::from_rgb(0xB8, 0xC1, 0xCF)),
+                                RichText::new(t(
+                                    "Свяжите игровой профиль с кабинетом для общения с сайта.",
+                                    "Link your game profile to your cabinet to chat from the website.",
+                                ))
+                                .size(11.0 * scale)
+                                .color(Color32::from_rgb(0xB8, 0xC1, 0xCF)),
                             );
                             ui.add_space(4.0 * scale);
                             if ui
                                 .add_enabled(
                                     !self.web_link_busy,
                                     egui::Button::new(
-                                        RichText::new("Привязать к сайту (открыть браузер)")
+                                        RichText::new(t("Привязать к сайту (открыть браузер)", "Link to website (open browser)"))
                                             .font(semibold_font(11.5 * scale))
                                             .color(Color32::WHITE),
                                     )
@@ -5138,7 +5284,7 @@ impl ChatOverlayApp {
                             if let Some(ref code) = self.web_link_confirm_code {
                                 ui.add_space(3.0 * scale);
                                 ui.label(
-                                    RichText::new(format!("Код сверки для браузера: {code}"))
+                                    RichText::new(format!("{}: {code}", t("Код сверки для браузера", "Browser verification code")))
                                         .font(semibold_font(11.5 * scale))
                                         .color(Color32::from_rgb(0x4A, 0xDE, 0x80)),
                                 );
@@ -5146,7 +5292,7 @@ impl ChatOverlayApp {
                             ui.add_space(5.0 * scale);
                             ui.horizontal(|ui| {
                                 let te = TextEdit::singleline(&mut self.web_link_code_input)
-                                    .hint_text("Код из кабинета (XXX-XXX)")
+                                    .hint_text(t("Код из кабинета (XXX-XXX)", "Code from cabinet (XXX-XXX)"))
                                     .desired_width((ui.available_width() - 92.0 * scale).max(80.0));
                                 ui.add(te);
                                 let can_redeem = !self.web_link_busy
@@ -5155,7 +5301,7 @@ impl ChatOverlayApp {
                                     .add_enabled(
                                         can_redeem,
                                         egui::Button::new(
-                                            RichText::new("Привязать")
+                                            RichText::new(t("Привязать", "Link"))
                                                 .font(semibold_font(11.0 * scale))
                                                 .color(Color32::WHITE),
                                         )
@@ -5179,7 +5325,7 @@ impl ChatOverlayApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Готово")
+                                RichText::new(t("Готово", "Done"))
                                     .font(semibold_font(12.5 * scale))
                                     .color(Color32::WHITE),
                             )
@@ -5203,13 +5349,13 @@ impl ChatOverlayApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Лог")
+                                RichText::new(t("Лог", "Log"))
                                     .size(12.0 * scale)
                                     .color(Color32::WHITE),
                             )
                             .corner_radius(btn_rounding),
                         )
-                        .on_hover_text("Открыть ChatOverlay.log")
+                        .on_hover_text(t("Открыть ChatOverlay.log", "Open ChatOverlay.log"))
                         .clicked()
                     {
                         let _ = std::process::Command::new("notepad.exe")
@@ -5222,7 +5368,7 @@ impl ChatOverlayApp {
                             .add_enabled(
                                 !self.update_busy,
                                 egui::Button::new(
-                                    RichText::new(format!("Обновить v{}", manifest.version))
+                                    RichText::new(format!("{} v{}", t("Обновить", "Update"), manifest.version))
                                         .font(semibold_font(11.5 * scale))
                                         .color(Color32::WHITE),
                                 )
@@ -5238,7 +5384,7 @@ impl ChatOverlayApp {
                         .add_enabled(
                             !self.update_busy,
                             egui::Button::new(
-                                RichText::new("Обновления")
+                                RichText::new(t("Обновления", "Updates"))
                                     .size(11.5 * scale)
                                     .color(Color32::WHITE),
                             )
@@ -5247,12 +5393,12 @@ impl ChatOverlayApp {
                         .on_hover_text(
                             self.update_status_note
                                 .as_deref()
-                                .unwrap_or("Проверить наличие новой версии"),
+                                .unwrap_or(t("Проверить наличие новой версии", "Check for updates")),
                         )
                         .clicked()
                     {
                         self.update_busy = true;
-                        self.update_status_note = Some("Проверка обновлений...".to_string());
+                        self.update_status_note = Some(t("Проверка обновлений...", "Checking for updates...").to_string());
                         self.net.send(NetCommand::CheckForUpdate);
                     }
 
@@ -5260,7 +5406,7 @@ impl ChatOverlayApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Закрыть программу")
+                                    RichText::new(t("Закрыть программу", "Quit"))
                                         .font(semibold_font(12.0 * scale))
                                         .color(Color32::WHITE),
                                 )
@@ -5504,20 +5650,26 @@ fn format_typing_indicator_label(
         return String::new();
     }
     if names.len() == 1 {
-        let full = format!("{} печатает...", names[0]);
+        let full = match current_lang() {
+            Lang::Ru => format!("{} печатает...", names[0]),
+            Lang::En => format!("{} is typing...", names[0]),
+        };
         let w = ctx.fonts(|f| f.layout_no_wrap(full.clone(), font.clone(), Color32::WHITE).size().x);
         if w <= max_width {
             full
         } else {
-            "Печатает один человек...".to_string()
+            t("Печатает один человек...", "Someone is typing...").to_string()
         }
     } else {
-        let joined = format!("{} печатают...", names.join(", "));
+        let joined = match current_lang() {
+            Lang::Ru => format!("{} печатают...", names.join(", ")),
+            Lang::En => format!("{} are typing...", names.join(", ")),
+        };
         let w = ctx.fonts(|f| f.layout_no_wrap(joined.clone(), font.clone(), Color32::WHITE).size().x);
         if w <= max_width {
             joined
         } else {
-            "Печатают несколько...".to_string()
+            t("Печатают несколько...", "Several people are typing...").to_string()
         }
     }
 }
@@ -6210,7 +6362,7 @@ fn render_message_row(
             );
             draw_web_globe_icon_at(p, globe_center, web_icon_sz, scale, shadow_color);
             let hit = Rect::from_center_size(globe_center, Vec2::splat(web_icon_sz + 5.0 * scale));
-            record_prefix_tip(hit, "Отправлено с браузера".to_string());
+            record_prefix_tip(hit, t("Отправлено с браузера", "Sent from browser").to_string());
         }
         if custom_prefix.is_none() {
             if let Some(badge_id) = effective_badge {
@@ -6220,7 +6372,7 @@ fn render_message_row(
                 );
                 draw_badge_icon_at(p, badge_center, badge_sz, badge_id);
                 let hit = Rect::from_center_size(badge_center, Vec2::splat(badge_sz + 5.0 * scale));
-                record_prefix_tip(hit, format!("Значок: {}", badge_label(badge_id)));
+                record_prefix_tip(hit, format!("{}: {}", t("Значок", "Badge"), badge_label(badge_id)));
             }
         }
         let nick_x_off = dm_w + offline_spacer_w + web_spacer_w + custom_prefix_w + badge_spacer_w;
@@ -6254,7 +6406,7 @@ fn render_message_row(
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if !has_custom_nick {
-            nick_resp = show_extend_hover_tip(nick_resp, "Нажмите, чтобы написать в PM", scale);
+            nick_resp = show_extend_hover_tip(nick_resp, t("Нажмите, чтобы написать в PM", "Click to send a DM"), scale);
         }
         if nick_resp.clicked() {
             action = Some(RowAction::OpenDm(msg.author.clone()));
@@ -6336,7 +6488,7 @@ fn render_announcement_card(
             Color32::from_rgb(0xF8, 0x71, 0x71),
             Color32::from_rgba_unmultiplied(248, 113, 113, 46),
             Color32::from_rgb(0xFE, 0xCA, 0xCA),
-            "УВЕДОМЛЕНИЕ",
+            t("УВЕДОМЛЕНИЕ", "NOTICE"),
         )
     } else {
         (
@@ -6345,7 +6497,7 @@ fn render_announcement_card(
             Color32::from_rgb(0x4A, 0xDE, 0x80),
             Color32::from_rgba_unmultiplied(74, 222, 128, 40),
             Color32::from_rgb(0xBB, 0xF7, 0xD0),
-            "РЕКЛАМА",
+            t("РЕКЛАМА", "SPONSORED"),
         )
     };
 
@@ -6595,7 +6747,7 @@ fn shadowed_label(
 
 fn badge_label(badge_id: &str) -> &str {
     match badge_id {
-        "verified" => "Верифицирован",
+        "verified" => t("Верифицирован", "Verified"),
         "alpha_tester" => "Alpha Tester",
         "developer" => "Developer",
         "bug_hunter" => "Bug Hunter",
@@ -6771,8 +6923,8 @@ fn draw_badge_icon_at(p: &egui::Painter, c: Pos2, size: f32, badge_id: &str) {
 
 fn verified_note_tooltip(note: Option<&str>) -> String {
     match note.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(n) => format!("Верифицированный аккаунт:\n{n}"),
-        None => "Верифицированный аккаунт".to_string(),
+        Some(n) => format!("{}:\n{n}", t("Верифицированный аккаунт", "Verified account")),
+        None => t("Верифицированный аккаунт", "Verified account").to_string(),
     }
 }
 

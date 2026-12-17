@@ -1,6 +1,12 @@
 (() => {
   'use strict';
 
+  const CO = window.CO;
+  const createBadgeSvg = CO.createBadgeSvg;
+  const proceduralNickHex = CO.proceduralNickHex;
+  const parseNickSpec = CO.parseNickColorSpec;
+  const applyColorSpecToSpan = CO.applyNickColor;
+
   let csrfToken = sessionStorage.getItem('co_csrf') || '';
   let currentDetail = null;
   let currentAccountDetail = null;
@@ -158,75 +164,6 @@
     return node;
   }
 
-  function mkSvg(tag, attrs) {
-    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
-    if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) {
-        node.setAttribute(k, String(v));
-      }
-    }
-    return node;
-  }
-
-  function createBadgeSvg(badgeId, sizePx) {
-    const sz = sizePx || 14;
-    const svg = mkSvg('svg', {
-      viewBox: '0 0 28 28',
-      width: sz,
-      height: sz,
-      class: 'badge-svg',
-      'aria-hidden': 'true'
-    });
-    if (badgeId === 'verified') {
-      svg.appendChild(mkSvg('polygon', {
-        points: '5.888,0 28,5.924 22.074,28 0,22.11',
-        fill: '#0066FF'
-      }));
-      svg.appendChild(mkSvg('polyline', {
-        points: '8.54,14.21 11.82,17.48 19.46,9.84',
-        fill: 'none',
-        stroke: '#FFFFFF',
-        'stroke-width': '3.1',
-        'stroke-linecap': 'round',
-        'stroke-linejoin': 'round'
-      }));
-    } else if (badgeId === 'alpha_tester') {
-      svg.appendChild(mkSvg('polygon', {
-        points: '14,1 27,14 14,27 1,14',
-        fill: '#2ECC71'
-      }));
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 4.5, fill: '#FFFFFF' }));
-    } else if (badgeId === 'developer') {
-      svg.appendChild(mkSvg('rect', { x: 1, y: 1, width: 26, height: 26, rx: 6, fill: '#8E44AD' }));
-      svg.appendChild(mkSvg('line', {
-        x1: 7.5, y1: 20.5, x2: 19, y2: 9,
-        stroke: '#FFFFFF', 'stroke-width': '3.2', 'stroke-linecap': 'round'
-      }));
-      svg.appendChild(mkSvg('line', {
-        x1: 15, y1: 6, x2: 22, y2: 13,
-        stroke: '#FFFFFF', 'stroke-width': '4', 'stroke-linecap': 'round'
-      }));
-    } else if (badgeId === 'bug_hunter') {
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 13, fill: '#F39C12' }));
-      svg.appendChild(mkSvg('circle', {
-        cx: 14, cy: 14, r: 6.5,
-        fill: 'none', stroke: '#FFFFFF', 'stroke-width': '2.8'
-      }));
-    } else if (badgeId === 'mod') {
-      svg.appendChild(mkSvg('polygon', {
-        points: '14,1 26,8 23.5,20.5 14,27 4.5,20.5 2,8',
-        fill: '#E74C3C'
-      }));
-    } else if (badgeId === 'vip') {
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 13, fill: '#F1C40F' }));
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 5.5, fill: '#2B2205' }));
-    } else {
-      svg.appendChild(mkSvg('rect', { x: 1, y: 1, width: 26, height: 26, rx: 6, fill: '#5865F2' }));
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 4.5, fill: '#FFFFFF' }));
-    }
-    return svg;
-  }
-
   function clearNode(node) {
     while (node.firstChild) node.removeChild(node.firstChild);
   }
@@ -240,51 +177,6 @@
     } catch (_) {
       return String(ms);
     }
-  }
-
-  // Exact port of shared/src/sanitize.rs::procedural_nick_rgb using BigInt 64-bit math.
-  function proceduralNickHex(nickname) {
-    const trimmed = String(nickname || '').trim();
-    const mask64 = 0xFFFFFFFFFFFFFFFFn;
-    let hash = 0xcbf29ce484222325n;
-    const chars = Array.from(trimmed);
-    for (let idx = 0; idx < chars.length; idx++) {
-      const c = BigInt(chars[idx].codePointAt(0) || 0);
-      hash ^= (c + BigInt(idx) * 131n) & mask64;
-      hash = (hash * 0x100000001b3n) & mask64;
-    }
-    hash ^= BigInt(chars.length);
-    hash ^= hash >> 33n;
-    hash = (hash * 0xff51afd7ed558ccdn) & mask64;
-    hash ^= hash >> 33n;
-    hash = (hash * 0xc4ceb9fe1a85ec53n) & mask64;
-    hash ^= hash >> 33n;
-
-    const hue = (Number(hash & 0xFFFFn) / 65536.0) * 360.0;
-    const sat = 0.50 + (Number((hash >> 16n) & 0xFFn) / 255.0) * 0.18;
-    let light = 0.62 + (Number((hash >> 24n) & 0xFFn) / 255.0) * 0.10;
-    if (hue >= 45.0 && hue <= 170.0) light -= 0.04;
-    else if (hue >= 215.0 && hue <= 285.0) light += 0.04;
-    light = Math.max(0.56, Math.min(0.76, light));
-
-    const c = (1.0 - Math.abs(2.0 * light - 1.0)) * sat;
-    const h = hue / 60.0;
-    const x = c * (1.0 - Math.abs((h % 2.0) - 1.0));
-    let r1 = 0, g1 = 0, b1 = 0;
-    switch (Math.floor(h)) {
-      case 0: r1 = c; g1 = x; b1 = 0; break;
-      case 1: r1 = x; g1 = c; b1 = 0; break;
-      case 2: r1 = 0; g1 = c; b1 = x; break;
-      case 3: r1 = 0; g1 = x; b1 = c; break;
-      case 4: r1 = x; g1 = 0; b1 = c; break;
-      default: r1 = c; g1 = 0; b1 = x; break;
-    }
-    const m = light - c * 0.5;
-    const toHex = (v) => {
-      const n = Math.max(0, Math.min(255, Math.round((v + m) * 255.0)));
-      return n.toString(16).padStart(2, '0').toUpperCase();
-    };
-    return '#' + toHex(r1) + toHex(g1) + toHex(b1);
   }
 
   function switchDashboardTab(tab) {
@@ -539,28 +431,12 @@
         title.appendChild(mk('span', { className: 'online-emoji', title: 'Запущен оверлей (без сервера Roblox)' }, '🟠'));
       }
 
-      const shownNick = u.custom_nick || u.display_name || u.username;
-      const colorSeed = u.external_username || u.username || shownNick;
-
-      if (u.custom_prefix) {
-        const prefSpan = mk('span', { className: 'nick-preview' }, u.custom_prefix);
-        applyColorSpecToSpan(prefSpan, u.custom_prefix_color || '#FFFFFF', colorSeed, '#FFFFFF');
-        title.appendChild(prefSpan);
-      } else if (u.active_badge) {
-        title.appendChild(createBadgeSvg(u.active_badge, 14));
-      }
-
-      const nickSpan = mk('span', { className: 'nick-preview' }, shownNick);
-      applyColorSpecToSpan(nickSpan, u.role_color || '', colorSeed);
-      title.appendChild(nickSpan);
-
-      if (u.custom_suffix) {
-        const sufSpan = mk('span', { className: 'nick-preview' }, u.custom_suffix);
-        applyColorSpecToSpan(sufSpan, u.custom_suffix_color || '#FFFFFF', colorSeed, '#FFFFFF');
-        title.appendChild(sufSpan);
-      } else if (u.verified) {
-        title.appendChild(createBadgeSvg('verified', 14));
-      }
+      CO.renderIdentityInline(title, Object.assign({}, u, {
+        external_username: u.external_username || u.username
+      }), {
+        iconSize: 14,
+        showHiddenVerified: true
+      });
 
       main.appendChild(title);
       const extLabel = u.external_username ? ('@' + u.external_username) : ('@' + u.username);
@@ -683,19 +559,24 @@
           } else if (lp.is_online) {
             main.appendChild(mk('span', { className: 'online-emoji', title: 'Запущен оверлей' }, '🟠'));
           }
-          if (lp.custom_prefix) {
-            const pSpan = mk('span', { className: 'nick-preview' }, lp.custom_prefix);
-            applyColorSpecToSpan(pSpan, lp.custom_prefix_color || '#FFFFFF', lp.roblox_username, '#FFFFFF');
-            main.appendChild(pSpan);
-          }
-          const nameSpan = mk('span', { className: 'nick-preview account-linked-name' }, lp.roblox_display_name || lp.roblox_username);
-          if (lp.role_color) {
-            applyColorSpecToSpan(nameSpan, lp.role_color, lp.roblox_username);
-          }
-          main.appendChild(nameSpan);
-          if (lp.verified) {
-            main.appendChild(createBadgeSvg('verified', 13));
-          }
+          CO.renderIdentityInline(main, {
+            username: lp.roblox_username,
+            display_name: lp.roblox_display_name,
+            external_username: lp.roblox_username,
+            custom_prefix: lp.custom_prefix,
+            custom_prefix_color: lp.custom_prefix_color,
+            custom_nick: lp.custom_nick,
+            custom_suffix: lp.custom_suffix,
+            custom_suffix_color: lp.custom_suffix_color,
+            role_color: lp.role_color,
+            active_badge: lp.active_badge,
+            verified: lp.verified,
+            verified_note: lp.verified_note,
+            hide_verification: lp.hide_verification
+          }, {
+            iconSize: 14,
+            showHiddenVerified: true
+          });
           infoBox.appendChild(main);
           infoBox.appendChild(mk(
             'div',
@@ -782,18 +663,31 @@
         const row = mk('div', { className: 'dev-row row between' });
         const left = mk('div');
         const title = mk('div', { className: 'account-linked-main' });
-        if (lp.in_game) title.appendChild(mk('span', { className: 'online-emoji' }, '🟢'));
-        else if (lp.is_online) title.appendChild(mk('span', { className: 'online-emoji' }, '🟠'));
-        if (lp.custom_prefix) {
-          const pSpan = mk('span', { className: 'nick-preview' }, lp.custom_prefix);
-          applyColorSpecToSpan(pSpan, lp.custom_prefix_color || '#FFFFFF', lp.roblox_username, '#FFFFFF');
-          title.appendChild(pSpan);
+        if (lp.in_game) title.appendChild(mk('span', { className: 'online-emoji', title: 'На сервере Roblox' }, '🟢'));
+        else if (lp.is_online) title.appendChild(mk('span', { className: 'online-emoji', title: 'Запущен оверлей' }, '🟠'));
+        CO.renderIdentityInline(title, {
+          username: lp.roblox_username,
+          display_name: lp.roblox_display_name,
+          external_username: lp.roblox_username,
+          custom_prefix: lp.custom_prefix,
+          custom_prefix_color: lp.custom_prefix_color,
+          custom_nick: lp.custom_nick,
+          custom_suffix: lp.custom_suffix,
+          custom_suffix_color: lp.custom_suffix_color,
+          role_color: lp.role_color,
+          active_badge: lp.active_badge,
+          verified: lp.verified,
+          verified_note: lp.verified_note,
+          hide_verification: lp.hide_verification
+        }, {
+          iconSize: 14,
+          showHiddenVerified: true
+        });
+        if (lp.is_banned) {
+          const banPill = mk('span', { className: 'user-status-pill banned' }, 'БАН');
+          banPill.style.marginLeft = '6px';
+          title.appendChild(banPill);
         }
-        const lpName = mk('strong', { className: 'nick-preview' }, lp.roblox_display_name || lp.roblox_username);
-        if (lp.role_color) applyColorSpecToSpan(lpName, lp.role_color, lp.roblox_username);
-        title.appendChild(lpName);
-        if (lp.verified) title.appendChild(createBadgeSvg('verified', 13));
-        if (lp.is_banned) title.appendChild(mk('span', { className: 'user-status-pill banned' }, 'БАН'));
         left.appendChild(title);
         left.appendChild(mk(
           'div',
@@ -1304,7 +1198,15 @@
     for (const b of list) {
       const card = mk('div', { className: 'subcard row between' });
       const info = mk('div');
-      info.appendChild(mk('strong', null, 'Roblox ID: ' + (b.external_user_id || 'устройство') + ' '));
+      const nickParts = [];
+      if (b.display_name) nickParts.push(b.display_name);
+      const handle = b.external_username || b.username;
+      if (handle && handle !== b.display_name) nickParts.push('(@' + handle + ')');
+      else if (handle && !b.display_name) nickParts.push('@' + handle);
+      const titleText = nickParts.length
+        ? (nickParts.join(' ') + ' • Roblox ID: ' + (b.external_user_id || 'устройство'))
+        : ('Roblox ID: ' + (b.external_user_id || 'устройство'));
+      info.appendChild(mk('strong', null, titleText + ' '));
       const flags = [
         b.user_id ? ('Acc:' + b.user_id.slice(0, 8)) : 'device/pre-ban',
         b.has_ip ? 'IP' : '',
@@ -1314,9 +1216,16 @@
       info.appendChild(mk('span', { className: 'muted' }, flags));
       card.appendChild(info);
 
+      const actions = mk('div', { className: 'row' });
+      if (b.external_user_id || b.user_id) {
+        const profBtn = mk('button', { className: 'sm', type: 'button' }, 'Профиль');
+        profBtn.addEventListener('click', () => openUserModal(b.external_user_id || b.user_id));
+        actions.appendChild(profBtn);
+      }
       const btn = mk('button', { className: 'sm', type: 'button' }, 'Разбанить');
       btn.addEventListener('click', () => revokeBan(b.id));
-      card.appendChild(btn);
+      actions.appendChild(btn);
+      card.appendChild(actions);
       root.appendChild(card);
     }
   }
@@ -1348,46 +1257,6 @@
   }
 
   let stopCount = 2;
-
-  function parseNickSpec(raw, fallbackNick) {
-    const val = String(raw || '').trim();
-    const defHex = proceduralNickHex(fallbackNick || 'Player');
-    if (!val) return { mode: 'solid', stops: [defHex, '#C084FC'], isDefault: true };
-    if (val.startsWith('grad:') || val.startsWith('shimmer:')) {
-      const colon = val.indexOf(':');
-      const mode = val.slice(0, colon);
-      const parts = val.slice(colon + 1).split(',').map((s) => s.trim()).filter((s) => /^#[0-9a-fA-F]{6}$/.test(s));
-      if (parts.length >= 2) {
-        return { mode, stops: parts.slice(0, 4).map((s) => s.toUpperCase()), isDefault: false };
-      }
-    }
-    if (/^#[0-9a-fA-F]{6}$/.test(val)) {
-      return { mode: 'solid', stops: [val.toUpperCase(), '#C084FC'], isDefault: false };
-    }
-    return { mode: 'solid', stops: [defHex, '#C084FC'], isDefault: true };
-  }
-
-  function applyColorSpecToSpan(span, rawSpec, fallbackNick, defaultSolid) {
-    span.classList.remove('is-gradient', 'is-shimmer');
-    span.style.backgroundImage = '';
-    span.style.color = '';
-    const trimmed = String(rawSpec || '').trim();
-    if (!trimmed && defaultSolid) {
-      span.style.color = defaultSolid;
-      return;
-    }
-    const parsed = parseNickSpec(trimmed, fallbackNick || 'Player');
-    if (parsed.mode === 'grad') {
-      span.classList.add('nick-preview', 'is-gradient');
-      span.style.backgroundImage = 'linear-gradient(90deg, ' + parsed.stops.join(', ') + ')';
-    } else if (parsed.mode === 'shimmer') {
-      span.classList.add('nick-preview', 'is-shimmer');
-      const loopStops = parsed.stops.concat([parsed.stops[0]]);
-      span.style.backgroundImage = 'linear-gradient(90deg, ' + loopStops.join(', ') + ')';
-    } else {
-      span.style.color = parsed.stops[0];
-    }
-  }
 
   function currentEditorColorSpec(fallbackNick) {
     const rawHex = (el('modalColorHex').value || '').trim();
@@ -1424,9 +1293,10 @@
     if (prefixVal) {
       const s = mk('span', { className: 'preview-tag nick-preview' }, prefixVal);
       applyColorSpecToSpan(s, prefixSpec, colorSeed, '#FFFFFF');
+      s.style.marginRight = '4px';
       prefWrap.appendChild(s);
     } else if (currentDetail.active_badge && currentDetail.active_badge !== 'verified') {
-      const wrap = mk('span', { className: 'preview-tag' });
+      const wrap = mk('span', { className: 'id-icon-wrap' });
       wrap.appendChild(createBadgeSvg(currentDetail.active_badge, 15));
       prefWrap.appendChild(wrap);
     }
@@ -1436,9 +1306,10 @@
     if (suffixVal) {
       const s = mk('span', { className: 'preview-suffix nick-preview' }, suffixVal);
       applyColorSpecToSpan(s, suffixSpec, colorSeed, '#FFFFFF');
+      s.style.marginLeft = '4px';
       sufWrap.appendChild(s);
     } else if (currentDetail.verified && !currentDetail.hide_verification) {
-      const wrap = mk('span', { className: 'preview-verif' });
+      const wrap = mk('span', { className: 'id-icon-wrap is-verified' });
       wrap.appendChild(createBadgeSvg('verified', 15));
       sufWrap.appendChild(wrap);
     }
@@ -1464,19 +1335,8 @@
     }
 
     const preview = el('modalNickPreview');
-    preview.classList.remove('is-gradient', 'is-shimmer');
-    preview.style.backgroundImage = '';
-    preview.style.color = '';
-    if (mode === 'grad') {
-      preview.classList.add('is-gradient');
-      preview.style.backgroundImage = 'linear-gradient(90deg, ' + stops.join(', ') + ')';
-    } else if (mode === 'shimmer') {
-      preview.classList.add('is-shimmer');
-      const loopStops = stops.concat([stops[0]]);
-      preview.style.backgroundImage = 'linear-gradient(90deg, ' + loopStops.join(', ') + ')';
-    } else {
-      preview.style.color = stops[0];
-    }
+    const previewSpec = isMulti ? (mode + ':' + stops.join(',')) : stops[0];
+    applyColorSpecToSpan(preview, previewSpec, 'Player');
     renderLiveChatPreview();
   }
 
@@ -2119,6 +1979,7 @@
     if (currentDetail && currentDetail.active_ban_id) revokeBan(currentDetail.active_ban_id);
   });
 
+  CO.initFloatingTooltips();
   loadOverviewCounts();
   connectWebOverviewEvents();
 

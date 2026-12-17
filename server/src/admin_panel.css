@@ -388,12 +388,18 @@ a.btn-link:hover {
 .user-row-title {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 0;
   font-size: 13.5px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.user-row-title .online-emoji,
+.account-linked-main .online-emoji {
+  margin-right: 5px;
+  flex-shrink: 0;
 }
 
 .user-row-sub {
@@ -589,31 +595,12 @@ a.btn-link:hover {
 .chat-preview-line {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 0;
   font-size: 14px;
 }
 
 .nick-preview {
   font-weight: 600;
-}
-
-.nick-preview.is-gradient {
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-
-.nick-preview.is-shimmer {
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-size: 220% 100%;
-  animation: shimmerFlow 3s linear infinite;
-}
-
-@keyframes shimmerFlow {
-  0% { background-position: 0% 50%; }
-  100% { background-position: 220% 50%; }
 }
 
 .compact-block {
@@ -889,7 +876,7 @@ input[type="color"] {
 .account-linked-main {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 0;
   min-width: 0;
   font-size: 13px;
   font-weight: 600;
@@ -900,7 +887,6 @@ input[type="color"] {
 
 .account-linked-name {
   font-weight: 600;
-  color: var(--ink-heading);
 }
 
 .account-linked-sub {
