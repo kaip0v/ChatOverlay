@@ -32,18 +32,16 @@
     accountModal: false
   };
   let liveFlushTimer = null;
+  let annLoadSeq = 0;
+  let annSubmitting = false;
   const USERS_PAGE_SIZE = 100;
   const ACCOUNTS_PAGE_SIZE = 50;
 
   const BADGE_META = {
     verified: { label: 'Верифицирован', color: '#0066FF' },
-    alpha_tester: { label: 'Alpha Tester', color: '#2ECC71' },
-    developer: { label: 'Developer', color: '#8E44AD' },
-    bug_hunter: { label: 'Bug Hunter', color: '#F39C12' },
-    mod: { label: 'Moderator', color: '#E74C3C' },
-    vip: { label: 'VIP', color: '#F1C40F' }
+    tolyan: { label: 'помощник толян', color: '#64B5F6' }
   };
-  const BADGE_PRESETS = ['alpha_tester', 'developer', 'bug_hunter', 'mod', 'vip'];
+  const BADGE_PRESETS = ['tolyan'];
 
   const el = (id) => document.getElementById(id);
   const loginBox = el('loginBox');
@@ -963,6 +961,7 @@
   }
 
   async function loadAll() {
+    const annSeq = ++annLoadSeq;
     try {
       const [reports, alerts, bans, usersMeta, accountsMeta, anns, manualLinks, overview] = await Promise.all([
         api('/api/admin/reports'),
@@ -979,7 +978,7 @@
       renderReports(reports);
       renderAlerts(alerts);
       renderBans(bans);
-      renderAnnouncements(anns);
+      if (annSeq === annLoadSeq) renderAnnouncements(anns);
       renderManualLinks(manualLinks);
       usersTotal = usersMeta.total || 0;
       el('userTotalCount').textContent = String(usersTotal);
@@ -1106,11 +1105,13 @@
   }
 
   async function loadAnnouncements() {
+    const seq = ++annLoadSeq;
     try {
       const list = await api('/api/admin/announcements');
+      if (seq !== annLoadSeq) return;
       renderAnnouncements(list);
     } catch (e) {
-      setStatus('Ошибка объявлений: ' + e.message, true);
+      if (seq === annLoadSeq) setStatus('Ошибка объявлений: ' + e.message, true);
     }
   }
 
@@ -1145,20 +1146,29 @@
       const actions = mk('div', { className: 'row top-gap' });
       const btnSend = mk('button', { className: 'primary sm', type: 'button' }, 'Отправить сейчас в чаты');
       btnSend.addEventListener('click', async () => {
+        btnSend.disabled = true;
         try {
           await api('/api/admin/announcements/' + encodeURIComponent(a.id) + '/send', { method: 'POST' });
           setStatus('Отправлено во все активные чаты');
-        } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+        } catch (e) {
+          setStatus('Ошибка: ' + e.message, true);
+        } finally {
+          btnSend.disabled = false;
+        }
       });
       actions.appendChild(btnSend);
 
       if (!isManualOnly) {
         const btnToggle = mk('button', { className: (a.enabled ? 'ok ' : '') + 'sm', type: 'button' }, a.enabled ? 'Авто: Вкл' : 'Авто: Выкл');
         btnToggle.addEventListener('click', async () => {
+          btnToggle.disabled = true;
           try {
             await api('/api/admin/announcements/' + encodeURIComponent(a.id) + '/toggle', { method: 'POST' });
             await loadAnnouncements();
-          } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+          } catch (e) {
+            btnToggle.disabled = false;
+            setStatus('Ошибка: ' + e.message, true);
+          }
         });
         actions.appendChild(btnToggle);
       }
@@ -1171,7 +1181,7 @@
           await loadAnnouncements();
           setStatus('Вставка удалена');
         } catch (e) {
-          btnDel.disabled = false;
+          await loadAnnouncements();
           setStatus('Ошибка: ' + e.message, true);
         }
       });
@@ -1977,17 +1987,16 @@
         el('annFreq').disabled = true;
       } else {
         el('annFreq').disabled = false;
-        if (el('annFreq').value === '0') el('annFreq').value = '45';
+        if (el('annFreq').value === '0' || !el('annFreq').value.trim()) el('annFreq').value = '45';
       }
     });
     el('annFreq').addEventListener('input', () => {
-      if (el('annFreq').value.trim() === '0') {
-        el('annManualOnly').checked = true;
-      }
+      el('annManualOnly').checked = (el('annFreq').value.trim() === '0');
     });
   }
   el('announcementForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (annSubmitting) return;
     const kind = el('annKind').value;
     const title = el('annTitle').value.trim();
     const subtitle = el('annSub').value.trim();
@@ -1996,6 +2005,9 @@
     const parsedFreq = parseInt(el('annFreq').value, 10);
     const freq = manualOnly ? 0 : (Number.isFinite(parsedFreq) && parsedFreq >= 0 ? parsedFreq : 45);
     const sendNow = Boolean(el('annSendNow').checked);
+    const submitBtn = el('announcementForm').querySelector('button[type="submit"]');
+    annSubmitting = true;
+    if (submitBtn) submitBtn.disabled = true;
     try {
       await api('/api/admin/announcements', {
         method: 'POST',
@@ -2011,10 +2023,14 @@
       el('announcementForm').reset();
       el('annFreq').disabled = false;
       el('annFreq').value = '45';
+      if (el('annManualOnly')) el('annManualOnly').checked = false;
       await loadAnnouncements();
       setStatus(sendNow ? 'Вставка создана и отправлена в чаты' : 'Вставка создана');
     } catch (err) {
       setStatus('Ошибка: ' + err.message, true);
+    } finally {
+      annSubmitting = false;
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
   el('btnUsersFilter').addEventListener('click', () => loadUsersPage(1));

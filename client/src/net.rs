@@ -155,6 +155,9 @@ pub enum NetEvent {
         room_id: Option<String>,
         announcement: ChatAnnouncement,
     },
+    RemoveAnnouncement {
+        announcement_id: String,
+    },
     UpdateUpToDate,
     UpdateProgress(String),
     UpdateReadyToRelaunch,
@@ -506,6 +509,9 @@ async fn network_loop(
                                                 }
                                                 ServerPacket::ChatAnnouncement { room_id, announcement } => {
                                                     emit(&evt_tx, &ctx, NetEvent::ChatAnnouncement { room_id, announcement });
+                                                }
+                                                ServerPacket::RemoveAnnouncement { announcement_id } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::RemoveAnnouncement { announcement_id });
                                                 }
                                                 ServerPacket::Error { code, message } => {
                                                     if code == "unauthorized" {

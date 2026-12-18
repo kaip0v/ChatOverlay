@@ -102,6 +102,10 @@ pub async fn roblox_rpc_icon() -> Response {
     static_bytes("image/png", include_bytes!("../../../assets/logo/roblox-rpc-512.png"))
 }
 
+pub async fn badge_tolyan_png() -> Response {
+    static_bytes("image/png", include_bytes!("../../../assets/badges/tolyan.png"))
+}
+
 pub async fn scene_voxel_svg() -> Response {
     static_bytes("image/svg+xml; charset=utf-8", include_bytes!("../scene-voxel.svg"))
 }
@@ -1324,6 +1328,12 @@ pub async fn delete_announcement_handler(
     delete_chat_announcement(&state.pool, &id).await?;
     state.refresh_announcements_cache().await;
     state.remove_announcement_by_id(&id).await;
+    if let Ok(encoded) = encode_server_packet(&ServerPacket::RemoveAnnouncement {
+        announcement_id: id.clone(),
+    }) {
+        state.hub.broadcast_to_all_online(Arc::new(encoded)).await;
+    }
+    state.emit_admin_event(AdminLiveEvent::AnnouncementRemoved { announcement_id: id });
     state.emit_admin_event(AdminLiveEvent::AnnouncementsChanged);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1786,7 +1796,7 @@ mod tests {
 
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query(
-            "INSERT INTO users (id, username, display_name, password_hash, is_admin, active_badge, created_at) VALUES ('u_kaip', 'kaip0v', 'kaip0v', '!hash', 1, 'developer', ?1)",
+            "INSERT INTO users (id, username, display_name, password_hash, is_admin, active_badge, created_at) VALUES ('u_kaip', 'kaip0v', 'kaip0v', '!hash', 1, 'tolyan', ?1)",
         )
         .bind(now)
         .execute(&pool)
@@ -1935,6 +1945,89 @@ mod tests {
             .announcements
             .iter()
             .any(|a| a.kind == chatoverlay_shared::AnnouncementKind::AdminNotice));
+    }
+
+    #[tokio::test]
+    async fn manual_zero_cooldown_and_delete_broadcasts_removal() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+        let state = AppState::new(pool.clone(), cfg);
+        let admin = AdminUser {
+            username: "admin-web".to_string(),
+        };
+
+        let (tx, mut rx) = mpsc::channel(16);
+        state
+            .hub
+            .register_online_user("u_client", 1, "ver1".to_string(), tx)
+            .await;
+        let scoped = crate::state::scoped_room_key("ver1", "inst:888:abc");
+        let _sub = state
+            .hub
+            .subscribe(&scoped, 1, "u_client", Vec::new())
+            .await;
+        let mut admin_rx = state.admin_tx.subscribe();
+
+        // Cooldown = 0 with send_now = true: sends immediately once, never auto-injects on messages.
+        let Json(created) = create_announcement_handler(
+            State(state.clone()),
+            admin.clone(),
+            Json(chatoverlay_shared::AdminAnnouncementRequest {
+                kind: chatoverlay_shared::AnnouncementKind::Ad,
+                title: "Тест 0".to_string(),
+                subtitle: String::new(),
+                url: None,
+                every_n_messages: Some(0),
+                send_now: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.every_n_messages, 0);
+
+        let pkt_bytes = rx.recv().await.unwrap();
+        match chatoverlay_shared::decode_server_packet(&pkt_bytes).unwrap() {
+            ServerPacket::ChatAnnouncement { room_id, announcement } => {
+                assert!(room_id.is_none());
+                assert!(announcement.id.starts_with(&format!("{}:", created.id)));
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+
+        // Sending room messages should NOT auto-inject an every_n_messages=0 announcement.
+        state
+            .maybe_inject_room_announcement(&scoped, "inst:888:abc")
+            .await;
+        assert!(rx.try_recv().is_err());
+
+        // Deleting must broadcast RemoveAnnouncement to clients and AnnouncementRemoved to SSE.
+        let _ = delete_announcement_handler(
+            State(state.clone()),
+            admin,
+            Path(created.id.clone()),
+        )
+        .await
+        .unwrap();
+
+        let rm_bytes = rx.recv().await.unwrap();
+        assert_eq!(
+            chatoverlay_shared::decode_server_packet(&rm_bytes).unwrap(),
+            ServerPacket::RemoveAnnouncement {
+                announcement_id: created.id.clone(),
+            }
+        );
+
+        let mut saw_removed_evt = false;
+        while let Ok(evt) = admin_rx.try_recv() {
+            if matches!(
+                evt,
+                AdminLiveEvent::AnnouncementRemoved { ref announcement_id }
+                    if announcement_id == &created.id
+            ) {
+                saw_removed_evt = true;
+            }
+        }
+        assert!(saw_removed_evt);
     }
 
     #[tokio::test]

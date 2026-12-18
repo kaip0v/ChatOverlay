@@ -837,6 +837,11 @@ input, select, textarea {
   flex-shrink: 0;
 }
 
+.badge-img {
+  border-radius: 3px;
+  object-fit: cover;
+}
+
 .offline-ring-svg {
   display: inline-block;
   vertical-align: -1.5px;

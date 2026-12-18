@@ -7,7 +7,7 @@ use chatoverlay_shared::{
     encode_server_packet, AdminAnnouncementView, ChatAnnouncement, ChatMessage, ServerPacket,
     UpdateManifest, UserSummary,
 };
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -44,6 +44,9 @@ pub enum AdminLiveEvent {
     RoomAnnouncement {
         scoped_key: Option<String>,
         announcement: ChatAnnouncement,
+    },
+    AnnouncementRemoved {
+        announcement_id: String,
     },
 }
 
@@ -194,7 +197,42 @@ impl AppState {
         if missing.is_empty() {
             return out;
         }
-        missing.truncate(8);
+
+        // Check persistent SQLite cache before calling Roblox API.
+        let mut still_missing = Vec::new();
+        for pid in &missing {
+            if let Ok(Some(row)) = sqlx::query(
+                "SELECT game_name, icon_url FROM place_meta_cache WHERE place_id = ?1 LIMIT 1",
+            )
+            .bind(pid)
+            .fetch_optional(&self.pool)
+            .await
+            {
+                let gname: Option<String> = row.try_get("game_name").ok().flatten();
+                let icon: Option<String> = row.try_get("icon_url").ok().flatten();
+                if let Some(ref ic) = icon {
+                    if !ic.trim().is_empty() {
+                        self.place_icons_cache
+                            .write()
+                            .await
+                            .insert(pid.clone(), ic.clone());
+                    }
+                }
+                if let Some(name) = gname.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    self.place_names_cache
+                        .write()
+                        .await
+                        .insert(pid.clone(), name.clone());
+                    out.insert(pid.clone(), name);
+                    continue;
+                }
+            }
+            still_missing.push(pid.clone());
+        }
+        if still_missing.is_empty() {
+            return out;
+        }
+        still_missing.truncate(8);
 
         let Ok(client) = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
@@ -204,7 +242,7 @@ impl AppState {
             return out;
         };
 
-        let futs = missing
+        let futs = still_missing
             .iter()
             .map(|pid| fetch_place_universe_id(&client, pid));
         let pairs: Vec<(String, u64)> = futures_util::future::join_all(futs)
@@ -226,6 +264,7 @@ impl AppState {
             .collect::<Vec<_>>()
             .join(",");
         let games_url = format!("https://games.roblox.com/v1/games?universeIds={uids_csv}");
+        let mut resolved_pairs: Vec<(String, String)> = Vec::new();
         if let Ok(resp) = client.get(games_url).send().await {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>().await {
@@ -242,11 +281,31 @@ impl AppState {
                                 for pid in pids {
                                     cache.insert(pid.clone(), name.to_string());
                                     out.insert(pid.clone(), name.to_string());
+                                    resolved_pairs.push((pid.clone(), name.to_string()));
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
+        if !resolved_pairs.is_empty() {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            for (pid, name) in resolved_pairs {
+                let _ = sqlx::query(
+                    r#"
+                    INSERT INTO place_meta_cache (place_id, game_name, icon_url, updated_at)
+                    VALUES (?1, ?2, NULL, ?3)
+                    ON CONFLICT(place_id) DO UPDATE SET
+                        game_name = COALESCE(excluded.game_name, place_meta_cache.game_name),
+                        updated_at = excluded.updated_at
+                    "#,
+                )
+                .bind(pid)
+                .bind(name)
+                .bind(now_ms)
+                .execute(&self.pool)
+                .await;
             }
         }
         out
@@ -258,8 +317,48 @@ impl AppState {
         if pid.is_empty() || pid.len() > 24 || !pid.chars().all(|c| c.is_ascii_digit()) {
             return RpcPlaceInfo::default();
         }
-        let cached_name = self.place_names_cache.read().await.get(pid).cloned();
-        let cached_icon = self.place_icons_cache.read().await.get(pid).cloned();
+        let mut cached_name = self.place_names_cache.read().await.get(pid).cloned();
+        let mut cached_icon = self.place_icons_cache.read().await.get(pid).cloned();
+        if cached_name.is_none() || cached_icon.is_none() {
+            if let Ok(Some(row)) = sqlx::query(
+                "SELECT game_name, icon_url FROM place_meta_cache WHERE place_id = ?1 LIMIT 1",
+            )
+            .bind(pid)
+            .fetch_optional(&self.pool)
+            .await
+            {
+                if cached_name.is_none() {
+                    if let Some(name) = row
+                        .try_get::<Option<String>, _>("game_name")
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.place_names_cache
+                            .write()
+                            .await
+                            .insert(pid.to_string(), name.clone());
+                        cached_name = Some(name);
+                    }
+                }
+                if cached_icon.is_none() {
+                    if let Some(icon) = row
+                        .try_get::<Option<String>, _>("icon_url")
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| s.starts_with("https://"))
+                    {
+                        self.place_icons_cache
+                            .write()
+                            .await
+                            .insert(pid.to_string(), icon.clone());
+                        cached_icon = Some(icon);
+                    }
+                }
+            }
+        }
         if cached_name.is_some() && cached_icon.is_some() {
             return RpcPlaceInfo {
                 game_name: cached_name,
@@ -283,6 +382,7 @@ impl AppState {
             return info;
         };
 
+        let mut updated_db = false;
         if info.game_name.is_none() {
             let games_url = format!("https://games.roblox.com/v1/games?universeIds={uid}");
             if let Ok(resp) = client.get(games_url).send().await {
@@ -298,6 +398,7 @@ impl AppState {
                                 .await
                                 .insert(pid.to_string(), name.to_string());
                             info.game_name = Some(name.to_string());
+                            updated_db = true;
                         }
                     }
                 }
@@ -321,10 +422,31 @@ impl AppState {
                                 .await
                                 .insert(pid.to_string(), img.to_string());
                             info.icon_url = Some(img.to_string());
+                            updated_db = true;
                         }
                     }
                 }
             }
+        }
+
+        if updated_db {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO place_meta_cache (place_id, game_name, icon_url, updated_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(place_id) DO UPDATE SET
+                    game_name = COALESCE(excluded.game_name, place_meta_cache.game_name),
+                    icon_url = COALESCE(excluded.icon_url, place_meta_cache.icon_url),
+                    updated_at = excluded.updated_at
+                "#,
+            )
+            .bind(pid)
+            .bind(info.game_name.as_deref())
+            .bind(info.icon_url.as_deref())
+            .bind(now_ms)
+            .execute(&self.pool)
+            .await;
         }
 
         info
@@ -845,7 +967,8 @@ impl RoomHub {
                 .collect()
         };
         for tx in senders {
-            let _ = tx.send(Arc::clone(&payload)).await;
+            // Non-blocking fan-out: one stalled client socket must not hang admin HTTP requests.
+            let _ = tx.try_send(Arc::clone(&payload));
         }
     }
 
@@ -858,7 +981,8 @@ impl RoomHub {
                 .unwrap_or_default()
         };
         for tx in senders {
-            let _ = tx.send(Arc::clone(&payload)).await;
+            // Non-blocking fan-out: one stalled client socket must not hang admin HTTP requests.
+            let _ = tx.try_send(Arc::clone(&payload));
         }
     }
 
@@ -881,7 +1005,8 @@ impl RoomHub {
                 .unwrap_or_default()
         };
         for tx in senders {
-            let _ = tx.send(Arc::clone(&payload)).await;
+            // Non-blocking fan-out: one stalled client socket must not hang admin HTTP requests.
+            let _ = tx.try_send(Arc::clone(&payload));
         }
     }
 

@@ -31,6 +31,7 @@ const BASE_MESSAGES_HEIGHT: f32 = 331.0;
 
 const FONT_MONTSERRAT_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Montserrat-Medium.ttf");
 const FONT_MONTSERRAT_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Montserrat-SemiBold.ttf");
+const TOLYAN_BADGE_PNG: &[u8] = include_bytes!("../../assets/badges/tolyan.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalPanel {
@@ -694,6 +695,8 @@ impl ChatOverlayApp {
             if let Some(old_room) = self.active_room_id.take() {
                 tracing::info!(room_id = %old_room, "Unsubscribed from room");
                 self.typing_peers.remove(&old_room);
+                self.feed_announcements
+                    .retain(|fa| fa.room_id.as_deref() != Some(old_room.as_str()));
                 self.net
                     .send(NetCommand::UnsubscribeRoom { room_id: old_room });
             }
@@ -1286,6 +1289,13 @@ impl ChatOverlayApp {
                         });
                     }
                 }
+                NetEvent::RemoveAnnouncement { announcement_id } => {
+                    let prefix = format!("{announcement_id}:");
+                    self.feed_announcements.retain(|fa| {
+                        fa.announcement.id != announcement_id
+                            && !fa.announcement.id.starts_with(&prefix)
+                    });
+                }
                 NetEvent::UpdateAvailable(manifest) => {
                     let is_new_ver = self
                         .available_update
@@ -1614,11 +1624,8 @@ impl ChatOverlayApp {
                     display_name: "Tester1".into(),
                     verified: true,
                     hide_verification: false,
-                    active_badge: Some("developer".into()),
-                    badges: vec![
-                        "alpha_tester".into(),
-                        "developer".into(),
-                    ],
+                    active_badge: Some("tolyan".into()),
+                    badges: vec!["tolyan".into()],
                     role_color: Some("#64B5F6".into()),
                     role_name: None,
                     external_user_id: Some("100001".into()),
@@ -1651,7 +1658,7 @@ impl ChatOverlayApp {
                         display_name: "Alex_RP".into(),
                         verified: false,
                         hide_verification: false,
-                        active_badge: Some("alpha_tester".into()),
+                        active_badge: Some("tolyan".into()),
                         badges: vec![],
                         role_color: None,
                         role_name: None,
@@ -1680,7 +1687,7 @@ impl ChatOverlayApp {
                         display_name: "Vega".into(),
                         verified: false,
                         hide_verification: false,
-                        active_badge: Some("developer".into()),
+                        active_badge: Some("tolyan".into()),
                         badges: vec![],
                         role_color: None,
                         role_name: None,
@@ -1704,11 +1711,8 @@ impl ChatOverlayApp {
             if drv.stage == 2 {
                 if let Some(ref mut u) = self.current_user {
                     if u.badges.is_empty() {
-                        u.badges = vec![
-                            "alpha_tester".into(),
-                            "developer".into(),
-                        ];
-                        u.active_badge = Some("developer".into());
+                        u.badges = vec!["tolyan".into()];
+                        u.active_badge = Some("tolyan".into());
                     }
                 }
             }
@@ -1750,11 +1754,8 @@ impl ChatOverlayApp {
                 display_name: "Tester1".into(),
                 verified: true,
                 hide_verification: false,
-                active_badge: Some("developer".into()),
-                badges: vec![
-                    "alpha_tester".into(),
-                    "developer".into(),
-                ],
+                active_badge: Some("tolyan".into()),
+                badges: vec!["tolyan".into()],
                 role_color: Some("#64B5F6".into()),
                 role_name: None,
                 external_user_id: Some("100001".into()),
@@ -1786,7 +1787,7 @@ impl ChatOverlayApp {
                     display_name: "Alex_RP".into(),
                     verified: false,
                     hide_verification: false,
-                    active_badge: Some("alpha_tester".into()),
+                    active_badge: Some("tolyan".into()),
                     badges: vec![],
                     role_color: None,
                     role_name: None,
@@ -1815,7 +1816,7 @@ impl ChatOverlayApp {
                     display_name: "Vega".into(),
                     verified: false,
                     hide_verification: false,
-                    active_badge: Some("developer".into()),
+                    active_badge: Some("tolyan".into()),
                     badges: vec![],
                     role_color: None,
                     role_name: None,
@@ -1922,7 +1923,7 @@ impl ChatOverlayApp {
                         display_name: "Tester1".into(),
                         verified: true,
                         hide_verification: false,
-                        active_badge: Some("developer".into()),
+                        active_badge: Some("tolyan".into()),
                         badges: vec![],
                         role_color: None,
                         role_name: None,
@@ -2577,7 +2578,10 @@ impl ChatOverlayApp {
                                     Vec::new()
                                 };
 
-                                if active_msgs.is_empty() && active_anns.is_empty() && fade > 0.05 {
+                                if active_msgs.is_empty()
+                                    && (active_anns.is_empty() || self.active_room_id.is_none())
+                                    && fade > 0.05
+                                {
                                     if has_tabs {
                                         ui.add_space(28.0 * scale);
                                     }
@@ -3592,10 +3596,10 @@ impl ChatOverlayApp {
                                         .constrain(false)
                                         .fade_in(false)
                                         .sense(egui::Sense::hover())
-                                        .order(egui::Order::Foreground)
+                                        .order(egui::Order::Tooltip)
                                         .show(ctx, |ui| {
                                             egui::Frame::NONE
-                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 242))
+                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 252))
                                                 .stroke(Stroke::NONE)
                                                 .corner_radius(rounding)
                                                 .inner_margin(Margin::same(pad))
@@ -3715,10 +3719,10 @@ impl ChatOverlayApp {
                                         .constrain(false)
                                         .fade_in(false)
                                         .sense(egui::Sense::hover())
-                                        .order(egui::Order::Foreground)
+                                        .order(egui::Order::Tooltip)
                                         .show(ctx, |ui| {
                                             egui::Frame::NONE
-                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 242))
+                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 252))
                                                 .stroke(Stroke::NONE)
                                                 .corner_radius(rounding)
                                                 .inner_margin(Margin::same(pad))
@@ -3880,10 +3884,10 @@ impl ChatOverlayApp {
                                         .constrain(false)
                                         .fade_in(false)
                                         .sense(egui::Sense::hover())
-                                        .order(egui::Order::Foreground)
+                                        .order(egui::Order::Tooltip)
                                         .show(ctx, |ui| {
                                             egui::Frame::NONE
-                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 242))
+                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 252))
                                                 .stroke(Stroke::NONE)
                                                 .corner_radius(rounding)
                                                 .inner_margin(Margin::same(pad))
@@ -3923,7 +3927,7 @@ impl ChatOverlayApp {
                                                                 f.layout_no_wrap(
                                                                     format!("{} {}", cmd.name, cmd.usage_arg),
                                                                     semibold_font(12.5 * scale),
-                                                                    Color32::from_rgb(0x64, 0xB5, 0xF6),
+                                                                    Color32::WHITE,
                                                                 )
                                                             });
                                                             let x_cmd = r.left() + 8.0 * scale;
@@ -4024,10 +4028,10 @@ impl ChatOverlayApp {
                                         .constrain(false)
                                         .fade_in(false)
                                         .sense(egui::Sense::hover())
-                                        .order(egui::Order::Foreground)
+                                        .order(egui::Order::Tooltip)
                                         .show(ctx, |ui| {
                                             egui::Frame::NONE
-                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 242))
+                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 252))
                                                 .stroke(Stroke::NONE)
                                                 .corner_radius(rounding)
                                                 .inner_margin(Margin::same(pad))
@@ -7418,11 +7422,7 @@ fn shadowed_label(
 fn badge_label(badge_id: &str) -> &str {
     match badge_id {
         "verified" => t("Верифицирован", "Verified"),
-        "alpha_tester" => "Alpha Tester",
-        "developer" => "Developer",
-        "bug_hunter" => "Bug Hunter",
-        "mod" => "Moderator",
-        "vip" => "VIP",
+        "tolyan" => "помощник толян",
         other => other,
     }
 }
@@ -7515,70 +7515,33 @@ fn draw_badge_icon_at(p: &egui::Painter, c: Pos2, size: f32, badge_id: &str) {
             p.circle_filled(p2, cap_r, Color32::WHITE);
             p.circle_filled(p3, cap_r, Color32::WHITE);
         }
-        "alpha_tester" => {
-            let r = size * 0.48;
-            let pts = vec![
-                Pos2::new(c.x, c.y - r),
-                Pos2::new(c.x + r, c.y),
-                Pos2::new(c.x, c.y + r),
-                Pos2::new(c.x - r, c.y),
-            ];
-            p.add(egui::Shape::convex_polygon(
-                pts,
-                Color32::from_rgb(0x2E, 0xCC, 0x71),
-                Stroke::NONE,
-            ));
-            p.circle_filled(c, (2.2 * scale).max(1.5), Color32::WHITE);
-        }
-        "developer" => {
-            p.rect_filled(
-                rect,
-                CornerRadius::same((3.5 * scale).round() as u8),
-                Color32::from_rgb(0x8E, 0x44, 0xAD),
-            );
-            let stroke = Stroke::new((1.7 * scale).max(1.2), Color32::WHITE);
-            p.line_segment(
-                [
-                    Pos2::new(c.x - 3.2 * scale, c.y + 3.2 * scale),
-                    Pos2::new(c.x + 2.4 * scale, c.y - 2.4 * scale),
-                ],
-                stroke,
-            );
-            p.line_segment(
-                [
-                    Pos2::new(c.x + 0.5 * scale, c.y - 3.8 * scale),
-                    Pos2::new(c.x + 3.8 * scale, c.y - 0.5 * scale),
-                ],
-                Stroke::new((2.2 * scale).max(1.5), Color32::WHITE),
-            );
-        }
-        "bug_hunter" => {
-            p.circle_filled(c, size * 0.48, Color32::from_rgb(0xF3, 0x9C, 0x12));
-            p.circle_stroke(
-                c,
-                size * 0.24,
-                Stroke::new((1.5 * scale).max(1.1), Color32::WHITE),
-            );
-        }
-        "mod" => {
-            let r = size * 0.45;
-            let pts = vec![
-                Pos2::new(c.x, c.y - r),
-                Pos2::new(c.x + r * 0.9, c.y - r * 0.45),
-                Pos2::new(c.x + r * 0.7, c.y + r * 0.5),
-                Pos2::new(c.x, c.y + r),
-                Pos2::new(c.x - r * 0.7, c.y + r * 0.5),
-                Pos2::new(c.x - r * 0.9, c.y - r * 0.45),
-            ];
-            p.add(egui::Shape::convex_polygon(
-                pts,
-                Color32::from_rgb(0xE7, 0x4C, 0x3C),
-                Stroke::NONE,
-            ));
-        }
-        "vip" => {
-            p.circle_filled(c, size * 0.48, Color32::from_rgb(0xF1, 0xC4, 0x0F));
-            p.circle_filled(c, size * 0.20, Color32::from_rgb(0x2B, 0x22, 0x05));
+        "tolyan" => {
+            let tex_id = egui::Id::new("badge_tolyan_tex");
+            let tex_opt: Option<egui::TextureHandle> = p
+                .ctx()
+                .data(|d| d.get_temp(tex_id))
+                .or_else(|| {
+                    let icon = eframe::icon_data::from_png_bytes(TOLYAN_BADGE_PNG).ok()?;
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [icon.width as usize, icon.height as usize],
+                        &icon.rgba,
+                    );
+                    let tex = p.ctx().load_texture(
+                        "badge_tolyan",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    p.ctx().data_mut(|d| d.insert_temp(tex_id, tex.clone()));
+                    Some(tex)
+                });
+            if let Some(tex) = tex_opt {
+                p.image(
+                    tex.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
         }
         _ => {
             p.rect_filled(
@@ -8773,7 +8736,7 @@ mod tests {
             display_name: "Bob".into(),
             verified: true,
             hide_verification: false,
-            active_badge: Some("developer".into()),
+            active_badge: Some("tolyan".into()),
             badges: vec![],
             role_color: Some("#FF8800".into()),
             role_name: None,
@@ -8821,7 +8784,7 @@ mod tests {
                 display_name: "kaip0v".into(),
                 verified: true,
                 hide_verification: false,
-                active_badge: Some("developer".into()),
+                active_badge: Some("tolyan".into()),
                 badges: vec![],
                 role_color: None,
                 role_name: None,
@@ -9001,12 +8964,12 @@ mod tests {
     #[test]
     fn announcements_render_both_ad_and_admin_notice() {
         let ctx = egui::Context::default();
-        let (mut app, _) = make_test_app(&ctx);
+        let (mut app, _cmd_rx, evt_tx) = make_test_app_with_events(&ctx);
         let mut t = 1.0_f64;
         app.feed_announcements.push_back(FeedAnnouncement {
             room_id: None,
             announcement: ChatAnnouncement {
-                id: "ad1".into(),
+                id: "ad1:now:1".into(),
                 kind: AnnouncementKind::Ad,
                 title: "Партнёрский слот".into(),
                 subtitle: "Перейти на сайт".into(),
@@ -9027,6 +8990,15 @@ mod tests {
         });
         step_frames(&ctx, &mut app, &mut t, 2, vec![]);
         assert_eq!(app.feed_announcements.len(), 2);
+
+        evt_tx
+            .send(NetEvent::RemoveAnnouncement {
+                announcement_id: "ad1".into(),
+            })
+            .unwrap();
+        step_frames(&ctx, &mut app, &mut t, 1, vec![]);
+        assert_eq!(app.feed_announcements.len(), 1);
+        assert_eq!(app.feed_announcements[0].announcement.id, "not1");
     }
 
     #[test]
@@ -9169,5 +9141,71 @@ mod tests {
             }
         }
         assert!(found_lookup, "expected LookupDmTarget for offline/remote nick");
+    }
+
+    #[test]
+    fn tolyan_badge_and_autocomplete_popup_above_typing_indicator() {
+        assert_eq!(badge_label("tolyan"), "помощник толян");
+        assert!(egui::Order::Tooltip > egui::Order::Foreground);
+
+        let ctx = egui::Context::default();
+        let (mut app, _cmd_rx, _evt_tx) = make_test_app_with_events(&ctx);
+        app.active_room_id = Some("inst:1:1".into());
+        app.config.show_typing_indicator = true;
+        let mut t = 1.0_f64;
+
+        let mut peer = test_user();
+        peer.id = "u2".into();
+        peer.username = "tolyan_fan".into();
+        peer.display_name = "TolyanFan".into();
+        peer.active_badge = Some("tolyan".into());
+        peer.badges = vec!["tolyan".into()];
+
+        app.messages.push_back(ChatMessage {
+            id: "m-tolyan".into(),
+            room_id: "inst:1:1".into(),
+            author: peer.clone(),
+            text: "привет".into(),
+            kind: MessageKind::Normal,
+            created_at: 1000,
+            from_web: false,
+        });
+        app.typing_peers
+            .entry("inst:1:1".into())
+            .or_default()
+            .insert(
+                "u2".into(),
+                TypingPeer {
+                    username: "tolyan_fan".into(),
+                    display_name: "TolyanFan".into(),
+                    custom_nick: None,
+                    external_username: None,
+                    expires_at: Instant::now() + Duration::from_secs(5),
+                },
+            );
+        app.input_active = true;
+        app.input_text = "/".into();
+        app.input_cursor_char_idx = Some(1);
+
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+
+        let (typing_rect, slash_rect, tooltip_above_fg) = ctx.memory(|m| {
+            let t_id = egui::Id::new("overlay_typing_indicator");
+            let s_id = egui::Id::new("slash_autocomplete_popup");
+            let orders: Vec<egui::Order> = m.layer_ids().map(|l| l.order).collect();
+            let fg_pos = orders.iter().position(|&o| o == egui::Order::Foreground);
+            let tt_pos = orders.iter().position(|&o| o == egui::Order::Tooltip);
+            let above = match (fg_pos, tt_pos) {
+                (Some(f), Some(p)) => p > f,
+                _ => false,
+            };
+            (m.area_rect(t_id), m.area_rect(s_id), above)
+        });
+        assert!(typing_rect.is_some(), "typing indicator should render");
+        assert!(slash_rect.is_some(), "slash popup should render");
+        assert!(
+            tooltip_above_fg,
+            "autocomplete popup (Order::Tooltip) must render above typing indicator (Order::Foreground)"
+        );
     }
 }

@@ -252,6 +252,9 @@ pub enum ServerPacket {
         room_id: Option<String>,
         announcement: ChatAnnouncement,
     },
+    RemoveAnnouncement {
+        announcement_id: String,
+    },
     Error {
         code: String,
         message: String,
@@ -967,6 +970,14 @@ mod tests {
         assert_eq!(
             decode_server_packet(&encode_server_packet(&vis_pkt).unwrap()).unwrap(),
             vis_pkt
+        );
+
+        let rm_pkt = ServerPacket::RemoveAnnouncement {
+            announcement_id: "ann-123".to_string(),
+        };
+        assert_eq!(
+            decode_server_packet(&encode_server_packet(&rm_pkt).unwrap()).unwrap(),
+            rm_pkt
         );
     }
 }

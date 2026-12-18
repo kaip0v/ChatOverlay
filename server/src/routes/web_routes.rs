@@ -802,10 +802,78 @@ fn strip_json_fences(raw: &str) -> &str {
     s.strip_suffix("```").unwrap_or(s).trim()
 }
 
+fn normalize_nick_for_filter(raw: &str, map_eight_to_b: bool, map_one_to_l: bool) -> (Vec<String>, String) {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            let low = ch.to_ascii_lowercase();
+            let mapped = match low {
+                '0' => 'o',
+                '1' => if map_one_to_l { 'l' } else { 'i' },
+                '3' => 'e',
+                '4' => 'a',
+                '5' => 's',
+                '7' => 't',
+                '6' if map_eight_to_b => 'b',
+                '8' if map_eight_to_b => 'b',
+                '9' => 'g',
+                other => other,
+            };
+            cur.push(mapped);
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    let compact = words.concat();
+    (words, compact)
+}
+
+fn check_custom_nick_blocklist(nick: &str) -> Result<(), AppError> {
+    const EXACT_WORDS: &[&str] = &[
+        "pisun", "pisyun", "pisyn", "pipiska", "pipka", "chlen", "hui", "xui", "huy", "xuy",
+        "xyu", "blya", "blyat", "blyad", "suka", "syka", "pizda", "pizdec", "ebal", "ebat",
+        "eban", "eblan", "ueban", "pidor", "pidar", "pidr", "gandon", "gondon", "mudak",
+        "mudila", "shlyuha", "shluha", "droch", "zalupa", "zhopa", "jopa", "siski", "titki",
+        "minet", "porno", "porn", "penis", "vagina", "dick", "cock", "pussy", "cunt", "whore",
+        "slut", "bitch", "fuck", "shit", "asshole", "nigger", "nigga", "faggot", "fag", "kys",
+        "nazi", "hitler", "gitler", "aue", "1488", "8814",
+    ];
+    const SUBSTR_ROOTS: &[&str] = &[
+        "pisun", "pisyun", "pisyn", "pipisk", "pizd", "blyat", "blyad", "eblan", "ueban",
+        "pidor", "pidar", "gandon", "gondon", "zalup", "shlyuh", "shluh", "nigger", "nigga",
+        "faggot", "penis", "vagina", "pussy", "hitler", "gitler", "1488",
+    ];
+
+    let raw_low = nick.to_ascii_lowercase();
+    if raw_low.contains("1488") || raw_low.contains("8814") {
+        return Err(AppError::BadRequest(
+            "Никнейм отклонён: запрещённая символика".to_string(),
+        ));
+    }
+
+    for (map_b, map_l) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (words, compact) = normalize_nick_for_filter(nick, map_b, map_l);
+        if words.iter().any(|w| EXACT_WORDS.contains(&w.as_str()))
+            || SUBSTR_ROOTS.iter().any(|r| compact.contains(r))
+        {
+            return Err(AppError::BadRequest(
+                "Никнейм отклонён: недопустимая лексика".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn moderate_custom_nick_with_ai(
     config: &crate::config::AppConfig,
     nick: &str,
 ) -> Result<(), AppError> {
+    check_custom_nick_blocklist(nick)?;
+
     let Some(ref api_key) = config.nick_moderation_api_key else {
         return Err(AppError::ServiceUnavailable(
             "Сервис проверки никнеймов не настроен на сервере".to_string(),
@@ -823,13 +891,13 @@ async fn moderate_custom_nick_with_ai(
         })?;
 
     let system_prompt = concat!(
-        "You are a nickname moderator for an in-game Roblox chat overlay. ",
+        "You are a strict nickname moderator for an in-game Roblox chat overlay. ",
         "Evaluate the proposed English nickname (3-20 chars). ",
         "ALLOW normal gaming/RP nicknames AND harmless random letter/number combinations ",
-        "(e.g. 'xkcdzzq', 'qwerty123', 'asdfgh') as long as they are NOT an offensive or banned abbreviation. ",
-        "REJECT ONLY if the nickname contains or clearly encodes: ",
-        "1) insults, profanity, slurs, harassment, hate speech, sexual/NSFW content, extremism, drug or self-harm references ",
-        "(including leetspeak, disguised spelling, or Russian profanity written in Latin translit like 'blyat', 'suka', 'pizdec', 'nahuy', 'eban', 'pidor', 'xui'); ",
+        "(e.g. 'xkcdzzq', 'qwerty123', 'asdfgh') as long as they are NOT an offensive, vulgar, or banned abbreviation/translit. ",
+        "REJECT if the nickname contains or clearly encodes: ",
+        "1) insults, profanity, slurs, harassment, hate speech, sexual/NSFW content, anatomical/genital/toilet vulgarity, extremism, drug or self-harm references ",
+        "(including leetspeak, disguised spelling, or Russian/English vulgarity or genital slang written in Latin translit like 'pisun', 'pisyun', 'pipiska', 'chlen', 'zalupa', 'zhopa', 'siski', 'penis', 'vagina', 'cock', 'dick', 'pussy', 'blyat', 'suka', 'pizdec', 'nahuy', 'eban', 'pidor', 'xui'); ",
         "2) offensive, NSFW, extremist, or harmful abbreviations/codes ",
         "(e.g. 'KYS', 'NGR', 'FGT', 'CP', 'SS', '1488', 'XXX', 'AUE', 'NSFW', or Russian translit obscene abbreviations like 'PZD', 'EBL', 'XUI'); ",
         "3) impersonation of administration/brands ('Admin', 'Moderator', 'Support', 'Roblox', 'Discord', 'ChatOverlay'); ",
@@ -1434,6 +1502,7 @@ pub async fn web_events_sse(
                                     };
                                     if hidden { None } else { Some(evt) }
                                 }
+                                AdminLiveEvent::AnnouncementRemoved { .. } => Some(evt),
                                 AdminLiveEvent::RoomMessage { ref scoped_key, .. } => {
                                     if !(scoped_key.contains("|inst:") || scoped_key.contains("|world:"))
                                         || hub.is_room_hidden_on_site(scoped_key).await
@@ -1687,5 +1756,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(bad_place, AppError::BadRequest(_)));
+    }
+
+    #[test]
+    fn custom_nick_blocklist_catches_translit_and_leetspeak_profanity() {
+        for bad in ["pisun", "p1sun", "MyPisun99", "pisyun", "chlen", "zalupka", "b1yat"] {
+            assert!(
+                check_custom_nick_blocklist(bad).is_err(),
+                "expected blocklist rejection for {bad}"
+            );
+        }
+        for good in ["Shadow Wolf", "Alex_99", "Drifter", "Kaipov"] {
+            assert!(
+                check_custom_nick_blocklist(good).is_ok(),
+                "unexpected blocklist rejection for {good}"
+            );
+        }
     }
 }

@@ -393,6 +393,16 @@
     renderMessages(nearBottom);
   }
 
+  function handleRemovedAnnouncement(announcementId) {
+    if (!announcementId) return;
+    const prefix = announcementId + ':';
+    const next = currentAnnouncements.filter((a) => a.id !== announcementId && !String(a.id || '').startsWith(prefix));
+    if (next.length === currentAnnouncements.length) return;
+    const nearBottom = (chatFeed.scrollHeight - chatFeed.scrollTop - chatFeed.clientHeight) < 80;
+    currentAnnouncements = next;
+    renderMessages(nearBottom);
+  }
+
   function renderMessages(scrollBottom) {
     while (chatFeed.firstChild) chatFeed.removeChild(chatFeed.firstChild);
     const timeline = [];
@@ -759,6 +769,8 @@
         handleIncomingRoomMessage(evt.scoped_key, evt.message);
       } else if (evt.type === 'room_announcement' && evt.announcement) {
         handleIncomingAnnouncement(evt.scoped_key, evt.announcement);
+      } else if (evt.type === 'announcement_removed' && evt.announcement_id) {
+        handleRemovedAnnouncement(evt.announcement_id);
       } else if (evt.type === 'rooms_changed' || evt.type === 'presence_changed') {
         scheduleRoomsRefresh();
       }

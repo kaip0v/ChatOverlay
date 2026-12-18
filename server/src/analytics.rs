@@ -7,6 +7,8 @@ use std::sync::Mutex;
 
 const MSK_OFFSET_SECS: i32 = 3 * 3600;
 const PAIR_MIN_MINUTES_THRESHOLD: u32 = 5;
+const RECONNECT_SESSION_DEDUP_MS: i64 = 5 * 60 * 1000;
+const JOIN_DEDUP_TTL_MS: i64 = 10 * 60 * 1000;
 
 fn msk_offset() -> FixedOffset {
     FixedOffset::east_opt(MSK_OFFSET_SECS).expect("valid UTC+3 offset")
@@ -52,6 +54,13 @@ struct DailyDelta {
     sessions_count: i64,
     messages_count: i64,
     rp_messages_count: i64,
+    ooc_messages_count: i64,
+    dm_messages_count: i64,
+    public_messages_count: i64,
+    inline_rp_messages_count: i64,
+    emoji_count: i64,
+    mentions_sent_count: i64,
+    max_session_minutes: i64,
     hour_mask: i64,
 }
 
@@ -85,6 +94,10 @@ struct YearlyBuffer {
     /// Tracks continuous co-presence minutes per `(scoped_room_key, user_a, user_b)`.
     /// Pairs are only flushed into SQLite once they reach `PAIR_MIN_MINUTES_THRESHOLD`.
     active_pair_streaks: HashMap<(String, String, String), u32>,
+    /// Tracks continuous in-game active minutes per `external_user_id` for `max_session_minutes`.
+    active_user_streaks: HashMap<String, u32>,
+    /// Deduplicates rapid WS reconnects to the same `room_id` within `RECONNECT_SESSION_DEDUP_MS`.
+    recent_room_joins: HashMap<(String, String), i64>,
     flush_count: u64,
     flush_errors: u64,
     last_flush_at: Option<i64>,
@@ -97,6 +110,9 @@ impl YearlyBuffer {
     }
 
     fn take_batch(&mut self) -> YearlyBatch {
+        let now_ms = Utc::now().timestamp_millis();
+        self.recent_room_joins
+            .retain(|_, ts| now_ms.saturating_sub(*ts) < JOIN_DEDUP_TTL_MS);
         YearlyBatch {
             daily: std::mem::take(&mut self.daily),
             places: std::mem::take(&mut self.places),
@@ -112,6 +128,13 @@ impl YearlyBuffer {
             e.sessions_count += d.sessions_count;
             e.messages_count += d.messages_count;
             e.rp_messages_count += d.rp_messages_count;
+            e.ooc_messages_count += d.ooc_messages_count;
+            e.dm_messages_count += d.dm_messages_count;
+            e.public_messages_count += d.public_messages_count;
+            e.inline_rp_messages_count += d.inline_rp_messages_count;
+            e.emoji_count += d.emoji_count;
+            e.mentions_sent_count += d.mentions_sent_count;
+            e.max_session_minutes = e.max_session_minutes.max(d.max_session_minutes);
             e.hour_mask |= d.hour_mask;
         }
         for (k, d) in batch.places {
@@ -206,18 +229,49 @@ impl YearlyCollector {
         }
     }
 
+    #[allow(dead_code)]
     pub fn record_place_join(&self, ext_id: &str, place_id: &str) {
         self.record_place_join_at(ext_id, place_id, Utc::now().timestamp_millis());
     }
 
+    #[allow(dead_code)]
     pub fn record_place_join_at(&self, ext_id: &str, place_id: &str, utc_ms: i64) {
+        self.record_place_join_in_room_at(ext_id, place_id, place_id, utc_ms);
+    }
+
+    pub fn record_place_join_in_room(&self, ext_id: &str, room_id: &str, place_id: &str) {
+        self.record_place_join_in_room_at(ext_id, room_id, place_id, Utc::now().timestamp_millis());
+    }
+
+    pub fn record_place_join_in_room_at(
+        &self,
+        ext_id: &str,
+        room_id: &str,
+        place_id: &str,
+        utc_ms: i64,
+    ) {
         let clean_ext = ext_id.trim();
+        let clean_room = room_id.trim();
         let clean_place = place_id.trim();
-        if clean_ext.is_empty() || clean_place.is_empty() {
+        if clean_ext.is_empty() || clean_room.is_empty() || clean_place.is_empty() {
             return;
         }
         let (year, day_ymd, hour) = msk_date_parts(utc_ms);
         let mut guard = self.buf.lock().expect("yearly analytics mutex poisoned");
+        let dedup_key = (clean_ext.to_string(), clean_room.to_string());
+        if let Some(prev_ms) = guard.recent_room_joins.get_mut(&dedup_key) {
+            if utc_ms.saturating_sub(*prev_ms) < RECONNECT_SESSION_DEDUP_MS {
+                *prev_ms = utc_ms;
+                let daily = guard
+                    .daily
+                    .entry((year, clean_ext.to_string(), day_ymd))
+                    .or_default();
+                daily.hour_mask |= 1i64 << hour;
+                return;
+            }
+        }
+        guard.recent_room_joins.insert(dedup_key, utc_ms);
+
         let daily = guard
             .daily
             .entry((year, clean_ext.to_string(), day_ymd))
@@ -248,6 +302,14 @@ impl YearlyCollector {
         };
         let (year, day_ymd, hour) = msk_date_parts(utc_ms);
         let is_rp = msg.kind == MessageKind::RpAction;
+        let is_ooc = msg.kind == MessageKind::Ooc;
+        let is_dm = msg.room_id.starts_with("dm:");
+        let is_public = msg.room_id.starts_with("inst:")
+            || msg.room_id.starts_with("world:")
+            || msg.room_id.starts_with("chan:");
+        let has_inline_rp = msg.kind == MessageKind::Normal && contains_inline_rp(&msg.text);
+        let emojis = count_emojis(&msg.text);
+        let mentions = count_mentions(&msg.text);
         let place_id = parse_place_id(&msg.room_id).map(str::to_string);
 
         let mut guard = self.buf.lock().expect("yearly analytics mutex poisoned");
@@ -259,6 +321,20 @@ impl YearlyCollector {
         if is_rp {
             daily.rp_messages_count += 1;
         }
+        if is_ooc {
+            daily.ooc_messages_count += 1;
+        }
+        if is_dm {
+            daily.dm_messages_count += 1;
+        }
+        if is_public {
+            daily.public_messages_count += 1;
+        }
+        if has_inline_rp {
+            daily.inline_rp_messages_count += 1;
+        }
+        daily.emoji_count += emojis;
+        daily.mentions_sent_count += mentions;
         daily.hour_mask |= 1i64 << hour;
 
         if let Some(pid) = place_id {
@@ -308,14 +384,23 @@ impl YearlyCollector {
 
         let mut guard = self.buf.lock().expect("yearly analytics mutex poisoned");
 
-        // Drop streaks for any pair no longer together in the same room.
+        // Drop streaks for any user or pair no longer present in game rooms.
+        guard
+            .active_user_streaks
+            .retain(|ext_id, _| distinct_in_game.contains(ext_id));
         guard
             .active_pair_streaks
             .retain(|k, _| touched_streaks.contains(k));
 
         for ext_id in &distinct_in_game {
+            let streak = {
+                let entry = guard.active_user_streaks.entry(ext_id.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                *entry
+            };
             let daily = guard.daily.entry((year, ext_id.clone(), day_ymd)).or_default();
             daily.active_minutes += 1;
+            daily.max_session_minutes = daily.max_session_minutes.max(i64::from(streak));
             daily.hour_mask |= hour_bit;
         }
 
@@ -429,14 +514,25 @@ async fn persist_batch(pool: &SqlitePool, batch: &YearlyBatch) -> Result<(), sql
     for ((year, ext_id, day_ymd), d) in &batch.daily {
         sqlx::query(
             r#"
-            INSERT INTO yearly_user_daily
-                (year, roblox_user_id, day_ymd, active_minutes, sessions_count, messages_count, rp_messages_count, hour_mask)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            INSERT INTO yearly_user_daily (
+                year, roblox_user_id, day_ymd, active_minutes, sessions_count,
+                messages_count, rp_messages_count, ooc_messages_count, dm_messages_count,
+                public_messages_count, inline_rp_messages_count, emoji_count,
+                mentions_sent_count, max_session_minutes, hour_mask
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(year, roblox_user_id, day_ymd) DO UPDATE SET
                 active_minutes = yearly_user_daily.active_minutes + excluded.active_minutes,
                 sessions_count = yearly_user_daily.sessions_count + excluded.sessions_count,
                 messages_count = yearly_user_daily.messages_count + excluded.messages_count,
                 rp_messages_count = yearly_user_daily.rp_messages_count + excluded.rp_messages_count,
+                ooc_messages_count = yearly_user_daily.ooc_messages_count + excluded.ooc_messages_count,
+                dm_messages_count = yearly_user_daily.dm_messages_count + excluded.dm_messages_count,
+                public_messages_count = yearly_user_daily.public_messages_count + excluded.public_messages_count,
+                inline_rp_messages_count = yearly_user_daily.inline_rp_messages_count + excluded.inline_rp_messages_count,
+                emoji_count = yearly_user_daily.emoji_count + excluded.emoji_count,
+                mentions_sent_count = yearly_user_daily.mentions_sent_count + excluded.mentions_sent_count,
+                max_session_minutes = MAX(yearly_user_daily.max_session_minutes, excluded.max_session_minutes),
                 hour_mask = yearly_user_daily.hour_mask | excluded.hour_mask
             "#,
         )
@@ -447,6 +543,13 @@ async fn persist_batch(pool: &SqlitePool, batch: &YearlyBatch) -> Result<(), sql
         .bind(d.sessions_count)
         .bind(d.messages_count)
         .bind(d.rp_messages_count)
+        .bind(d.ooc_messages_count)
+        .bind(d.dm_messages_count)
+        .bind(d.public_messages_count)
+        .bind(d.inline_rp_messages_count)
+        .bind(d.emoji_count)
+        .bind(d.mentions_sent_count)
+        .bind(d.max_session_minutes)
         .bind(d.hour_mask)
         .execute(&mut *tx)
         .await?;
@@ -578,6 +681,181 @@ async fn query_sqlite_size_bytes(pool: &SqlitePool) -> Result<i64, sqlx::Error> 
     Ok(page_count.saturating_mul(page_size))
 }
 
+fn contains_inline_rp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            let is_double = i + 1 < bytes.len() && bytes[i + 1] == b'*';
+            let delim = if is_double { "**" } else { "*" };
+            let start = i + delim.len();
+            if let Some(rel) = text[start..].find(delim) {
+                let inner = &text[start..start + rel];
+                if !inner.is_empty() && !inner.contains('\n') && inner.chars().any(|c| !c.is_whitespace() && c != '*') {
+                    return true;
+                }
+            }
+        }
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+    false
+}
+
+fn is_emoji_base(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x1F300..=0x1FAFF
+            | 0x2600..=0x27BF
+            | 0x2300..=0x23FF
+            | 0x1F000..=0x1F0FF
+            | 0x1F1E6..=0x1F1FF
+    ) && !(0x1F3FB..=0x1F3FF).contains(&cp)
+}
+
+fn count_emojis(text: &str) -> i64 {
+    let mut count = 0i64;
+    let mut in_zwj = false;
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if cp == 0x200D {
+            in_zwj = true;
+            continue;
+        }
+        if cp == 0xFE0F || cp == 0xFE0E || (0x1F3FB..=0x1F3FF).contains(&cp) {
+            continue;
+        }
+        if is_emoji_base(cp) {
+            if !in_zwj {
+                count += 1;
+            }
+            in_zwj = false;
+        } else {
+            in_zwj = false;
+        }
+    }
+    count
+}
+
+fn is_mention_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || ch == '_'
+        || ('\u{0400}'..='\u{04FF}').contains(&ch)
+}
+
+fn count_mentions(text: &str) -> i64 {
+    let mut count = 0i64;
+    let mut prev_word = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '@' && !prev_word {
+            let mut len = 0usize;
+            while let Some(&next) = chars.peek() {
+                if is_mention_char(next) {
+                    len += 1;
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if len >= 2 {
+                count += 1;
+            }
+            prev_word = len > 0;
+        } else {
+            prev_word = is_mention_char(ch);
+        }
+    }
+    count
+}
+
+/// Internal cross-year recap summary ready for future December/annual report UIs.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct YearlyRecapRangeSummary {
+    pub active_days: i64,
+    pub active_minutes: i64,
+    pub max_session_minutes: i64,
+    pub sessions_count: i64,
+    pub messages_count: i64,
+    pub rp_messages_count: i64,
+    pub inline_rp_messages_count: i64,
+    pub ooc_messages_count: i64,
+    pub dm_messages_count: i64,
+    pub public_messages_count: i64,
+    pub emoji_count: i64,
+    pub mentions_sent_count: i64,
+    pub combined_hour_mask: i64,
+}
+
+#[allow(dead_code)]
+pub async fn query_user_recap_range(
+    pool: &SqlitePool,
+    roblox_user_ids: &[String],
+    from_ymd: i32,
+    to_ymd: i32,
+) -> Result<YearlyRecapRangeSummary, sqlx::Error> {
+    if roblox_user_ids.is_empty() || from_ymd > to_ymd {
+        return Ok(YearlyRecapRangeSummary::default());
+    }
+    let placeholders = (0..roblox_user_ids.len())
+        .map(|i| format!("?{}", i + 3))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        r#"
+        SELECT
+            day_ymd,
+            active_minutes,
+            sessions_count,
+            messages_count,
+            rp_messages_count,
+            ooc_messages_count,
+            dm_messages_count,
+            public_messages_count,
+            inline_rp_messages_count,
+            emoji_count,
+            mentions_sent_count,
+            max_session_minutes,
+            hour_mask
+        FROM yearly_user_daily
+        WHERE day_ymd BETWEEN ?1 AND ?2
+          AND roblox_user_id IN ({placeholders})
+        "#
+    );
+    let mut q = sqlx::query(&sql).bind(from_ymd).bind(to_ymd);
+    for id in roblox_user_ids {
+        q = q.bind(id);
+    }
+    let rows = q.fetch_all(pool).await?;
+    let mut out = YearlyRecapRangeSummary::default();
+    let mut active_days_set = HashSet::new();
+    for r in rows {
+        let day: i32 = r.try_get("day_ymd")?;
+        let mins: i64 = r.try_get("active_minutes")?;
+        let msgs: i64 = r.try_get("messages_count")?;
+        if mins > 0 || msgs > 0 {
+            active_days_set.insert(day);
+        }
+        out.active_minutes += mins;
+        out.sessions_count += r.try_get::<i64, _>("sessions_count")?;
+        out.messages_count += msgs;
+        out.rp_messages_count += r.try_get::<i64, _>("rp_messages_count")?;
+        out.ooc_messages_count += r.try_get::<i64, _>("ooc_messages_count")?;
+        out.dm_messages_count += r.try_get::<i64, _>("dm_messages_count")?;
+        out.public_messages_count += r.try_get::<i64, _>("public_messages_count")?;
+        out.inline_rp_messages_count += r.try_get::<i64, _>("inline_rp_messages_count")?;
+        out.emoji_count += r.try_get::<i64, _>("emoji_count")?;
+        out.mentions_sent_count += r.try_get::<i64, _>("mentions_sent_count")?;
+        out.max_session_minutes = out
+            .max_session_minutes
+            .max(r.try_get::<i64, _>("max_session_minutes")?);
+        out.combined_hour_mask |= r.try_get::<i64, _>("hour_mask")?;
+    }
+    out.active_days = active_days_set.len() as i64;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +968,68 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pair_mins, 6);
+    }
+
+    #[tokio::test]
+    async fn reconnect_dedup_extended_counters_and_december_cross_year_range() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let collector = YearlyCollector::new();
+        let ts_dec_2026 = year_start_msk_ms(2027) - 24 * 3600_000; // 2026-12-31 00:00 MSK
+        let ts_jan_2027 = year_start_msk_ms(2027) + 3600_000; // 2027-01-01 01:00 MSK
+
+        // Rapid WS reconnect to same room within 5 min must NOT inflate sessions_count.
+        collector.record_place_join_in_room_at("1001", "inst:891852901:job1", "891852901", ts_dec_2026);
+        collector.record_place_join_in_room_at("1001", "inst:891852901:job1", "891852901", ts_dec_2026 + 60_000);
+        // Switching to a different server job DOES count as a new session.
+        collector.record_place_join_in_room_at("1001", "inst:891852901:job2", "891852901", ts_dec_2026 + 90_000);
+
+        // Rich message types: inline RP + emoji + mention, OOC, DM.
+        let mut m1 = make_msg("1001", "inst:891852901:job1", MessageKind::Normal);
+        m1.text = "Привет @Vega *махнул рукой* 😄🔥".to_string();
+        collector.record_message_at(&m1, ts_dec_2026);
+
+        let mut m2 = make_msg("1001", "inst:891852901:job1", MessageKind::Ooc);
+        m2.text = "// погнали".to_string();
+        collector.record_message_at(&m2, ts_jan_2027);
+
+        let mut m3 = make_msg("1001", "dm:u1:u2", MessageKind::Normal);
+        m3.text = "в лс".to_string();
+        collector.record_message_at(&m3, ts_jan_2027);
+
+        // 3 consecutive minutes online in 2027 -> max_session_minutes = 3
+        for min in 0..3 {
+            collector.sample_online_minute_at(
+                AnalyticsMinuteSnapshot {
+                    total_online: 1,
+                    active_rooms: vec![RoomPresenceSnapshot {
+                        scoped_key: "ver1|inst:891852901:job1".to_string(),
+                        place_id: "891852901".to_string(),
+                        sorted_ext_ids: vec!["1001".to_string()],
+                    }],
+                },
+                ts_jan_2027 + min * 60_000,
+            );
+        }
+
+        collector.flush_to_db(&pool).await.unwrap();
+
+        let range = query_user_recap_range(
+            &pool,
+            &["1001".to_string()],
+            20261218,
+            20271220,
+        )
+        .await
+        .unwrap();
+        assert_eq!(range.active_days, 2);
+        assert_eq!(range.sessions_count, 2);
+        assert_eq!(range.messages_count, 3);
+        assert_eq!(range.public_messages_count, 2);
+        assert_eq!(range.dm_messages_count, 1);
+        assert_eq!(range.ooc_messages_count, 1);
+        assert_eq!(range.inline_rp_messages_count, 1);
+        assert_eq!(range.emoji_count, 2);
+        assert_eq!(range.mentions_sent_count, 1);
+        assert_eq!(range.max_session_minutes, 3);
     }
 }

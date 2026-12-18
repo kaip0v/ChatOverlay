@@ -5744,22 +5744,22 @@ mod tests {
         grant_verification(&pool, Some("u1"), Some("100500"), None, "admin")
             .await
             .unwrap();
-        grant_badge(&pool, Some("u1"), Some("100500"), "alpha_tester", None, "admin")
+        grant_badge(&pool, Some("u1"), Some("100500"), "tolyan", None, "admin")
             .await
             .unwrap();
-        grant_badge(&pool, Some("u1"), Some("100500"), "developer", None, "admin")
+        grant_badge(&pool, Some("u1"), Some("100500"), "tolyan_vip", None, "admin")
             .await
             .unwrap();
         set_user_role_color(&pool, Some("u1"), None, Some("#ff8a65"))
             .await
             .unwrap();
 
-        let (switched, _) = set_user_active_badge(&pool, &cfg, "u1", Some("developer"))
+        let (switched, _) = set_user_active_badge(&pool, &cfg, "u1", Some("tolyan"))
             .await
             .unwrap();
-        assert_eq!(switched.active_badge.as_deref(), Some("developer"));
+        assert_eq!(switched.active_badge.as_deref(), Some("tolyan"));
         assert_eq!(switched.role_color.as_deref(), Some("#FF8A65"));
-        assert!(switched.badges.contains(&"alpha_tester".to_string()));
+        assert!(switched.badges.contains(&"tolyan_vip".to_string()));
 
         set_user_role_color(&pool, Some("u1"), None, Some("grad:#ff00aa,#00ccff"))
             .await
@@ -5830,7 +5830,7 @@ mod tests {
             .unwrap();
         assert_eq!(detail.id, "u1");
         assert!(detail.verified);
-        assert_eq!(detail.badges, vec!["alpha_tester".to_string(), "developer".to_string()]);
+        assert_eq!(detail.badges, vec!["tolyan".to_string(), "tolyan_vip".to_string()]);
 
         // Custom prefix, custom nick, custom suffix + default #FFFFFF color
         set_user_custom_tags(

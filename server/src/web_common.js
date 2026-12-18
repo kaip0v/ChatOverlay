@@ -3,11 +3,7 @@
 
   const BADGE_LABELS = {
     verified: { ru: 'Верифицированный игрок', en: 'Verified player' },
-    alpha_tester: { ru: 'Альфа-тестер', en: 'Alpha Tester' },
-    developer: { ru: 'Разработчик ChatOverlay', en: 'ChatOverlay Developer' },
-    bug_hunter: { ru: 'Охотник за багами', en: 'Bug Hunter' },
-    mod: { ru: 'Модератор', en: 'Moderator' },
-    vip: { ru: 'VIP', en: 'VIP' }
+    tolyan: { ru: 'помощник толян', en: 'помощник толян' }
   };
 
   function detectBrowserLang() {
@@ -65,6 +61,7 @@
     'home.doc_title': 'ChatOverlay — Portable Gaming Chat Overlay for Windows',
     'home.subtitle': 'Portable Windows chat overlay over Roblox — chat with players on your server while mouse clicks pass freely through empty areas straight into the game.',
     'home.dl': 'Download ChatOverlay.exe',
+    'home.github_star': '⭐ Star on GitHub',
     'home.no_installer': 'No installer or WebView2',
     'home.preview_hint': 'Live overlay preview · try typing, /me or ⚙',
     'home.tab_general': 'General',
@@ -365,6 +362,15 @@
   function createBadgeSvg(badgeId, sizePx) {
     const sz = sizePx || 13;
     const label = badgeLabel(badgeId);
+    if (badgeId === 'tolyan') {
+      const img = document.createElement('img');
+      img.src = '/badges/tolyan.png';
+      img.width = sz;
+      img.height = sz;
+      img.alt = label;
+      img.className = 'badge-svg badge-img';
+      return img;
+    }
     const svg = mkSvg('svg', {
       viewBox: '0 0 28 28',
       width: sz,
@@ -379,33 +385,6 @@
         fill: 'none', stroke: '#FFFFFF', 'stroke-width': '3.1',
         'stroke-linecap': 'round', 'stroke-linejoin': 'round'
       }));
-    } else if (badgeId === 'alpha_tester') {
-      svg.appendChild(mkSvg('polygon', { points: '14,1 27,14 14,27 1,14', fill: '#2ECC71' }));
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 4.5, fill: '#FFFFFF' }));
-    } else if (badgeId === 'developer') {
-      svg.appendChild(mkSvg('rect', { x: 1, y: 1, width: 26, height: 26, rx: 6, fill: '#8E44AD' }));
-      svg.appendChild(mkSvg('line', {
-        x1: 7.5, y1: 20.5, x2: 19, y2: 9,
-        stroke: '#FFFFFF', 'stroke-width': '3.2', 'stroke-linecap': 'round'
-      }));
-      svg.appendChild(mkSvg('line', {
-        x1: 15, y1: 6, x2: 22, y2: 13,
-        stroke: '#FFFFFF', 'stroke-width': '4', 'stroke-linecap': 'round'
-      }));
-    } else if (badgeId === 'bug_hunter') {
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 13, fill: '#F39C12' }));
-      svg.appendChild(mkSvg('circle', {
-        cx: 14, cy: 14, r: 6.5,
-        fill: 'none', stroke: '#FFFFFF', 'stroke-width': '2.8'
-      }));
-    } else if (badgeId === 'mod') {
-      svg.appendChild(mkSvg('polygon', {
-        points: '14,1 26,8 23.5,20.5 14,27 4.5,20.5 2,8',
-        fill: '#E74C3C'
-      }));
-    } else if (badgeId === 'vip') {
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 13, fill: '#F1C40F' }));
-      svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 5.5, fill: '#2B2205' }));
     } else {
       svg.appendChild(mkSvg('rect', { x: 1, y: 1, width: 26, height: 26, rx: 6, fill: '#5865F2' }));
       svg.appendChild(mkSvg('circle', { cx: 14, cy: 14, r: 4.5, fill: '#FFFFFF' }));

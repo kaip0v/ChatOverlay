@@ -691,7 +691,9 @@ async fn handle_socket(
                                         .and_then(|u| u.external_user_id),
                                 };
                                 if let Some(ext_id) = ext_opt {
-                                    state.analytics.record_place_join(&ext_id, place_id);
+                                    state
+                                        .analytics
+                                        .record_place_join_in_room(&ext_id, &room_id, place_id);
                                 }
                             }
                             state.emit_admin_event(AdminLiveEvent::PresenceChanged {
