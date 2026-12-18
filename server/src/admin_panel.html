@@ -95,63 +95,15 @@
           <button id="btnTabUsers" type="button">Пользователи (<span id="userTotalCount">0</span>)</button>
           <button id="btnTabAccounts" type="button">Аккаунты (<span id="accountTotalCount">0</span>)</button>
           <button id="btnTabAnnouncements" type="button">Реклама и уведомления (<span id="annCount">0</span>)</button>
+          <button id="btnTabRecap" type="button">Итоги 2027</button>
         </div>
         <div class="row">
           <button id="btnRefresh" type="button">Обновить</button>
         </div>
       </section>
 
-      <!-- TAB 1: MODERATION (Recap 2027 Monitor -> Reports + HWID Alerts -> Manual Link Requests -> Active Bans) -->
+      <!-- TAB 1: MODERATION (Reports + HWID Alerts -> Manual Link Requests -> Active Bans) -->
       <div id="moderationPane" class="moderation-stack">
-        <section id="recapMonitorCard" class="surface-card card recap-monitor-card" aria-label="Монитор Итогов года 2027">
-          <div class="recap-head">
-            <div class="pane-title-group">
-              <span class="pane-icon-tile is-violet" aria-hidden="true">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <circle cx="12" cy="12" r="10"/>
-                  <polyline points="12 6 12 12 16 14"/>
-                </svg>
-              </span>
-              <div>
-                <h2 id="recapMonitorTitle">Итоги года 2027 (МСК)</h2>
-                <div id="recapMonitorSub" class="muted xs">Ожидание старта сбора за 2027 год · предсбор обкатывается в 2026</div>
-              </div>
-            </div>
-            <div class="row recap-badges">
-              <span id="recapPhaseBadge" class="tag tag-violet tabular">—</span>
-              <span id="recapCountdownBadge" class="pill-count tabular">—</span>
-              <span id="recapHealthBadge" class="tag tag-mint tabular">Сбоев: 0</span>
-            </div>
-          </div>
-          <div id="recapMetricsGrid" class="recap-metrics-grid">
-            <div class="recap-metric">
-              <span class="recap-metric-lbl" id="recapScopeLbl">Срез 2026 (тест)</span>
-              <strong class="recap-metric-val tabular" id="recapUsersVal">—</strong>
-              <span class="recap-metric-sub tabular" id="recapDailyRowsVal">дней-строк: —</span>
-            </div>
-            <div class="recap-metric">
-              <span class="recap-metric-lbl">Онлайн в игре</span>
-              <strong class="recap-metric-val tabular" id="recapMinutesVal">—</strong>
-              <span class="recap-metric-sub tabular" id="recapPeakVal">пик: —</span>
-            </div>
-            <div class="recap-metric">
-              <span class="recap-metric-lbl">Сообщения и сессии</span>
-              <strong class="recap-metric-val tabular" id="recapMessagesVal">—</strong>
-              <span class="recap-metric-sub tabular" id="recapSessionsVal">сессий: —</span>
-            </div>
-            <div class="recap-metric">
-              <span class="recap-metric-lbl">Игры и пары (≥5м)</span>
-              <strong class="recap-metric-val tabular" id="recapPairsVal">—</strong>
-              <span class="recap-metric-sub tabular" id="recapPlacesVal">пар игр: —</span>
-            </div>
-            <div class="recap-metric">
-              <span class="recap-metric-lbl">SQLite и RAM-буфер</span>
-              <strong class="recap-metric-val tabular" id="recapDbSizeVal">—</strong>
-              <span class="recap-metric-sub tabular" id="recapFlushInfoVal">буфер: —</span>
-            </div>
-          </div>
-        </section>
-
         <div class="grid-2col">
           <section class="surface-card col-pane">
             <div class="pane-head">
@@ -365,6 +317,144 @@
             <button type="submit" class="primary">Создать вставку</button>
           </div>
         </form>
+      </section>
+
+      <!-- TAB 5: YEARLY RECAP 2027 ANALYTICS MONITOR -->
+      <section id="recapPane" class="recap-pane hidden" aria-label="Итоги года 2027 (МСК)">
+        <section class="surface-card card recap-hero-card">
+          <div class="recap-head">
+            <div class="pane-title-group">
+              <span class="pane-icon-tile is-violet" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="10"/>
+                  <polyline points="12 6 12 12 16 14"/>
+                </svg>
+              </span>
+              <div>
+                <h2>Итоги года 2027 (МСК)</h2>
+                <div id="recapMonitorSub" class="muted xs">Окно отчёта: 01.01.2027 00:00 — 01.01.2028 00:00 (UTC+3)</div>
+              </div>
+            </div>
+            <div class="row recap-badges">
+              <div id="recapCountdownBox" class="recap-countdown-box tabular">
+                <span class="recap-countdown-lbl" id="recapCountdownLbl">Таймер запуска (МСК)</span>
+                <strong id="recapCountdownValue" class="recap-countdown-val">—</strong>
+              </div>
+              <span id="recapHealthBadge" class="tag tag-mint tabular">Сбоев: 0</span>
+            </div>
+          </div>
+        </section>
+
+        <div class="grid-2col">
+          <section class="surface-card col-pane recap-section-card">
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <span class="pane-icon-tile is-violet" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="18" height="18" rx="2"/>
+                    <line x1="16" y1="2" x2="16" y2="6"/>
+                    <line x1="8" y1="2" x2="8" y2="6"/>
+                    <line x1="3" y1="10" x2="21" y2="10"/>
+                  </svg>
+                </span>
+                <h2>Целевой сбор — 2027</h2>
+              </div>
+              <span id="recap2027StatusTag" class="tag tabular">Ожидает 01.01</span>
+            </div>
+            <div class="recap-metrics-2col">
+              <div class="recap-metric">
+                <span class="recap-metric-lbl">Игроков учтено</span>
+                <strong class="recap-metric-val tabular" id="recap27UsersVal">0</strong>
+                <span class="recap-metric-sub tabular" id="recap27DailyRowsVal">дней-строк: 0</span>
+              </div>
+              <div class="recap-metric">
+                <span class="recap-metric-lbl">Онлайн в игре</span>
+                <strong class="recap-metric-val tabular" id="recap27MinutesVal">0 мин (0.0 ч)</strong>
+                <span class="recap-metric-sub tabular" id="recap27PeakVal">пик в игре: 0</span>
+              </div>
+              <div class="recap-metric">
+                <span class="recap-metric-lbl">Сообщения и сессии</span>
+                <strong class="recap-metric-val tabular" id="recap27MessagesVal">0 сообщ.</strong>
+                <span class="recap-metric-sub tabular" id="recap27SessionsVal">сессий входа: 0</span>
+              </div>
+              <div class="recap-metric">
+                <span class="recap-metric-lbl">Игры и пары (≥ 5м)</span>
+                <strong class="recap-metric-val tabular" id="recap27PairsVal">0 пар</strong>
+                <span class="recap-metric-sub tabular" id="recap27PlacesVal">игровых записей: 0</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="surface-card col-pane recap-section-card">
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <span class="pane-icon-tile" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+                  </svg>
+                </span>
+                <h2>Предсбор — 2026 (обкатка)</h2>
+              </div>
+              <span class="tag tag-mint tabular">Активен</span>
+            </div>
+            <div class="recap-metrics-2col">
+              <div class="recap-metric">
+                <span class="recap-metric-lbl">Игроков учтено</span>
+                <strong class="recap-metric-val tabular" id="recap26UsersVal">0</strong>
+                <span class="recap-metric-sub tabular" id="recap26DailyRowsVal">дней-строк: 0</span>
+              </div>
+              <div class="recap-metric">
+                <span class="recap-metric-lbl">Онлайн в игре</span>
+                <strong class="recap-metric-val tabular" id="recap26MinutesVal">0 мин (0.0 ч)</strong>
+                <span class="recap-metric-sub tabular" id="recap26PeakVal">пик в игре: 0</span>
+              </div>
+              <div class="recap-metric">
+                <span class="recap-metric-lbl">Сообщения и сессии</span>
+                <strong class="recap-metric-val tabular" id="recap26MessagesVal">0 сообщ.</strong>
+                <span class="recap-metric-sub tabular" id="recap26SessionsVal">сессий входа: 0</span>
+              </div>
+              <div class="recap-metric">
+                <span class="recap-metric-lbl">Игры и пары (≥ 5м)</span>
+                <strong class="recap-metric-val tabular" id="recap26PairsVal">0 пар</strong>
+                <span class="recap-metric-sub tabular" id="recap26PlacesVal">игровых записей: 0</span>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <section class="surface-card card recap-storage-card">
+          <div class="pane-head">
+            <div class="pane-title-group">
+              <span class="pane-icon-tile" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <ellipse cx="12" cy="5" rx="9" ry="3"/>
+                  <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/>
+                  <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>
+                </svg>
+              </span>
+              <h2>Состояние SQLite и RAM-буфера</h2>
+            </div>
+            <span id="recapLastFlushBadge" class="muted xs tabular">Последний сброс: —</span>
+          </div>
+          <div class="recap-storage-grid">
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Размер базы SQLite</span>
+              <strong class="recap-metric-val tabular" id="recapDbSizeVal">—</strong>
+            </div>
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Ожидает в RAM-буфере</span>
+              <strong class="recap-metric-val tabular" id="recapPendingRamVal">0</strong>
+            </div>
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Активных пар в комнатах</span>
+              <strong class="recap-metric-val tabular" id="recapStreaksVal">0</strong>
+            </div>
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Сбросов на диск (ошибок)</span>
+              <strong class="recap-metric-val tabular" id="recapFlushCountVal">0 (0)</strong>
+            </div>
+          </div>
+        </section>
       </section>
     </main>
   </div>

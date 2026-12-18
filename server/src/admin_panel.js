@@ -185,20 +185,27 @@
     const isUsers = tab === 'users';
     const isAcc = tab === 'accounts';
     const isAnn = tab === 'announcements';
+    const isRecap = tab === 'recap';
     el('moderationPane').classList.toggle('hidden', !isMod);
     el('usersPane').classList.toggle('hidden', !isUsers);
     el('accountsPane').classList.toggle('hidden', !isAcc);
     el('announcementsPane').classList.toggle('hidden', !isAnn);
+    if (el('recapPane')) el('recapPane').classList.toggle('hidden', !isRecap);
     el('btnTabModeration').classList.toggle('primary', isMod);
     el('btnTabUsers').classList.toggle('primary', isUsers);
     el('btnTabAccounts').classList.toggle('primary', isAcc);
     el('btnTabAnnouncements').classList.toggle('primary', isAnn);
+    if (el('btnTabRecap')) el('btnTabRecap').classList.toggle('primary', isRecap);
     if (isUsers) {
       loadUsersPage(usersPage);
     } else if (isAcc) {
       loadAccountsPage(accountsPage);
     } else if (isAnn) {
       loadAnnouncements();
+    } else if (isRecap) {
+      api('/api/admin/overview').then((ov) => {
+        if (ov && ov.analytics) renderRecapAnalytics(ov.analytics);
+      }).catch(() => {});
     }
   }
 
@@ -854,36 +861,48 @@
     const srvNow = Date.now() + recapClockOffsetMs;
     const startMs = recapStatusData.target_start_ms;
     const endMs = recapStatusData.target_end_ms;
-    const cdEl = el('recapCountdownBadge');
-    const phaseEl = el('recapPhaseBadge');
+    const valEl = el('recapCountdownValue');
+    const lblEl = el('recapCountdownLbl');
     const subEl = el('recapMonitorSub');
-    if (!cdEl || !phaseEl) return;
+    if (!valEl) return;
 
     if (srvNow < startMs) {
-      phaseEl.textContent = 'До 2027 (МСК)';
-      phaseEl.className = 'tag tag-violet tabular';
-      cdEl.textContent = formatCountdownParts(startMs - srvNow);
+      if (lblEl) lblEl.textContent = 'Таймер запуска (МСК)';
+      valEl.textContent = formatCountdownParts(startMs - srvNow);
       if (subEl) {
-        subEl.textContent = 'Старт 01.01.2027 00:00 МСК · сейчас идёт фоновая обкатка сбора за 2026';
+        subEl.textContent = 'Старт 01.01.2027 00:00 МСК · сейчас идёт фоновая обкатка сбора за 2026 год';
       }
     } else {
       if (!recapStatusData.is_active_2027 && !recapTriggeredRollover) {
         recapTriggeredRollover = true;
         loadAll();
       }
-      phaseEl.textContent = 'Сбор 2027 активен';
-      phaseEl.className = 'tag tag-mint tabular';
+      if (lblEl) lblEl.textContent = 'Прогресс 2027 года (МСК)';
       if (srvNow < endMs) {
         const elapsedDays = Math.floor((srvNow - startMs) / 86400000);
         const pct = Math.min(100, Math.max(0, ((srvNow - startMs) / (endMs - startMs)) * 100));
-        cdEl.textContent = `День ${elapsedDays + 1} · ${pct.toFixed(1)}%`;
+        valEl.textContent = `День ${elapsedDays + 1} · ${pct.toFixed(1)}%`;
         if (subEl) {
-          subEl.textContent = `Сбор идёт с 01.01.2027 по 01.01.2028 (МСК) · учтено профилей: ${(recapStatusData.stats_2027 && recapStatusData.stats_2027.unique_users) || 0}`;
+          const u27 = (recapStatusData.stats_2027 && recapStatusData.stats_2027.unique_users) || 0;
+          subEl.textContent = `Сбор 2027 активен (01.01.2027 — 01.01.2028 МСК) · учтено профилей: ${u27}`;
         }
       } else {
-        cdEl.textContent = 'Год 2027 завершён';
+        valEl.textContent = 'Год 2027 завершён';
       }
     }
+  }
+
+  function fillRecapSlice(prefix, s) {
+    const mins = Number((s && s.total_minutes) || 0);
+    const hrs = (mins / 60).toFixed(1);
+    if (el(prefix + 'UsersVal')) el(prefix + 'UsersVal').textContent = String((s && s.unique_users) || 0);
+    if (el(prefix + 'DailyRowsVal')) el(prefix + 'DailyRowsVal').textContent = `дней-строк: ${(s && s.daily_rows) || 0}`;
+    if (el(prefix + 'MinutesVal')) el(prefix + 'MinutesVal').textContent = `${mins} мин (${hrs} ч)`;
+    if (el(prefix + 'PeakVal')) el(prefix + 'PeakVal').textContent = `пик в игре: ${(s && s.peak_in_game) || 0}`;
+    if (el(prefix + 'MessagesVal')) el(prefix + 'MessagesVal').textContent = `${(s && s.total_messages) || 0} сообщ.`;
+    if (el(prefix + 'SessionsVal')) el(prefix + 'SessionsVal').textContent = `сессий входа: ${(s && s.total_sessions) || 0}`;
+    if (el(prefix + 'PairsVal')) el(prefix + 'PairsVal').textContent = `${(s && s.pair_rows) || 0} пар`;
+    if (el(prefix + 'PlacesVal')) el(prefix + 'PlacesVal').textContent = `игровых записей: ${(s && s.place_rows) || 0}`;
   }
 
   function renderRecapAnalytics(data) {
@@ -891,32 +910,29 @@
     recapStatusData = data;
     recapClockOffsetMs = Number(data.server_now_ms || Date.now()) - Date.now();
     const active2027 = Boolean(data.is_active_2027);
-    const s = active2027 ? (data.stats_2027 || {}) : (data.stats_2026 || {});
-    const s26 = data.stats_2026 || {};
 
-    if (el('recapScopeLbl')) {
-      el('recapScopeLbl').textContent = active2027 ? 'Игроков в 2027' : 'Игроков (тест 2026)';
+    fillRecapSlice('recap27', data.stats_2027 || {});
+    fillRecapSlice('recap26', data.stats_2026 || {});
+
+    const tag27 = el('recap2027StatusTag');
+    if (tag27) {
+      tag27.textContent = active2027 ? 'Активен' : 'Ожидает 01.01';
+      tag27.className = active2027 ? 'tag tag-mint tabular' : 'tag tag-violet tabular';
     }
-    if (el('recapUsersVal')) el('recapUsersVal').textContent = String(s.unique_users || 0);
-    if (el('recapDailyRowsVal')) {
-      el('recapDailyRowsVal').textContent = active2027
-        ? `дней-строк: ${s.daily_rows || 0} · 2026 тест: ${s26.daily_rows || 0}`
-        : `дней-строк: ${s.daily_rows || 0}`;
-    }
-    const mins = Number(s.total_minutes || 0);
-    const hrs = (mins / 60).toFixed(1);
-    if (el('recapMinutesVal')) el('recapMinutesVal').textContent = `${mins} мин (${hrs} ч)`;
-    if (el('recapPeakVal')) el('recapPeakVal').textContent = `пик в игре: ${s.peak_in_game || 0}`;
-    if (el('recapMessagesVal')) el('recapMessagesVal').textContent = `${s.total_messages || 0} сообщ.`;
-    if (el('recapSessionsVal')) el('recapSessionsVal').textContent = `сессий входа: ${s.total_sessions || 0}`;
-    if (el('recapPairsVal')) el('recapPairsVal').textContent = `${s.pair_rows || 0} пар`;
-    if (el('recapPlacesVal')) el('recapPlacesVal').textContent = `игровых записей: ${s.place_rows || 0}`;
 
     const dbMb = (Number(data.db_size_bytes || 0) / (1024 * 1024)).toFixed(2);
     if (el('recapDbSizeVal')) el('recapDbSizeVal').textContent = `${dbMb} МБ`;
-    if (el('recapFlushInfoVal')) {
-      el('recapFlushInfoVal').textContent = `ОЗУ: ${data.pending_ram_entries || 0} · записей: ${data.flush_count || 0}`;
+    if (el('recapPendingRamVal')) el('recapPendingRamVal').textContent = String(data.pending_ram_entries || 0);
+    if (el('recapStreaksVal')) el('recapStreaksVal').textContent = String(data.active_pair_streaks || 0);
+    if (el('recapFlushCountVal')) {
+      el('recapFlushCountVal').textContent = `${data.flush_count || 0} (${data.flush_errors || 0})`;
     }
+    if (el('recapLastFlushBadge')) {
+      el('recapLastFlushBadge').textContent = data.last_flush_at
+        ? ('Последний сброс: ' + new Date(data.last_flush_at).toLocaleTimeString('ru-RU'))
+        : 'Последний сброс: ожидает тика';
+    }
+
     const healthEl = el('recapHealthBadge');
     if (healthEl) {
       const errs = Number(data.flush_errors || 0);
@@ -927,9 +943,7 @@
       } else {
         healthEl.textContent = 'Сбоев: 0';
         healthEl.className = 'tag tag-mint tabular';
-        healthEl.title = data.last_flush_at
-          ? ('Последний сброс: ' + new Date(data.last_flush_at).toLocaleTimeString('ru-RU'))
-          : 'Ожидает первого сброса на диск';
+        healthEl.title = 'Запись на диск и RAM-буфер работают штатно';
       }
     }
 
@@ -1946,6 +1960,7 @@
   el('btnTabUsers').addEventListener('click', () => switchDashboardTab('users'));
   el('btnTabAccounts').addEventListener('click', () => switchDashboardTab('accounts'));
   el('btnTabAnnouncements').addEventListener('click', () => switchDashboardTab('announcements'));
+  if (el('btnTabRecap')) el('btnTabRecap').addEventListener('click', () => switchDashboardTab('recap'));
   if (el('annManualOnly') && el('annFreq')) {
     el('annManualOnly').addEventListener('change', () => {
       if (el('annManualOnly').checked) {

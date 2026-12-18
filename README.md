@@ -108,9 +108,9 @@
   * Ресурсы: `client/assets/fonts/Montserrat-{Medium,SemiBold}.ttf`, `client/assets/emojis/{twemoji_32.png,twemoji_map.tsv}`, `assets/logo/*`
 * **Сервер и веб-интерфейс (`server/` → `chatoverlay-server`):**
   * Манифест и конфиг: `server/Cargo.toml`, `server/.env.example`
-  * Код: `server/src/main.rs`, `server/src/config.rs`, `server/src/state.rs`, `server/src/db.rs`, `server/src/ws.rs`, `server/src/auth.rs`, `server/src/rate_limit.rs`, `server/src/error.rs`, `server/src/routes/{mod.rs,auth_routes.rs,web_routes.rs,admin_routes.rs}`
+  * Код: `server/src/main.rs`, `server/src/config.rs`, `server/src/state.rs`, `server/src/analytics.rs`, `server/src/db.rs`, `server/src/ws.rs`, `server/src/auth.rs`, `server/src/rate_limit.rs`, `server/src/error.rs`, `server/src/routes/{mod.rs,auth_routes.rs,web_routes.rs,admin_routes.rs}`
   * Встраиваемый веб-интерфейс: `server/src/{web_common,home,sessions,profile,admin_panel,legal,error}.{html,css,js}`, `server/src/report_chat.css`, `server/src/scene-voxel.svg`
-  * SQLite-миграции: `server/migrations/0001_init.sql` … `server/migrations/0017_web_account_hide_server.sql`
+  * SQLite-миграции: `server/migrations/0001_init.sql` … `server/migrations/0018_yearly_analytics.sql`
 * **Утилиты (`tools/`):** `tools/build-release.ps1`, `tools/mod-console.ps1`, `tools/mod-console.cmd`
 
 ### Сборка на Windows
