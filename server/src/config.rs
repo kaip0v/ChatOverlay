@@ -20,6 +20,9 @@ pub struct AppConfig {
     pub google_client_id: Option<String>,
     pub google_client_secret: Option<String>,
     pub discord_app_id: Option<String>,
+    pub nick_moderation_api_base: String,
+    pub nick_moderation_api_key: Option<String>,
+    pub nick_moderation_model: String,
 }
 
 impl AppConfig {
@@ -117,6 +120,20 @@ impl AppConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| (17..=22).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit()));
+        let nick_moderation_api_base = env::var("NICK_MODERATION_API_BASE")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .unwrap_or_else(|| "https://ai.starimg.ru/v1".to_string());
+        let nick_moderation_api_key = env::var("NICK_MODERATION_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let nick_moderation_model = env::var("NICK_MODERATION_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "deepseek-v4.1-flash-1214".to_string());
 
         Ok(Self {
             bind_addr,
@@ -135,6 +152,9 @@ impl AppConfig {
             google_client_id,
             google_client_secret,
             discord_app_id,
+            nick_moderation_api_base,
+            nick_moderation_api_key,
+            nick_moderation_model,
         })
     }
 

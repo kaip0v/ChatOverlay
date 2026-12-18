@@ -724,4 +724,47 @@ mod tests {
         assert!(validate_build_code("co-v4-20261129").is_none());
         assert!(validate_build_code("invalid!build$code_0000000000000000").is_none());
     }
+
+    #[test]
+    fn validate_cabinet_custom_nick_rules() {
+        assert_eq!(validate_cabinet_custom_nick("Alex_99").unwrap(), "Alex_99");
+        assert_eq!(validate_cabinet_custom_nick("Shadow Wolf").unwrap(), "Shadow Wolf");
+        assert_eq!(validate_cabinet_custom_nick("A B C").unwrap(), "A B C");
+        assert!(validate_cabinet_custom_nick("ab").is_err());
+        assert!(validate_cabinet_custom_nick("ThisNickIsWayTooLongFor20").is_err());
+        assert!(validate_cabinet_custom_nick(" Leading").is_err());
+        assert!(validate_cabinet_custom_nick("Trailing ").is_err());
+        assert!(validate_cabinet_custom_nick("Two  Spaces").is_err());
+        assert!(validate_cabinet_custom_nick("___").is_err());
+        assert!(validate_cabinet_custom_nick("Привет").is_err());
+        assert!(validate_cabinet_custom_nick("Alex!").is_err());
+    }
+}
+
+/// Validates a user-chosen visual nickname from `/cabinet`:
+/// - 3..=20 ASCII chars
+/// - Only English letters (`A-Z`, `a-z`), digits (`0-9`), `_`, and single spaces `' '` between words
+/// - No leading/trailing spaces, no consecutive spaces, at least one alphanumeric char.
+pub fn validate_cabinet_custom_nick(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if raw != trimmed {
+        return Err("Пробелы в начале и конце никнейма запрещены");
+    }
+    let len = trimmed.chars().count();
+    if !(3..=20).contains(&len) {
+        return Err("Никнейм должен содержать от 3 до 20 символов");
+    }
+    if trimmed.contains("  ") {
+        return Err("Нельзя использовать несколько пробелов подряд");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ' ')
+    {
+        return Err("Разрешены только английские буквы, цифры, _ и одиночные пробелы между словами");
+    }
+    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return Err("Никнейм должен содержать хотя бы одну букву или цифру");
+    }
+    Ok(trimmed.to_string())
 }

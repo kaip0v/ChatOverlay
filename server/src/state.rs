@@ -9,6 +9,7 @@ use chatoverlay_shared::{
 };
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
@@ -509,10 +510,23 @@ pub fn scoped_room_key(version_tag: &str, room_id: &str) -> String {
     format!("ver:{version_tag}|{room_id}")
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct OnlinePresenceSets {
+    pub online_ids: HashSet<String>,
+    pub in_game_ids: HashSet<String>,
+    pub web_online_user_ids: HashSet<String>,
+    pub web_online_account_ids: HashSet<String>,
+}
+
 pub struct RoomHub {
     rooms: RwLock<HashMap<String, RoomChannel>>,
     online_users: RwLock<HashMap<String, Vec<(u64, String, mpsc::Sender<Arc<Vec<u8>>>)>>>,
     user_cache: RwLock<HashMap<String, UserSummary>>,
+    /// Active authenticated website SSE connections: `web_account_id -> Vec<(sse_conn_id, linked_user_ids)>`.
+    web_sse_accounts: RwLock<HashMap<String, Vec<(u64, Vec<String>)>>>,
+    /// Website chat activity TTL: `user_id -> (expires_at_ms, Option<web_account_id>)`.
+    web_chat_recent: RwLock<HashMap<String, (i64, Option<String>)>>,
+    next_web_sse_id: AtomicU64,
 }
 
 impl RoomHub {
@@ -521,7 +535,62 @@ impl RoomHub {
             rooms: RwLock::new(HashMap::new()),
             online_users: RwLock::new(HashMap::new()),
             user_cache: RwLock::new(HashMap::new()),
+            web_sse_accounts: RwLock::new(HashMap::new()),
+            web_chat_recent: RwLock::new(HashMap::new()),
+            next_web_sse_id: AtomicU64::new(1),
         }
+    }
+
+    pub fn alloc_web_sse_id(&self) -> u64 {
+        self.next_web_sse_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub async fn register_web_sse(
+        &self,
+        account_id: &str,
+        conn_id: u64,
+        linked_user_ids: Vec<String>,
+    ) -> bool {
+        let mut guard = self.web_sse_accounts.write().await;
+        let list = guard.entry(account_id.to_string()).or_default();
+        let became_online = list.is_empty();
+        list.push((conn_id, linked_user_ids));
+        became_online
+    }
+
+    pub async fn unregister_web_sse(&self, account_id: &str, conn_id: u64) -> bool {
+        let mut guard = self.web_sse_accounts.write().await;
+        let mut became_offline = false;
+        if let Some(list) = guard.get_mut(account_id) {
+            list.retain(|(id, _)| *id != conn_id);
+            if list.is_empty() {
+                guard.remove(account_id);
+                became_offline = true;
+            }
+        }
+        became_offline
+    }
+
+    pub async fn mark_web_chat_active(
+        &self,
+        user_id: &str,
+        web_account_id: Option<&str>,
+        ttl_ms: i64,
+    ) {
+        let expires_at = chrono::Utc::now().timestamp_millis() + ttl_ms;
+        let mut guard = self.web_chat_recent.write().await;
+        guard.insert(
+            user_id.to_string(),
+            (expires_at, web_account_id.map(str::to_string)),
+        );
+    }
+
+    pub async fn prune_expired_web_chat(&self) -> bool {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut guard = self.web_chat_recent.write().await;
+        let before = guard.len();
+        guard.retain(|_, (exp, _)| *exp > now_ms);
+        guard.len() != before
     }
 
     pub async fn get_cached_user_summary(&self, user_id: &str) -> Option<UserSummary> {
@@ -581,43 +650,104 @@ impl RoomHub {
         guard.keys().cloned().collect()
     }
 
-    /// Returns `(online_user_ids, in_game_user_ids)` where `in_game` means the user
-    /// currently has an active subscription to an `inst:` (Roblox server) room.
-    pub async fn online_presence(&self) -> (HashSet<String>, HashSet<String>) {
+    pub async fn online_presence_full(&self) -> OnlinePresenceSets {
         let online_ids = self.online_user_ids().await;
         let mut in_game_ids = HashSet::new();
-        let rooms = self.rooms.read().await;
-        for (scoped_key, ch) in rooms.iter() {
-            let raw_room = scoped_key.split_once('|').map(|(_, r)| r).unwrap_or(scoped_key);
-            if raw_room.starts_with("inst:") {
-                for uid in ch.members.values() {
-                    if online_ids.contains(uid) {
-                        in_game_ids.insert(uid.clone());
+        {
+            let rooms = self.rooms.read().await;
+            for (scoped_key, ch) in rooms.iter() {
+                let raw_room = scoped_key.split_once('|').map(|(_, r)| r).unwrap_or(scoped_key);
+                if raw_room.starts_with("inst:") {
+                    for uid in ch.members.values() {
+                        if online_ids.contains(uid) {
+                            in_game_ids.insert(uid.clone());
+                        }
                     }
                 }
             }
         }
-        (online_ids, in_game_ids)
+        let web_online_account_ids: HashSet<String> = {
+            let guard = self.web_sse_accounts.read().await;
+            guard.keys().cloned().collect()
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let web_online_user_ids: HashSet<String> = {
+            let guard = self.web_chat_recent.read().await;
+            guard
+                .iter()
+                .filter(|(_, (exp, _))| *exp > now_ms)
+                .map(|(uid, _)| uid.clone())
+                .collect()
+        };
+        OnlinePresenceSets {
+            online_ids,
+            in_game_ids,
+            web_online_user_ids,
+            web_online_account_ids,
+        }
     }
 
     /// Returns `(total_online_users, in_game_users, active_inst_rooms)`.
+    /// Deduplicates website-online users/cabinets against active WS overlay sessions.
     pub async fn presence_counts(&self) -> (usize, usize, usize) {
         let online_ids = self.online_user_ids().await;
         let mut in_game_ids = HashSet::new();
         let mut active_inst_rooms = 0usize;
-        let rooms = self.rooms.read().await;
-        for (scoped_key, ch) in rooms.iter() {
-            let raw_room = scoped_key.split_once('|').map(|(_, r)| r).unwrap_or(scoped_key);
-            if raw_room.starts_with("inst:") && !ch.members.is_empty() {
-                active_inst_rooms += 1;
-                for uid in ch.members.values() {
-                    if online_ids.contains(uid) {
-                        in_game_ids.insert(uid.clone());
+        {
+            let rooms = self.rooms.read().await;
+            for (scoped_key, ch) in rooms.iter() {
+                let raw_room = scoped_key.split_once('|').map(|(_, r)| r).unwrap_or(scoped_key);
+                if raw_room.starts_with("inst:") && !ch.members.is_empty() {
+                    active_inst_rooms += 1;
+                    for uid in ch.members.values() {
+                        if online_ids.contains(uid) {
+                            in_game_ids.insert(uid.clone());
+                        }
                     }
                 }
             }
         }
-        (online_ids.len(), in_game_ids.len(), active_inst_rooms)
+
+        let mut extra_web_count = 0usize;
+        let mut counted_web_accounts: HashSet<String> = HashSet::new();
+        {
+            let sse_guard = self.web_sse_accounts.read().await;
+            for (acc_id, conns) in sse_guard.iter() {
+                let any_ws_online = conns
+                    .iter()
+                    .flat_map(|(_, uids)| uids.iter())
+                    .any(|uid| online_ids.contains(uid));
+                counted_web_accounts.insert(acc_id.clone());
+                if !any_ws_online {
+                    extra_web_count += 1;
+                }
+            }
+        }
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        {
+            let recent_guard = self.web_chat_recent.read().await;
+            for (uid, (exp, acc_opt)) in recent_guard.iter() {
+                if *exp <= now_ms {
+                    continue;
+                }
+                if online_ids.contains(uid) {
+                    continue;
+                }
+                if let Some(acc_id) = acc_opt {
+                    if !counted_web_accounts.insert(acc_id.clone()) {
+                        continue;
+                    }
+                }
+                extra_web_count += 1;
+            }
+        }
+
+        (
+            online_ids.len() + extra_web_count,
+            in_game_ids.len(),
+            active_inst_rooms,
+        )
     }
 
     pub async fn analytics_minute_snapshot(&self) -> AnalyticsMinuteSnapshot {

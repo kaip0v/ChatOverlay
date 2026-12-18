@@ -83,6 +83,9 @@ pub enum NetCommand {
     RedeemWebLinkCode {
         code: String,
     },
+    LookupDmTarget {
+        query: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +111,10 @@ pub enum NetEvent {
         room_id: String,
         peer: UserSummary,
         message: ChatMessage,
+    },
+    DmTargetResolved {
+        query: String,
+        user: Option<UserSummary>,
     },
     RoomOnlineCount {
         room_id: String,
@@ -409,6 +416,13 @@ async fn network_loop(
                                                             peer,
                                                             message,
                                                         },
+                                                    );
+                                                }
+                                                ServerPacket::DmTargetResolved { query, user } => {
+                                                    emit(
+                                                        &evt_tx,
+                                                        &ctx,
+                                                        NetEvent::DmTargetResolved { query, user },
                                                     );
                                                 }
                                                 ServerPacket::RoomOnlineCount { room_id, count } => {
@@ -992,6 +1006,13 @@ async fn handle_cmd(
                 }
                 Ok(resp) => emit(evt_tx, ctx, NetEvent::Error(parse_http_error(resp).await)),
                 Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),
+            }
+        }
+        NetCommand::LookupDmTarget { query } => {
+            if st.access_token.is_some() {
+                if let Ok(bytes) = encode_client_packet(&ClientPacket::LookupDmTarget { query }) {
+                    let _ = ws_out_tx.send(bytes);
+                }
             }
         }
         NetCommand::CheckForUpdate => {

@@ -138,7 +138,6 @@ fn clamp_rpc_text(raw: &str, max_bytes: usize) -> String {
     }
 }
 
-const TELEGRAM_NEWS_URL: &str = "https://t.me/getoverlay";
 const ROBLOX_FALLBACK_ICON_DEFAULT: &str = "https://chatoverlay.online/roblox-icon.png";
 
 fn fallback_roblox_icon_url(public_base_url: &str) -> String {
@@ -163,16 +162,10 @@ pub fn build_activity_payload(
 
     let lang = snap.lang;
     let base = public_base_url.trim_end_matches('/');
-    let buttons = vec![
-        json!({
-            "label": tr(lang, "Сайт ChatOverlay", "ChatOverlay Website"),
-            "url": base
-        }),
-        json!({
-            "label": tr(lang, "Новости в Telegram", "Telegram News"),
-            "url": TELEGRAM_NEWS_URL
-        }),
-    ];
+    let buttons = vec![json!({
+        "label": tr(lang, "Подробнее про ChatOverlay", "More about ChatOverlay"),
+        "url": base
+    })];
 
     let (details, state, large_image, large_text) = if let Some(pid) =
         snap.place_id.as_deref().filter(|s| !s.is_empty())
@@ -200,24 +193,10 @@ pub fn build_activity_payload(
                 resolved_title.unwrap_or(&format!("Roblox (Place {pid})")),
                 120,
             );
-            let state = if snap.room_online_count > 1 {
-                match lang {
-                    Lang::Ru => format!(
-                        "На сервере используют ChatOverlay: {}",
-                        snap.room_online_count
-                    ),
-                    Lang::En => format!(
-                        "Players in ChatOverlay on server: {}",
-                        snap.room_online_count
-                    ),
-                }
-            } else {
-                tr(
-                    lang,
-                    "Использует ChatOverlay поверх игры",
-                    "Using ChatOverlay over the game",
-                )
-                .to_string()
+            let count = snap.room_online_count.max(1);
+            let state = match lang {
+                Lang::Ru => format!("Используют ChatOverlay на сервере: {count}"),
+                Lang::En => format!("Using ChatOverlay on server: {count}"),
             };
             let large_text = details.clone();
             (details, state, large_image, large_text)
@@ -664,11 +643,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pub_act["details"], "Greenville");
-        assert_eq!(pub_act["state"], "На сервере используют ChatOverlay: 5");
+        assert_eq!(pub_act["state"], "Используют ChatOverlay на сервере: 5");
         assert_eq!(pub_act["assets"]["large_image"], "https://tr.rbxcdn.com/icon.png");
         assert!(pub_act["assets"]["small_image"].is_null());
-        assert_eq!(pub_act["buttons"].as_array().unwrap().len(), 2);
-        assert_eq!(pub_act["buttons"][1]["url"], "https://t.me/getoverlay");
+        assert_eq!(pub_act["buttons"].as_array().unwrap().len(), 1);
+        assert_eq!(pub_act["buttons"][0]["label"], "Подробнее про ChatOverlay");
+        assert_eq!(pub_act["buttons"][0]["url"], "https://chatoverlay.online");
 
         let solo_snap = RpcSnapshot {
             room_online_count: 1,
@@ -681,7 +661,21 @@ mod tests {
             "https://chatoverlay.online",
         )
         .unwrap();
-        assert_eq!(solo_act["state"], "Использует ChatOverlay поверх игры");
+        assert_eq!(solo_act["state"], "Используют ChatOverlay на сервере: 1");
+
+        let solo_en_snap = RpcSnapshot {
+            lang: Lang::En,
+            ..solo_snap
+        };
+        let solo_en_act = build_activity_payload(
+            &solo_en_snap,
+            Some(&meta),
+            Some(1700000000),
+            "https://chatoverlay.online",
+        )
+        .unwrap();
+        assert_eq!(solo_en_act["state"], "Using ChatOverlay on server: 1");
+        assert_eq!(solo_en_act["buttons"][0]["label"], "More about ChatOverlay");
 
         let hidden_snap = RpcSnapshot {
             room_site_visible: false,
@@ -695,7 +689,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(priv_act["state"], "Использует ChatOverlay поверх игры");
-        assert_eq!(priv_act["buttons"].as_array().unwrap().len(), 2);
+        assert_eq!(priv_act["buttons"].as_array().unwrap().len(), 1);
 
         let lobby_snap = RpcSnapshot {
             enabled: true,

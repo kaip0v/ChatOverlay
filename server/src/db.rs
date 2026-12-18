@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::error::AppError;
+use crate::state::OnlinePresenceSets;
 use chatoverlay_shared::{
     sanitize_custom_tag, sanitize_display_name, validate_badge_id, validate_nick_color,
     validate_username, AdminAnnouncementRequest, AdminAnnouncementView, AdminCustomTagsRequest,
@@ -2151,8 +2152,8 @@ pub async fn lookup_users(
     pool: &SqlitePool,
     query: &str,
 ) -> Result<Vec<AdminUserLookupItem>, AppError> {
-    let empty = HashSet::new();
-    let page = list_users_paginated(pool, query, "last_seen", 1, 25, &empty, &empty).await?;
+    let empty = OnlinePresenceSets::default();
+    let page = list_users_paginated(pool, query, "last_seen", 1, 25, &empty).await?;
     Ok(page.items)
 }
 
@@ -2176,8 +2177,7 @@ pub async fn list_users_paginated(
     sort: &str,
     page: i64,
     page_size: i64,
-    online_ids: &HashSet<String>,
-    in_game_ids: &HashSet<String>,
+    presence: &OnlinePresenceSets,
 ) -> Result<AdminUsersPage, AppError> {
     let q = query.trim();
     let pattern = format!("%{q}%");
@@ -2191,7 +2191,7 @@ pub async fn list_users_paginated(
         SELECT COUNT(*)
         FROM users u
         LEFT JOIN external_links el ON el.user_id = u.id
-        WHERE u.last_seen_at IS NOT NULL
+        WHERE (u.last_seen_at IS NOT NULL OR EXISTS (SELECT 1 FROM web_account_links wal WHERE wal.user_id = u.id))
           AND (?1 = ''
                OR u.id = ?1
                OR u.username LIKE ?2
@@ -2208,18 +2208,19 @@ pub async fn list_users_paginated(
     .fetch_one(pool)
     .await?;
 
-    let in_game_pipe = pipe_joined_ids(in_game_ids);
-    let online_pipe = pipe_joined_ids(online_ids);
+    let in_game_pipe = pipe_joined_ids(&presence.in_game_ids);
+    let online_pipe = pipe_joined_ids(&presence.online_ids);
+    let web_pipe = pipe_joined_ids(&presence.web_online_user_ids);
 
     let order_clause = match sort.trim() {
-        "online" => "CASE WHEN INSTR(?5, '|' || u.id || '|') > 0 THEN 2 WHEN INSTR(?6, '|' || u.id || '|') > 0 THEN 1 ELSE 0 END DESC, COALESCE(u.last_seen_at, u.created_at) DESC, u.created_at DESC",
-        "verified" => "is_verif DESC, badge_count DESC, CASE WHEN u.username NOT LIKE 'player\\_%' ESCAPE '\\' THEN 0 ELSE 1 END ASC, COALESCE(u.last_seen_at, u.created_at) DESC",
+        "online" => "CASE WHEN INSTR(?5, '|' || u.id || '|') > 0 THEN 3 WHEN INSTR(?6, '|' || u.id || '|') > 0 THEN 2 WHEN INSTR(?7, '|' || u.id || '|') > 0 THEN 1 ELSE 0 END DESC, CASE WHEN u.last_seen_at IS NULL THEN 1 ELSE 0 END ASC, COALESCE(u.last_seen_at, 0) DESC, u.created_at DESC",
+        "verified" => "is_verif DESC, badge_count DESC, CASE WHEN u.username NOT LIKE 'player\\_%' ESCAPE '\\' THEN 0 ELSE 1 END ASC, CASE WHEN u.last_seen_at IS NULL THEN 1 ELSE 0 END ASC, COALESCE(u.last_seen_at, 0) DESC",
         "newest" => "u.created_at DESC",
         "oldest" => "u.created_at ASC",
-        "badges" => "badge_count DESC, is_verif DESC, COALESCE(u.last_seen_at, u.created_at) DESC",
-        "name" => "LOWER(COALESCE(NULLIF(u.custom_nick, ''), NULLIF(u.display_name, ''), u.username)) ASC, COALESCE(u.last_seen_at, u.created_at) DESC",
-        "roblox_id" => "CAST(COALESCE(NULLIF(el.external_user_id, ''), NULLIF(u.log_external_user_id, ''), '0') AS INTEGER) DESC, COALESCE(u.last_seen_at, u.created_at) DESC",
-        _ => "COALESCE(u.last_seen_at, u.created_at) DESC, u.created_at DESC",
+        "badges" => "badge_count DESC, is_verif DESC, CASE WHEN u.last_seen_at IS NULL THEN 1 ELSE 0 END ASC, COALESCE(u.last_seen_at, 0) DESC",
+        "name" => "LOWER(COALESCE(NULLIF(u.custom_nick, ''), NULLIF(u.display_name, ''), u.username)) ASC, COALESCE(u.last_seen_at, 0) DESC",
+        "roblox_id" => "CAST(COALESCE(NULLIF(el.external_user_id, ''), NULLIF(u.log_external_user_id, ''), '0') AS INTEGER) DESC, COALESCE(u.last_seen_at, 0) DESC",
+        _ => "CASE WHEN u.last_seen_at IS NULL THEN 1 ELSE 0 END ASC, COALESCE(u.last_seen_at, 0) DESC, u.created_at DESC",
     };
 
     let sql = format!(
@@ -2240,7 +2241,7 @@ pub async fn list_users_paginated(
             u.last_ip_hash,
             u.last_hwid_hash,
             u.created_at,
-            COALESCE(u.last_seen_at, u.created_at) AS last_seen_at,
+            COALESCE(u.last_seen_at, 0) AS last_seen_at,
             el.external_user_id AS verified_ext_id,
             el.external_username AS verified_ext_name,
             CASE
@@ -2258,7 +2259,7 @@ pub async fn list_users_paginated(
             ) AS badge_count
         FROM users u
         LEFT JOIN external_links el ON el.user_id = u.id
-        WHERE u.last_seen_at IS NOT NULL
+        WHERE (u.last_seen_at IS NOT NULL OR EXISTS (SELECT 1 FROM web_account_links wal WHERE wal.user_id = u.id))
           AND (?1 = ''
                OR u.id = ?1
                OR u.username LIKE ?2
@@ -2280,6 +2281,7 @@ pub async fn list_users_paginated(
         .bind(offset)
         .bind(&in_game_pipe)
         .bind(&online_pipe)
+        .bind(&web_pipe)
         .fetch_all(pool)
         .await?;
 
@@ -2324,8 +2326,9 @@ pub async fn list_users_paginated(
         .await?
         .is_some();
 
-        let is_online = online_ids.contains(&uid);
-        let in_game = in_game_ids.contains(&uid);
+        let is_online = presence.online_ids.contains(&uid);
+        let in_game = presence.in_game_ids.contains(&uid);
+        let web_online = !is_online && presence.web_online_user_ids.contains(&uid);
         items.push(AdminUserLookupItem {
             id: uid,
             username: r.try_get("username")?,
@@ -2346,6 +2349,7 @@ pub async fn list_users_paginated(
             last_seen_at: r.try_get("last_seen_at")?,
             is_online,
             in_game,
+            web_online,
         });
     }
 
@@ -3218,8 +3222,7 @@ pub async fn fetch_user_detail(
     pool: &SqlitePool,
     config: &AppConfig,
     query: &str,
-    online_ids: &HashSet<String>,
-    in_game_ids: &HashSet<String>,
+    presence: &OnlinePresenceSets,
 ) -> Result<Option<AdminUserDetailView>, AppError> {
     let q = query.trim();
     if q.is_empty() {
@@ -3230,7 +3233,7 @@ pub async fn fetch_user_detail(
     let row = sqlx::query(
         r#"
         SELECT u.id, u.last_ip_hash, u.last_hwid_hash, u.created_at,
-               COALESCE(u.last_seen_at, u.created_at) AS last_seen_at
+               COALESCE(u.last_seen_at, 0) AS last_seen_at
         FROM users u
         LEFT JOIN external_links el ON el.user_id = u.id
         WHERE u.id = ?1
@@ -3267,8 +3270,9 @@ pub async fn fetch_user_detail(
     let last_hwid: Option<String> = row.try_get("last_hwid_hash")?;
     let created_at: i64 = row.try_get("created_at")?;
     let last_seen_at: i64 = row.try_get("last_seen_at")?;
-    let is_online = online_ids.contains(&uid);
-    let in_game = in_game_ids.contains(&uid);
+    let is_online = presence.online_ids.contains(&uid);
+    let in_game = presence.in_game_ids.contains(&uid);
+    let web_online = !is_online && presence.web_online_user_ids.contains(&uid);
 
     let Some((summary, _)) = fetch_user_summary_with_admin(pool, config, &uid, None).await? else {
         return Ok(None);
@@ -3390,8 +3394,9 @@ pub async fn fetch_user_detail(
         let ext_id = v_id.or(l_id);
         let badges = fetch_user_badges_by_ext_id(pool, ext_id.as_deref()).await?;
         let rel_uid: String = r.try_get("id")?;
-        let rel_online = online_ids.contains(&rel_uid);
-        let rel_in_game = in_game_ids.contains(&rel_uid);
+        let rel_online = presence.online_ids.contains(&rel_uid);
+        let rel_in_game = presence.in_game_ids.contains(&rel_uid);
+        let rel_web_online = !rel_online && presence.web_online_user_ids.contains(&rel_uid);
         related_accounts.push(AdminUserLookupItem {
             id: rel_uid,
             username: r.try_get("username")?,
@@ -3412,6 +3417,7 @@ pub async fn fetch_user_detail(
             last_seen_at: r.try_get("last_seen_at")?,
             is_online: rel_online,
             in_game: rel_in_game,
+            web_online: rel_web_online,
         });
     }
 
@@ -3499,6 +3505,7 @@ pub async fn fetch_user_detail(
         last_seen_at,
         is_online,
         in_game,
+        web_online,
     }))
 }
 
@@ -4060,6 +4067,170 @@ pub async fn get_linked_profile_for_web_send(
     Ok(fetch_user_summary_with_admin(pool, config, &uid, None)
         .await?
         .map(|(s, _)| s))
+}
+
+pub const CUSTOM_NICK_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn is_reserved_custom_nick(nick: &str) -> bool {
+    let low = nick.trim().to_ascii_lowercase();
+    let compact: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    const RESERVED: &[&str] = &[
+        "admin",
+        "administrator",
+        "moderator",
+        "moder",
+        "staff",
+        "developer",
+        "dev",
+        "owner",
+        "support",
+        "system",
+        "chatoverlay",
+        "roblox",
+        "official",
+        "verified",
+    ];
+    RESERVED.iter().any(|r| low == *r || compact == *r)
+}
+
+pub async fn validate_custom_nick_change_preconditions(
+    pool: &SqlitePool,
+    web_account_id: &str,
+    roblox_user_id: &str,
+    clean_nick: &str,
+) -> Result<String, AppError> {
+    let link_row = sqlx::query(
+        r#"
+        SELECT wal.user_id, u.custom_nick, u.custom_nick_updated_at
+        FROM web_account_links wal
+        JOIN users u ON u.id = wal.user_id
+        WHERE wal.web_account_id = ?1 AND wal.roblox_user_id = ?2
+        LIMIT 1
+        "#,
+    )
+    .bind(web_account_id)
+    .bind(roblox_user_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Привязанный профиль не найден".to_string()))?;
+
+    let uid: String = link_row.try_get("user_id")?;
+    let current_nick: Option<String> = link_row.try_get("custom_nick")?;
+    let updated_at: Option<i64> = link_row.try_get("custom_nick_updated_at")?;
+
+    if let Some(reason) =
+        check_global_ban(pool, Some(&uid), Some(roblox_user_id), None, None).await?
+    {
+        return Err(AppError::Forbidden(format!(
+            "Этот профиль заблокирован: {reason}"
+        )));
+    }
+
+    if current_nick
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case(clean_nick) && c == clean_nick)
+    {
+        return Err(AppError::BadRequest(
+            "Этот визуальный никнейм уже установлен".to_string(),
+        ));
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Some(prev_ts) = updated_at {
+        let elapsed = now_ms.saturating_sub(prev_ts);
+        if elapsed < CUSTOM_NICK_COOLDOWN_MS {
+            let rem_mins = ((CUSTOM_NICK_COOLDOWN_MS - elapsed) / 60_000).max(1);
+            let hours = rem_mins / 60;
+            let mins = rem_mins % 60;
+            return Err(AppError::TooManyRequests(if hours > 0 {
+                format!("Сменять визуальный ник можно раз в 24 часа (осталось {hours} ч {mins} мин)")
+            } else {
+                format!("Сменять визуальный ник можно раз в 24 часа (осталось {mins} мин)")
+            }));
+        }
+    }
+
+    if is_reserved_custom_nick(clean_nick) {
+        return Err(AppError::BadRequest(
+            "Этот никнейм зарезервирован системой".to_string(),
+        ));
+    }
+
+    // Strict exact uniqueness (no fuzzy/similarity check): forbid matching any other user's
+    // custom_nick, username, Roblox username, or verified/admin display_name.
+    let conflict: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT u.id
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE u.id != ?1
+          AND (
+              LOWER(COALESCE(u.custom_nick, '')) = LOWER(?2)
+              OR LOWER(u.username) = LOWER(?2)
+              OR LOWER(COALESCE(u.log_external_username, '')) = LOWER(?2)
+              OR LOWER(COALESCE(el.external_username, '')) = LOWER(?2)
+              OR (
+                  (u.is_admin != 0
+                   OR el.external_user_id IS NOT NULL
+                   OR EXISTS (
+                       SELECT 1 FROM verified_external_ids v
+                       WHERE v.external_user_id = COALESCE(el.external_user_id, u.log_external_user_id)
+                   ))
+                  AND LOWER(u.display_name) = LOWER(?2)
+              )
+          )
+        LIMIT 1
+        "#,
+    )
+    .bind(&uid)
+    .bind(clean_nick)
+    .fetch_optional(pool)
+    .await?;
+
+    if conflict.is_some() {
+        return Err(AppError::Conflict(
+            "Этот никнейм уже занят или защищён от подражания".to_string(),
+        ));
+    }
+
+    Ok(uid)
+}
+
+pub async fn apply_cabinet_custom_nick(
+    pool: &SqlitePool,
+    user_id: &str,
+    clean_nick: &str,
+    now_ms: i64,
+) -> Result<(), AppError> {
+    sqlx::query("UPDATE users SET custom_nick = ?2, custom_nick_updated_at = ?3 WHERE id = ?1")
+        .bind(user_id)
+        .bind(clean_nick)
+        .bind(now_ms)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn reset_cabinet_custom_nick(
+    pool: &SqlitePool,
+    web_account_id: &str,
+    roblox_user_id: &str,
+) -> Result<String, AppError> {
+    let uid: Option<String> = sqlx::query_scalar(
+        "SELECT user_id FROM web_account_links WHERE web_account_id = ?1 AND roblox_user_id = ?2 LIMIT 1",
+    )
+    .bind(web_account_id)
+    .bind(roblox_user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(uid) = uid else {
+        return Err(AppError::NotFound("Привязанный профиль не найден".to_string()));
+    };
+    sqlx::query("UPDATE users SET custom_nick = NULL WHERE id = ?1")
+        .bind(&uid)
+        .execute(pool)
+        .await?;
+    Ok(uid)
 }
 
 pub async fn unlink_web_account_profile(
@@ -4732,8 +4903,7 @@ pub async fn reject_manual_link_request(
 async fn load_linked_profiles_for_account(
     pool: &SqlitePool,
     web_account_id: &str,
-    online_ids: &HashSet<String>,
-    in_game_ids: &HashSet<String>,
+    presence: &OnlinePresenceSets,
 ) -> Result<Vec<AdminWebAccountLinkedProfile>, AppError> {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let rows = sqlx::query(
@@ -4812,9 +4982,13 @@ async fn load_linked_profiles_for_account(
         .await?
         .is_some();
 
+        let is_online = presence.online_ids.contains(&uid);
+        let in_game = presence.in_game_ids.contains(&uid);
+        let web_online = !is_online && presence.web_online_user_ids.contains(&uid);
         profiles.push(AdminWebAccountLinkedProfile {
-            is_online: online_ids.contains(&uid),
-            in_game: in_game_ids.contains(&uid),
+            is_online,
+            in_game,
+            web_online,
             user_id: uid,
             roblox_user_id: rbx_id,
             roblox_username: r.try_get("roblox_username")?,
@@ -4840,17 +5014,21 @@ async fn load_linked_profiles_for_account(
 fn web_account_item_from_row(
     r: &sqlx::sqlite::SqliteRow,
     linked_profiles: Vec<AdminWebAccountLinkedProfile>,
+    presence: &OnlinePresenceSets,
 ) -> Result<AdminWebAccountItem, AppError> {
+    let id: String = r.try_get("id")?;
     let google_sub: Option<String> = r.try_get("google_sub")?;
     let pw_hash: Option<String> = r.try_get("password_hash")?;
     let can_hide: i64 = r.try_get("can_hide_server").unwrap_or(0);
+    let is_web_online = presence.web_online_account_ids.contains(&id);
     Ok(AdminWebAccountItem {
-        id: r.try_get("id")?,
+        id,
         email: r.try_get("email")?,
         display_name: r.try_get("display_name")?,
         has_google: google_sub.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
         has_password: pw_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
         can_hide_server: can_hide != 0,
+        is_web_online,
         created_at: r.try_get("created_at")?,
         last_login_at: r.try_get("last_login_at")?,
         pending_requests_count: r.try_get("pending_requests_count")?,
@@ -4864,8 +5042,7 @@ pub async fn list_web_accounts_paginated(
     sort: &str,
     page: i64,
     page_size: i64,
-    online_ids: &HashSet<String>,
-    in_game_ids: &HashSet<String>,
+    presence: &OnlinePresenceSets,
 ) -> Result<AdminWebAccountsPage, AppError> {
     let q = query.trim();
     let pattern = format!("%{q}%");
@@ -4947,8 +5124,8 @@ pub async fn list_web_accounts_paginated(
     for r in rows {
         let account_id: String = r.try_get("id")?;
         let linked_profiles =
-            load_linked_profiles_for_account(pool, &account_id, online_ids, in_game_ids).await?;
-        items.push(web_account_item_from_row(&r, linked_profiles)?);
+            load_linked_profiles_for_account(pool, &account_id, presence).await?;
+        items.push(web_account_item_from_row(&r, linked_profiles, presence)?);
     }
 
     Ok(AdminWebAccountsPage {
@@ -4962,8 +5139,7 @@ pub async fn list_web_accounts_paginated(
 pub async fn fetch_web_account_detail(
     pool: &SqlitePool,
     account_id: &str,
-    online_ids: &HashSet<String>,
-    in_game_ids: &HashSet<String>,
+    presence: &OnlinePresenceSets,
 ) -> Result<Option<AdminWebAccountDetail>, AppError> {
     let row = sqlx::query(
         r#"
@@ -4991,8 +5167,8 @@ pub async fn fetch_web_account_detail(
     };
 
     let linked_profiles =
-        load_linked_profiles_for_account(pool, account_id, online_ids, in_game_ids).await?;
-    let account = web_account_item_from_row(&r, linked_profiles)?;
+        load_linked_profiles_for_account(pool, account_id, presence).await?;
+    let account = web_account_item_from_row(&r, linked_profiles, presence)?;
 
     let req_rows = sqlx::query(
         r#"
@@ -5045,6 +5221,92 @@ pub async fn update_web_account_display_name(
     Ok(clean)
 }
 
+pub async fn resolve_dm_target_user(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    raw_query: &str,
+    requester_id: &str,
+) -> Result<Option<UserSummary>, AppError> {
+    let q = raw_query.trim().trim_start_matches('@').trim();
+    if q.is_empty() || q.chars().count() > 64 {
+        return Ok(None);
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let row = sqlx::query(
+        r#"
+        SELECT u.id
+        FROM users u
+        LEFT JOIN external_links el ON el.user_id = u.id
+        WHERE u.id != ?2
+          AND (
+              LOWER(COALESCE(el.external_username, '')) = LOWER(?1)
+              OR LOWER(COALESCE(u.log_external_username, '')) = LOWER(?1)
+              OR LOWER(u.username) = LOWER(?1)
+              OR LOWER(COALESCE(u.custom_nick, '')) = LOWER(?1)
+              OR LOWER(u.display_name) = LOWER(?1)
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM global_bans b
+              WHERE (b.expires_at IS NULL OR b.expires_at > ?3)
+                AND (
+                    b.user_id = u.id
+                    OR (COALESCE(el.external_user_id, u.log_external_user_id) IS NOT NULL
+                        AND b.external_user_id = COALESCE(el.external_user_id, u.log_external_user_id))
+                )
+          )
+        ORDER BY
+            CASE
+                WHEN LOWER(COALESCE(el.external_username, '')) = LOWER(?1) THEN 0
+                WHEN LOWER(COALESCE(u.log_external_username, '')) = LOWER(?1) THEN 1
+                WHEN LOWER(u.username) = LOWER(?1) THEN 2
+                WHEN LOWER(COALESCE(u.custom_nick, '')) = LOWER(?1) THEN 3
+                ELSE 4
+            END,
+            CASE WHEN u.last_seen_at IS NULL THEN 1 ELSE 0 END ASC,
+            COALESCE(u.last_seen_at, 0) DESC,
+            u.created_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(q)
+    .bind(requester_id)
+    .bind(now_ms)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let uid: String = r.try_get("id")?;
+    let Some(mut summary) = fetch_user_summary(pool, config, &uid, None).await? else {
+        return Ok(None);
+    };
+    summary.badges.clear();
+    summary.can_hide_server = false;
+    Ok(Some(summary))
+}
+
+pub async fn list_user_ids_for_web_account(
+    pool: &SqlitePool,
+    account_id: &str,
+) -> Result<Vec<String>, AppError> {
+    let user_ids: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT u.id
+        FROM web_account_links wal
+        LEFT JOIN external_links el ON el.external_user_id = wal.roblox_user_id
+        JOIN users u ON u.id = wal.user_id
+            OR u.log_external_user_id = wal.roblox_user_id
+            OR (el.user_id IS NOT NULL AND u.id = el.user_id)
+        WHERE wal.web_account_id = ?1
+        "#,
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(user_ids)
+}
+
 pub async fn set_web_account_hide_server(
     pool: &SqlitePool,
     account_id: &str,
@@ -5058,13 +5320,7 @@ pub async fn set_web_account_hide_server(
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound("Веб-аккаунт не найден".to_string()));
     }
-    let user_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM web_account_links WHERE web_account_id = ?1",
-    )
-    .bind(account_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(user_ids)
+    list_user_ids_for_web_account(pool, account_id).await
 }
 
 pub async fn find_local_roblox_profile(
@@ -5257,6 +5513,9 @@ mod tests {
             google_client_id: None,
             google_client_secret: None,
             discord_app_id: None,
+            nick_moderation_api_base: "https://ai.starimg.ru/v1".to_string(),
+            nick_moderation_api_key: None,
+            nick_moderation_model: "deepseek-chat".to_string(),
         }
     }
 
@@ -5565,7 +5824,7 @@ mod tests {
             .unwrap();
         assert_ne!(safe.to_lowercase(), "alicerbx");
 
-        let detail = fetch_user_detail(&pool, &cfg, "100500", &HashSet::new(), &HashSet::new())
+        let detail = fetch_user_detail(&pool, &cfg, "100500", &OnlinePresenceSets::default())
             .await
             .unwrap()
             .unwrap();
@@ -5634,9 +5893,20 @@ mod tests {
         online_set.insert("u2".to_string());
         let mut in_game_set = HashSet::new();
         in_game_set.insert("u1".to_string());
-        let page = list_users_paginated(&pool, "", "verified", 1, 100, &online_set, &in_game_set)
-            .await
-            .unwrap();
+        let page = list_users_paginated(
+            &pool,
+            "",
+            "verified",
+            1,
+            100,
+            &OnlinePresenceSets {
+                online_ids: online_set,
+                in_game_ids: in_game_set,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.items[0].id, "u1");
         assert!(page.items[0].is_online);
@@ -5751,9 +6021,20 @@ mod tests {
         on_set.insert("game_old".to_string());
         let mut game_set = HashSet::new();
         game_set.insert("game_old".to_string());
-        let sorted_online = list_users_paginated(&pool, "", "online", 1, 100, &on_set, &game_set)
-            .await
-            .unwrap();
+        let sorted_online = list_users_paginated(
+            &pool,
+            "",
+            "online",
+            1,
+            100,
+            &OnlinePresenceSets {
+                online_ids: on_set,
+                in_game_ids: game_set,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let ids: Vec<&str> = sorted_online.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids[0], "game_old");
         assert_eq!(ids[1], "ovl_mid");
@@ -6152,7 +6433,12 @@ mod tests {
 
         let online_set = HashSet::from([linked_uid.clone()]);
         let in_game_set = HashSet::new();
-        let page = list_web_accounts_paginated(&pool, "PlayerOne", "last_login", 1, 50, &online_set, &in_game_set)
+        let pres = OnlinePresenceSets {
+            online_ids: online_set,
+            in_game_ids: in_game_set,
+            ..Default::default()
+        };
+        let page = list_web_accounts_paginated(&pool, "PlayerOne", "last_login", 1, 50, &pres)
             .await
             .unwrap();
         assert_eq!(page.total, 1);
@@ -6165,7 +6451,7 @@ mod tests {
             .unwrap();
         assert_eq!(updated_name, "RenamedCabinet");
 
-        let detail = fetch_web_account_detail(&pool, &acc.id, &online_set, &in_game_set)
+        let detail = fetch_web_account_detail(&pool, &acc.id, &pres)
             .await
             .unwrap()
             .unwrap();
@@ -6175,10 +6461,105 @@ mod tests {
         unlink_web_account_profile(&pool, &acc.id, "12345678")
             .await
             .unwrap();
-        let detail_after = fetch_web_account_detail(&pool, &acc.id, &online_set, &in_game_set)
+        let detail_after = fetch_web_account_detail(&pool, &acc.id, &pres)
             .await
             .unwrap()
             .unwrap();
         assert!(detail_after.account.linked_profiles.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cabinet_custom_nick_and_dm_lookup_and_web_presence_work() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+
+        let acc = upsert_google_web_account(&pool, "sub_nick", Some("nick@example.com"), "NickOwner")
+            .await
+            .unwrap();
+        let req = create_manual_link_request(&pool, &acc.id, "kas1ya", "apple basket beach bench berry bird", None)
+            .await
+            .unwrap();
+        let (_wid, kas_uid) = approve_manual_link_request(
+            &pool,
+            &req.id,
+            "99887766",
+            Some("kas1ya"),
+            Some("kas1ya"),
+            "admin-web",
+        )
+        .await
+        .unwrap();
+
+        // Newly approved web user must immediately appear in Users list with last_seen_at = 0
+        let empty_pres = OnlinePresenceSets::default();
+        let page = list_users_paginated(&pool, "", "last_seen", 1, 50, &empty_pres)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, kas_uid);
+        assert_eq!(page.items[0].last_seen_at, 0);
+
+        // Reserved nick rejected
+        let resv = validate_custom_nick_change_preconditions(&pool, &acc.id, "99887766", "Admin")
+            .await;
+        assert!(matches!(resv, Err(AppError::BadRequest(_))));
+
+        // Valid custom nick passes and applies cooldown
+        let uid = validate_custom_nick_change_preconditions(&pool, &acc.id, "99887766", "Shadow Wolf")
+            .await
+            .unwrap();
+        assert_eq!(uid, kas_uid);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        apply_cabinet_custom_nick(&pool, &uid, "Shadow Wolf", now_ms)
+            .await
+            .unwrap();
+
+        // Second change within 24h hits cooldown
+        let cd = validate_custom_nick_change_preconditions(&pool, &acc.id, "99887766", "Night Owl")
+            .await;
+        assert!(matches!(cd, Err(AppError::TooManyRequests(_))));
+
+        // Second user cannot take the exact same custom_nick or kas1ya's username
+        let acc2 = upsert_google_web_account(&pool, "sub_nick2", Some("nick2@example.com"), "NickOwner2")
+            .await
+            .unwrap();
+        let req2 = create_manual_link_request(&pool, &acc2.id, "other_player", "river amber kettle meadow frost bread", None)
+            .await
+            .unwrap();
+        let (_wid2, _other_uid) = approve_manual_link_request(
+            &pool,
+            &req2.id,
+            "11223344",
+            Some("other_player"),
+            Some("other_player"),
+            "admin-web",
+        )
+        .await
+        .unwrap();
+        let dup_custom = validate_custom_nick_change_preconditions(&pool, &acc2.id, "11223344", "shadow wolf")
+            .await;
+        assert!(matches!(dup_custom, Err(AppError::Conflict(_))));
+        let dup_username = validate_custom_nick_change_preconditions(&pool, &acc2.id, "11223344", "KAS1YA")
+            .await;
+        assert!(matches!(dup_username, Err(AppError::Conflict(_))));
+
+        // Reset clears custom_nick cleanly
+        reset_cabinet_custom_nick(&pool, &acc.id, "99887766")
+            .await
+            .unwrap();
+        let summary = fetch_user_summary(&pool, &cfg, &kas_uid, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(summary.custom_nick.is_none());
+
+        // Remote/offline DM lookup resolves kas1ya from another requester id
+        let found = resolve_dm_target_user(&pool, &cfg, "kas1ya", "other-user")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, kas_uid);
+        assert!(found.badges.is_empty());
+        assert!(!found.can_hide_server);
     }
 }

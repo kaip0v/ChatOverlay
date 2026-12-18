@@ -159,6 +159,9 @@ pub enum ClientPacket {
         client_version: Option<String>,
         log_excerpt: String,
     },
+    LookupDmTarget {
+        query: String,
+    },
 }
 
 /// Packets sent from Server -> Client over WSS (encoded as MessagePack).
@@ -186,6 +189,10 @@ pub enum ServerPacket {
         room_id: String,
         peer: UserSummary,
         message: ChatMessage,
+    },
+    DmTargetResolved {
+        query: String,
+        user: Option<UserSummary>,
     },
     Subscribed {
         room_id: String,
@@ -393,6 +400,8 @@ pub struct AdminUserLookupItem {
     pub is_online: bool,
     #[serde(default)]
     pub in_game: bool,
+    #[serde(default)]
+    pub web_online: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,6 +512,8 @@ pub struct AdminWebAccountLinkedProfile {
     #[serde(default)]
     pub in_game: bool,
     #[serde(default)]
+    pub web_online: bool,
+    #[serde(default)]
     pub custom_prefix: Option<String>,
     #[serde(default)]
     pub custom_prefix_color: Option<String>,
@@ -536,6 +547,8 @@ pub struct AdminWebAccountItem {
     pub has_password: bool,
     #[serde(default)]
     pub can_hide_server: bool,
+    #[serde(default)]
+    pub is_web_online: bool,
     pub created_at: i64,
     pub last_login_at: i64,
     pub pending_requests_count: i64,
@@ -643,6 +656,8 @@ pub struct AdminUserDetailView {
     pub is_online: bool,
     #[serde(default)]
     pub in_game: bool,
+    #[serde(default)]
+    pub web_online: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -436,6 +436,8 @@
         title.appendChild(mk('span', { className: 'online-emoji', title: 'На сервере Roblox' }, '🟢'));
       } else if (u.is_online) {
         title.appendChild(mk('span', { className: 'online-emoji', title: 'Запущен оверлей (без сервера Roblox)' }, '🟠'));
+      } else if (u.web_online) {
+        title.appendChild(mk('span', { className: 'online-emoji', title: 'Писал в веб-чате на сайте' }, '🌐'));
       }
 
       CO.renderIdentityInline(title, Object.assign({}, u, {
@@ -447,10 +449,11 @@
 
       main.appendChild(title);
       const extLabel = u.external_username ? ('@' + u.external_username) : ('@' + u.username);
+      const seenLabel = u.last_seen_at ? fmtTime(u.last_seen_at) : 'Не заходил';
       main.appendChild(mk(
         'div',
         { className: 'user-row-sub' },
-        extLabel + ' • ID: ' + (u.external_user_id || '—') + ' • ' + fmtTime(u.last_seen_at || u.created_at)
+        extLabel + ' • ID: ' + (u.external_user_id || '—') + ' • ' + seenLabel
       ));
       card.appendChild(main);
 
@@ -528,6 +531,9 @@
       const head = mk('div', { className: 'account-card-head' });
       const info = mk('div');
       const title = mk('div', { className: 'account-card-title' });
+      if (acc.is_web_online) {
+        title.appendChild(mk('span', { className: 'online-emoji', title: 'Сейчас на сайте (активен кабинет)' }, '🌐'));
+      }
       title.appendChild(mk('span', null, acc.display_name || 'Без имени'));
       if (acc.has_google) {
         title.appendChild(mk('span', { className: 'tag tag-mint' }, 'Google'));
@@ -565,6 +571,8 @@
             main.appendChild(mk('span', { className: 'online-emoji', title: 'На сервере Roblox' }, '🟢'));
           } else if (lp.is_online) {
             main.appendChild(mk('span', { className: 'online-emoji', title: 'Запущен оверлей' }, '🟠'));
+          } else if (lp.web_online) {
+            main.appendChild(mk('span', { className: 'online-emoji', title: 'Онлайн в веб-чате на сайте' }, '🌐'));
           }
           CO.renderIdentityInline(main, {
             username: lp.roblox_username,
@@ -672,6 +680,7 @@
         const title = mk('div', { className: 'account-linked-main' });
         if (lp.in_game) title.appendChild(mk('span', { className: 'online-emoji', title: 'На сервере Roblox' }, '🟢'));
         else if (lp.is_online) title.appendChild(mk('span', { className: 'online-emoji', title: 'Запущен оверлей' }, '🟠'));
+        else if (lp.web_online) title.appendChild(mk('span', { className: 'online-emoji', title: 'Онлайн в веб-чате на сайте' }, '🌐'));
         CO.renderIdentityInline(title, {
           username: lp.roblox_username,
           display_name: lp.roblox_display_name,
@@ -1480,11 +1489,11 @@
   function renderUserModal(d, preserveInputs) {
     el('modalUserTitle').textContent = (d.custom_nick || d.display_name) + ' (@' + d.username + ')';
     el('modalUserMeta').textContent =
-      (d.in_game ? '🟢 На сервере • ' : (d.is_online ? '🟠 В оверлее • ' : '')) +
+      (d.in_game ? '🟢 На сервере • ' : (d.is_online ? '🟠 В оверлее • ' : (d.web_online ? '🌐 На сайте • ' : ''))) +
       'UserID: ' + d.id +
       ' • Roblox ID: ' + (d.external_user_id || '—') +
       (d.external_username ? (' • Roblox: @' + d.external_username) : '') +
-      ' • Последний вход: ' + fmtTime(d.last_seen_at || d.created_at) +
+      ' • Последний вход: ' + (d.last_seen_at ? fmtTime(d.last_seen_at) : 'Не заходил') +
       ' • Первый вход: ' + fmtTime(d.created_at) +
       (d.verified ? ' • Верифицирован' : '') +
       (d.active_badge ? (' • Активный бейдж: ' + d.active_badge) : '');

@@ -68,6 +68,8 @@ pub fn api_router() -> Router<AppState> {
             post(web_routes::web_manual_link_cancel_handler),
         )
         .route("/api/web/profiles/unlink", post(web_routes::web_unlink_profile_handler))
+        .route("/api/web/profiles/custom-nick", post(web_routes::web_set_custom_nick_handler))
+        .route("/api/web/profiles/custom-nick/reset", post(web_routes::web_reset_custom_nick_handler))
         .route("/api/web/overview", get(web_routes::web_overview_handler))
         .route("/api/web/sessions", get(web_routes::web_sessions_handler))
         .route(

@@ -242,6 +242,40 @@
       </div>
     </div>
 
+    <!-- Custom Visual Nickname Modal -->
+    <div id="customNickModalBackdrop" class="cab-modal-backdrop hidden" role="presentation">
+      <div class="surface-card cab-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="customNickModalTitle">
+        <div class="cab-modal-head">
+          <div>
+            <h2 id="customNickModalTitle" class="cab-modal-title" data-i18n="cab.nick_modal_title">Сменить визуальный никнейм</h2>
+            <p id="customNickModalSub" class="cab-modal-sub">—</p>
+          </div>
+          <button id="btnCloseCustomNickModal" type="button" class="cab-modal-close" aria-label="Закрыть">×</button>
+        </div>
+
+        <form id="customNickForm" class="manual-form-stack">
+          <input
+            id="customNickInput"
+            class="field-input"
+            minlength="3"
+            maxlength="20"
+            placeholder="Новый никнейм (3–20 символов, EN)"
+            data-i18n-ph="cab.nick_ph"
+            autocomplete="off"
+            required
+          />
+          <div class="manual-moderator-note" data-i18n="cab.nick_rules">
+            От 3 до 20 символов: английские буквы, цифры, _ и одиночные пробелы между словами (не в начале и не в конце). Ник проходит автоматическую проверку правил. Менять можно раз в 24 часа.
+          </div>
+          <div class="cab-modal-footer">
+            <button id="btnResetCustomNick" type="button" class="btn-danger-ghost hidden" style="margin-right: auto;" data-i18n="cab.nick_reset">Сбросить ник</button>
+            <button id="btnCancelCustomNickModal" type="button" class="btn-glass btn-sm" data-i18n="cab.cancel">Отмена</button>
+            <button id="btnSubmitCustomNick" type="submit" class="btn-primary-lit btn-sm" data-i18n="cab.nick_save">Сохранить</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <div id="toastNotice" class="toast-notice hidden" role="status" aria-live="polite"></div>
   </div>
   <script src="/web-common.js"></script>

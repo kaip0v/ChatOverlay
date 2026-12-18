@@ -9,11 +9,13 @@ use crate::auth::{
     ADMIN_COOKIE_NAME, OAUTH_STATE_COOKIE_NAME, WEB_COOKIE_NAME, WebUser,
 };
 use crate::db::{
-    cancel_user_manual_link_request, check_global_ban, consume_overlay_to_web_ticket,
-    create_manual_link_request, create_overlay_to_web_ticket, create_web_to_overlay_code,
-    fetch_public_user_summaries, get_linked_profile_for_web_send, get_web_account_by_id,
-    list_user_manual_link_requests, list_web_account_profiles, peek_overlay_to_web_ticket,
-    redeem_web_to_overlay_code, unlink_web_account_profile, upsert_google_web_account,
+    apply_cabinet_custom_nick, cancel_user_manual_link_request, check_global_ban,
+    consume_overlay_to_web_ticket, create_manual_link_request, create_overlay_to_web_ticket,
+    create_web_to_overlay_code, fetch_public_user_summaries, get_linked_profile_for_web_send,
+    get_web_account_by_id, list_user_ids_for_web_account, list_user_manual_link_requests,
+    list_web_account_profiles, peek_overlay_to_web_ticket, redeem_web_to_overlay_code,
+    reset_cabinet_custom_nick, touch_user_last_seen, unlink_web_account_profile,
+    upsert_google_web_account, validate_custom_nick_change_preconditions,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState};
@@ -24,7 +26,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chatoverlay_shared::sanitize_display_name;
+use chatoverlay_shared::{sanitize_display_name, validate_cabinet_custom_nick};
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -781,6 +783,190 @@ pub struct UnlinkProfileRequest {
     pub roblox_user_id: String,
 }
 
+#[derive(Deserialize)]
+pub struct SetCustomNickRequest {
+    pub roblox_user_id: String,
+    pub custom_nick: String,
+}
+
+#[derive(Deserialize)]
+struct AiModerationDecision {
+    approved: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn strip_json_fences(raw: &str) -> &str {
+    let s = raw.trim();
+    let s = s.strip_prefix("```json").or_else(|| s.strip_prefix("```")).unwrap_or(s);
+    s.strip_suffix("```").unwrap_or(s).trim()
+}
+
+async fn moderate_custom_nick_with_ai(
+    config: &crate::config::AppConfig,
+    nick: &str,
+) -> Result<(), AppError> {
+    let Some(ref api_key) = config.nick_moderation_api_key else {
+        return Err(AppError::ServiceUnavailable(
+            "Сервис проверки никнеймов не настроен на сервере".to_string(),
+        ));
+    };
+
+    let endpoint = format!("{}/chat/completions", config.nick_moderation_api_base);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|_| {
+            AppError::ServiceUnavailable(
+                "Сервис проверки никнеймов временно недоступен".to_string(),
+            )
+        })?;
+
+    let system_prompt = concat!(
+        "You are a nickname moderator for an in-game Roblox chat overlay. ",
+        "Evaluate the proposed English nickname (3-20 chars). ",
+        "ALLOW normal gaming/RP nicknames AND harmless random letter/number combinations ",
+        "(e.g. 'xkcdzzq', 'qwerty123', 'asdfgh') as long as they are NOT an offensive or banned abbreviation. ",
+        "REJECT ONLY if the nickname contains or clearly encodes: ",
+        "1) insults, profanity, slurs, harassment, hate speech, sexual/NSFW content, extremism, drug or self-harm references ",
+        "(including leetspeak, disguised spelling, or Russian profanity written in Latin translit like 'blyat', 'suka', 'pizdec', 'nahuy', 'eban', 'pidor', 'xui'); ",
+        "2) offensive, NSFW, extremist, or harmful abbreviations/codes ",
+        "(e.g. 'KYS', 'NGR', 'FGT', 'CP', 'SS', '1488', 'XXX', 'AUE', 'NSFW', or Russian translit obscene abbreviations like 'PZD', 'EBL', 'XUI'); ",
+        "3) impersonation of administration/brands ('Admin', 'Moderator', 'Support', 'Roblox', 'Discord', 'ChatOverlay'); ",
+        "4) URLs, links, ads, or promo codes. ",
+        "Reply ONLY with raw JSON: {\"approved\":true,\"reason\":\"ok\"} or {\"approved\":false,\"reason\":\"краткая причина по-русски\"}."
+    );
+
+    let body = serde_json::json!({
+        "model": config.nick_moderation_model,
+        "temperature": 0,
+        "max_tokens": 120,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": format!("Proposed nickname: {nick}") }
+        ]
+    });
+
+    let resp = client
+        .post(&endpoint)
+        .bearer_auth(api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|err| {
+            tracing::warn!(error = %err, "AI nickname moderation request failed");
+            AppError::ServiceUnavailable(
+                "Сервис проверки никнеймов временно недоступен, попробуйте позже".to_string(),
+            )
+        })?;
+
+    if !resp.status().is_success() {
+        tracing::warn!(status = %resp.status(), "AI nickname moderation returned non-2xx");
+        return Err(AppError::ServiceUnavailable(
+            "Сервис проверки никнеймов временно недоступен, попробуйте позже".to_string(),
+        ));
+    }
+
+    let payload: serde_json::Value = resp.json().await.map_err(|err| {
+        tracing::warn!(error = %err, "AI nickname moderation JSON parse error");
+        AppError::ServiceUnavailable(
+            "Сервис проверки никнеймов временно недоступен, попробуйте позже".to_string(),
+        )
+    })?;
+
+    let content = payload["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("");
+    let cleaned = strip_json_fences(content);
+    let decision: AiModerationDecision = serde_json::from_str(cleaned).map_err(|err| {
+        tracing::warn!(error = %err, raw = %content, "AI nickname moderation unexpected format");
+        AppError::ServiceUnavailable(
+            "Сервис проверки никнеймов временно недоступен, попробуйте позже".to_string(),
+        )
+    })?;
+
+    if !decision.approved {
+        let reason = decision
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("никнейм не прошёл проверку правил");
+        return Err(AppError::BadRequest(format!(
+            "Никнейм отклонён: {reason}"
+        )));
+    }
+    Ok(())
+}
+
+pub async fn web_set_custom_nick_handler(
+    State(state): State<AppState>,
+    web: WebUser,
+    Json(req): Json<SetCustomNickRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    if state
+        .auth_limiter
+        .check(&format!("custom_nick:{}", web.account_id))
+        .await
+        .is_err()
+    {
+        return Err(AppError::TooManyRequests(
+            "Слишком много попыток смены никнейма. Подождите минуту.".to_string(),
+        ));
+    }
+    let clean_nick = validate_cabinet_custom_nick(&req.custom_nick)
+        .map_err(|msg| AppError::BadRequest(msg.to_string()))?;
+
+    let uid = validate_custom_nick_change_preconditions(
+        &state.pool,
+        &web.account_id,
+        req.roblox_user_id.trim(),
+        &clean_nick,
+    )
+    .await?;
+
+    moderate_custom_nick_with_ai(&state.config, &clean_nick).await?;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    apply_cabinet_custom_nick(&state.pool, &uid, &clean_nick, now_ms).await?;
+
+    state.hub.invalidate_cached_user(&uid).await;
+    broadcast_user_profile_refresh(&state, &uid).await;
+    state.emit_admin_event(AdminLiveEvent::UserChanged {
+        user_id: Some(uid),
+    });
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(web.account_id.clone()),
+    });
+
+    let profiles = list_web_account_profiles(&state.pool, &state.config, &web.account_id).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "profiles": profiles,
+    })))
+}
+
+pub async fn web_reset_custom_nick_handler(
+    State(state): State<AppState>,
+    web: WebUser,
+    Json(req): Json<UnlinkProfileRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let uid = reset_cabinet_custom_nick(&state.pool, &web.account_id, req.roblox_user_id.trim()).await?;
+    state.hub.invalidate_cached_user(&uid).await;
+    broadcast_user_profile_refresh(&state, &uid).await;
+    state.emit_admin_event(AdminLiveEvent::UserChanged {
+        user_id: Some(uid),
+    });
+    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
+        account_id: Some(web.account_id.clone()),
+    });
+    let profiles = list_web_account_profiles(&state.pool, &state.config, &web.account_id).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "profiles": profiles,
+    })))
+}
+
 pub async fn web_unlink_profile_handler(
     State(state): State<AppState>,
     web: WebUser,
@@ -816,7 +1002,7 @@ pub async fn web_overview_handler(
             r#"
             SELECT u.id
             FROM users u
-            WHERE u.last_seen_at IS NOT NULL
+            WHERE (u.last_seen_at IS NOT NULL OR EXISTS (SELECT 1 FROM web_account_links wal WHERE wal.user_id = u.id))
               AND (u.log_external_user_id IS NOT NULL OR EXISTS (SELECT 1 FROM external_links el WHERE el.user_id = u.id))
               AND NOT EXISTS (
                   SELECT 1 FROM bans b
@@ -984,10 +1170,30 @@ pub async fn web_session_send_handler(
             "Вы отправляете сообщения слишком быстро".to_string(),
         ));
     }
+    let sender_uid = author.id.clone();
     author.badges.clear();
     author.can_hide_server = false;
 
     let chat_msg = dispatch_web_chat_message(&state, &req.scoped_key, &req.text, author).await?;
+    touch_user_last_seen(&state.pool, &sender_uid).await;
+    state
+        .hub
+        .mark_web_chat_active(&sender_uid, Some(&web.account_id), 180_000)
+        .await;
+    state.emit_admin_event(AdminLiveEvent::PresenceChanged {
+        user_id: sender_uid.clone(),
+        is_online: true,
+    });
+    let exp_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(181)).await;
+        if exp_state.hub.prune_expired_web_chat().await {
+            exp_state.emit_admin_event(AdminLiveEvent::PresenceChanged {
+                user_id: sender_uid,
+                is_online: false,
+            });
+        }
+    });
     Ok(Json(serde_json::json!({
         "ok": true,
         "message": chat_msg,
@@ -1143,25 +1349,70 @@ fn summary_id(s: &chatoverlay_shared::UserSummary) -> &str {
     &s.id
 }
 
+struct WebSsePresenceGuard {
+    state: AppState,
+    account_id: String,
+    conn_id: u64,
+}
+
+impl Drop for WebSsePresenceGuard {
+    fn drop(&mut self) {
+        let state = self.state.clone();
+        let account_id = self.account_id.clone();
+        let conn_id = self.conn_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if state.hub.unregister_web_sse(&account_id, conn_id).await {
+                    state.emit_admin_event(AdminLiveEvent::PresenceChanged {
+                        user_id: String::new(),
+                        is_online: false,
+                    });
+                }
+            });
+        }
+    }
+}
+
 pub async fn web_events_sse(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    let is_web_authed = match extract_cookie(&headers, WEB_COOKIE_NAME) {
+    let web_account_id = match extract_cookie(&headers, WEB_COOKIE_NAME) {
         Some(tok) => match verify_web_session_token(&tok, &state.config.jwt_secret) {
             Some(claims) => get_web_account_by_id(&state.pool, &claims.sub)
                 .await
                 .ok()
                 .flatten()
-                .is_some(),
-            None => false,
+                .map(|acc| acc.id),
+            None => None,
         },
-        None => false,
+        None => None,
+    };
+    let is_web_authed = web_account_id.is_some();
+
+    let sse_guard = if let Some(ref acc_id) = web_account_id {
+        let linked_uids = list_user_ids_for_web_account(&state.pool, acc_id)
+            .await
+            .unwrap_or_default();
+        let conn_id = state.hub.alloc_web_sse_id();
+        if state.hub.register_web_sse(acc_id, conn_id, linked_uids).await {
+            state.emit_admin_event(AdminLiveEvent::PresenceChanged {
+                user_id: String::new(),
+                is_online: true,
+            });
+        }
+        Some(WebSsePresenceGuard {
+            state: state.clone(),
+            account_id: acc_id.clone(),
+            conn_id,
+        })
+    } else {
+        None
     };
 
     let rx = state.admin_tx.subscribe();
     let hub = state.hub.clone();
-    let stream = futures_util::stream::unfold(rx, move |mut rx| {
+    let stream = futures_util::stream::unfold((rx, sse_guard), move |(mut rx, guard)| {
         let hub = hub.clone();
         async move {
             loop {
@@ -1209,7 +1460,7 @@ pub async fn web_events_sse(
                                     Ok::<Event, Infallible>(
                                         Event::default().event("web_update").data(json),
                                     ),
-                                    rx,
+                                    (rx, guard),
                                 ));
                             }
                         }
@@ -1220,7 +1471,7 @@ pub async fn web_events_sse(
                                 Ok::<Event, Infallible>(
                                     Event::default().event("web_update").data(json),
                                 ),
-                                rx,
+                                (rx, guard),
                             ));
                         }
                     }
@@ -1322,6 +1573,9 @@ mod tests {
             google_client_id: None,
             google_client_secret: None,
             discord_app_id: Some("123456789012345678".to_string()),
+            nick_moderation_api_base: "https://ai.starimg.ru/v1".to_string(),
+            nick_moderation_api_key: None,
+            nick_moderation_model: "deepseek-chat".to_string(),
         };
         let state = AppState::new(pool.clone(), cfg.clone());
 

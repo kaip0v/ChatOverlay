@@ -10,6 +10,7 @@
   let toastTimer = null;
   let lastProfiles = [];
   let lastManualRequests = [];
+  let activeNickProfile = null;
 
   function showToast(msg, isError) {
     const t = el('toastNotice');
@@ -73,10 +74,15 @@
       main.appendChild(mk('div', 'profile-item-meta tabular', '@' + p.roblox_username + ' · Roblox ID: ' + p.roblox_user_id + ' · ' + methodLabel(p.link_method)));
 
       const actions = mk('div', 'profile-item-actions');
+      const changeNickBtn = mk('button', 'btn-neutral-ghost', CO.t('Сменить ник-нейм', 'Change nickname'));
+      changeNickBtn.type = 'button';
+      changeNickBtn.addEventListener('click', () => openCustomNickModal(p));
+
       const unlinkBtn = mk('button', 'btn-danger-ghost', CO.t('Отвязать', 'Unlink'));
       unlinkBtn.type = 'button';
       unlinkBtn.addEventListener('click', () => unlinkProfile(p.roblox_user_id));
 
+      actions.appendChild(changeNickBtn);
       actions.appendChild(unlinkBtn);
       card.appendChild(main);
       card.appendChild(actions);
@@ -180,6 +186,118 @@
       showToast(e.message, true);
     } finally {
       el('btnGenOverlayCode').disabled = false;
+    }
+  }
+
+  function openCustomNickModal(profile) {
+    activeNickProfile = profile;
+    const backdrop = el('customNickModalBackdrop');
+    if (!backdrop) return;
+    const sub = el('customNickModalSub');
+    if (sub) {
+      const curCustom = profile.summary && profile.summary.custom_nick ? profile.summary.custom_nick.trim() : '';
+      sub.textContent = curCustom
+        ? (CO.t('Профиль @', 'Profile @') + profile.roblox_username + CO.t(' · текущий визуальный ник: ', ' · current visual nick: ') + curCustom)
+        : (CO.t('Профиль @', 'Profile @') + profile.roblox_username + CO.t(' · визуальный ник не задан', ' · no visual nick set'));
+    }
+    const input = el('customNickInput');
+    if (input) {
+      input.value = (profile.summary && profile.summary.custom_nick) ? profile.summary.custom_nick : '';
+    }
+    const resetBtn = el('btnResetCustomNick');
+    if (resetBtn) {
+      const hasCustom = Boolean(profile.summary && profile.summary.custom_nick && profile.summary.custom_nick.trim());
+      resetBtn.classList.toggle('hidden', !hasCustom);
+      resetBtn.disabled = false;
+    }
+    const submitBtn = el('btnSubmitCustomNick');
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = CO.t('Сохранить', 'Save');
+    }
+    backdrop.classList.remove('hidden');
+    setTimeout(() => {
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    }, 30);
+  }
+
+  function closeCustomNickModal() {
+    const backdrop = el('customNickModalBackdrop');
+    if (backdrop) backdrop.classList.add('hidden');
+    activeNickProfile = null;
+  }
+
+  async function submitCustomNickForm(ev) {
+    ev.preventDefault();
+    if (!activeNickProfile) return;
+    const input = el('customNickInput');
+    const submitBtn = el('btnSubmitCustomNick');
+    const resetBtn = el('btnResetCustomNick');
+    const raw = input ? input.value.trim() : '';
+    if (raw.length < 3 || raw.length > 20) {
+      showToast(CO.t('Никнейм должен содержать от 3 до 20 символов', 'Nickname must be 3 to 20 characters'), true);
+      return;
+    }
+    if (/\s{2,}/.test(raw)) {
+      showToast(CO.t('Нельзя использовать несколько пробелов подряд', 'Consecutive spaces are not allowed'), true);
+      return;
+    }
+    if (!/^[A-Za-z0-9_ ]+$/.test(raw) || !/[A-Za-z0-9]/.test(raw)) {
+      showToast(CO.t('Разрешены только английские буквы, цифры, _ и одиночные пробелы', 'Only English letters, digits, _ and single spaces are allowed'), true);
+      return;
+    }
+
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = CO.t('Проверка...', 'Checking...');
+    }
+    if (resetBtn) resetBtn.disabled = true;
+    try {
+      const res = await CO.api('/api/web/profiles/custom-nick', {
+        method: 'POST',
+        body: JSON.stringify({
+          roblox_user_id: activeNickProfile.roblox_user_id,
+          custom_nick: raw
+        })
+      });
+      renderProfiles(res.profiles || []);
+      closeCustomNickModal();
+      showToast(CO.t('Визуальный никнейм обновлён!', 'Visual nickname updated!'));
+    } catch (e) {
+      showToast(e.message, true);
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = CO.t('Сохранить', 'Save');
+      }
+      if (resetBtn) resetBtn.disabled = false;
+    }
+  }
+
+  async function resetCustomNick() {
+    if (!activeNickProfile) return;
+    const submitBtn = el('btnSubmitCustomNick');
+    const resetBtn = el('btnResetCustomNick');
+    if (submitBtn) submitBtn.disabled = true;
+    if (resetBtn) resetBtn.disabled = true;
+    try {
+      const res = await CO.api('/api/web/profiles/custom-nick/reset', {
+        method: 'POST',
+        body: JSON.stringify({
+          roblox_user_id: activeNickProfile.roblox_user_id
+        })
+      });
+      renderProfiles(res.profiles || []);
+      closeCustomNickModal();
+      showToast(CO.t('Визуальный никнейм сброшен', 'Visual nickname reset'));
+    } catch (e) {
+      showToast(e.message, true);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+      if (resetBtn) resetBtn.disabled = false;
     }
   }
 
@@ -384,7 +502,28 @@
     if (ev.key === 'Escape' && backdrop && !backdrop.classList.contains('hidden')) {
       closeManualModal();
     }
+    const nickBackdrop = el('customNickModalBackdrop');
+    if (ev.key === 'Escape' && nickBackdrop && !nickBackdrop.classList.contains('hidden')) {
+      closeCustomNickModal();
+    }
   });
+  if (el('btnCloseCustomNickModal')) {
+    el('btnCloseCustomNickModal').addEventListener('click', closeCustomNickModal);
+  }
+  if (el('btnCancelCustomNickModal')) {
+    el('btnCancelCustomNickModal').addEventListener('click', closeCustomNickModal);
+  }
+  if (el('customNickModalBackdrop')) {
+    el('customNickModalBackdrop').addEventListener('click', (ev) => {
+      if (ev.target === el('customNickModalBackdrop')) closeCustomNickModal();
+    });
+  }
+  if (el('customNickForm')) {
+    el('customNickForm').addEventListener('submit', submitCustomNickForm);
+  }
+  if (el('btnResetCustomNick')) {
+    el('btnResetCustomNick').addEventListener('click', resetCustomNick);
+  }
   if (el('btnCopyManualWords')) {
     el('btnCopyManualWords').addEventListener('click', () => {
       navigator.clipboard.writeText(el('manualWordsBox').textContent || '').then(() => showToast('Кодовые слова скопированы'));

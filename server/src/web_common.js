@@ -214,7 +214,12 @@
     'cab.modal_user_ph': 'Your Roblox username (e.g. PlayerOne)',
     'cab.modal_contact_ph': 'Contact (Telegram / Discord, optional)',
     'cab.modal_note': 'Requests are reviewed manually by a moderator — approval may take some time. Do not remove the words from your About section until linked.',
-    'cab.modal_submit': 'Submit request'
+    'cab.modal_submit': 'Submit request',
+    'cab.nick_modal_title': 'Change visual nickname',
+    'cab.nick_ph': 'New nickname (3–20 chars, EN)',
+    'cab.nick_rules': '3 to 20 characters: English letters, digits, _ and single spaces between words (not at start or end). Nicknames pass an automated rules check and can be changed once every 24 hours.',
+    'cab.nick_reset': 'Reset nickname',
+    'cab.nick_save': 'Save'
   };
 
   function applyI18n() {
@@ -535,7 +540,7 @@
       container.appendChild(gWrap);
     }
     if (customPrefix) {
-      const pSpan = mk('span', 'msg-nick', o.spaceAfterPrefix === false ? customPrefix : (customPrefix + ' '));
+      const pSpan = mk('span', 'msg-nick', customPrefix);
       applyNickColor(pSpan, u.custom_prefix_color || '#FFFFFF', colorSeed, '#FFFFFF');
       if (o.spaceAfterPrefix !== false) {
         pSpan.style.marginRight = '4px';
@@ -553,7 +558,7 @@
 
     const customSuffix = u.custom_suffix && u.custom_suffix.trim();
     if (customSuffix) {
-      const sSpan = mk('span', 'msg-nick', ' ' + customSuffix);
+      const sSpan = mk('span', 'msg-nick', customSuffix);
       applyNickColor(sSpan, u.custom_suffix_color || '#FFFFFF', colorSeed, '#FFFFFF');
       sSpan.style.marginLeft = '4px';
       container.appendChild(sSpan);

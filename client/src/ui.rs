@@ -234,6 +234,10 @@ pub struct ChatOverlayApp {
     emoji_last_query: String,
     mention_selected_idx: usize,
     mention_last_query: String,
+    cmd_selected_idx: usize,
+    cmd_last_query: String,
+    pm_selected_idx: usize,
+    pm_last_query: String,
     input_cursor_char_idx: Option<usize>,
     /// Background fade cooldown (3s hold + 0.3s smooth fade-out).
     last_interactive_at: Option<Instant>,
@@ -479,6 +483,10 @@ impl ChatOverlayApp {
             emoji_last_query: String::new(),
             mention_selected_idx: 0,
             mention_last_query: String::new(),
+            cmd_selected_idx: 0,
+            cmd_last_query: String::new(),
+            pm_selected_idx: 0,
+            pm_last_query: String::new(),
             input_cursor_char_idx: None,
             last_interactive_at: None,
             bg_fade: 0.0,
@@ -792,6 +800,33 @@ impl ChatOverlayApp {
         names
     }
 
+    fn find_local_pm_peer(&self, target: &str) -> Option<UserSummary> {
+        let my_id = self.current_user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
+        let matches_target = |u: &UserSummary| -> bool {
+            if u.id == my_id {
+                return false;
+            }
+            u.external_username
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(target))
+                || u.username.eq_ignore_ascii_case(target)
+                || u.custom_nick
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(target))
+                || u.display_name.eq_ignore_ascii_case(target)
+        };
+        self.collect_online_member_profiles()
+            .into_iter()
+            .find(matches_target)
+            .or_else(|| {
+                self.dm_threads
+                    .iter()
+                    .filter_map(|t| t.peer_user.as_ref())
+                    .find(|u| matches_target(u))
+                    .cloned()
+            })
+    }
+
     fn open_dm_with(&mut self, peer: &UserSummary) {
         let Some(ref me) = self.current_user else {
             self.push_toast("Подождите подключения к серверу".to_string(), true);
@@ -1063,7 +1098,7 @@ impl ChatOverlayApp {
                     }
                 }
                 NetEvent::UserUpdated { user } => {
-                    let apply_user = |author: &mut UserSummary| {
+                    let apply_user = |author: &mut UserSummary, preserve_can_hide: bool| {
                         author.display_name = user.display_name.clone();
                         author.verified = user.verified;
                         author.hide_verification = user.hide_verification;
@@ -1076,17 +1111,19 @@ impl ChatOverlayApp {
                         author.custom_nick = user.custom_nick.clone();
                         author.custom_suffix = user.custom_suffix.clone();
                         author.custom_suffix_color = user.custom_suffix_color.clone();
-                        author.can_hide_server = user.can_hide_server;
+                        if !preserve_can_hide {
+                            author.can_hide_server = user.can_hide_server;
+                        }
                     };
                     for m in &mut self.messages {
                         if m.author.id == user.id {
-                            apply_user(&mut m.author);
+                            apply_user(&mut m.author, false);
                         }
                     }
                     for thread in &mut self.dm_threads {
                         for m in &mut thread.messages {
                             if m.author.id == user.id {
-                                apply_user(&mut m.author);
+                                apply_user(&mut m.author, false);
                             }
                         }
                         if thread.room_id.strip_prefix("dm:").map(|rest| rest.split(':').any(|p| p == user.id)).unwrap_or(false)
@@ -1098,11 +1135,11 @@ impl ChatOverlayApp {
                     }
                     if let Some(ref mut me) = self.current_user {
                         if me.id == user.id {
-                            apply_user(me);
+                            apply_user(me, true);
                         }
                     }
                     if let Some(member) = self.room_member_profiles.get_mut(&user.id) {
-                        apply_user(member);
+                        apply_user(member, false);
                     }
                 }
                 NetEvent::DmIncoming {
@@ -1147,6 +1184,17 @@ impl ChatOverlayApp {
                     }
                     if notify {
                         self.push_dm_toast(&shown_peer, &msg_preview, room_id);
+                    }
+                }
+                NetEvent::DmTargetResolved { query, user } => {
+                    if let Some(peer) = user {
+                        self.open_dm_with(&peer);
+                    } else {
+                        let msg = match current_lang() {
+                            Lang::Ru => format!("Игрок «{query}» не найден"),
+                            Lang::En => format!("Player \"{query}\" not found"),
+                        };
+                        self.push_toast(msg, true);
                     }
                 }
                 NetEvent::RoomOnlineCount { room_id, count } => {
@@ -1420,6 +1468,10 @@ impl ChatOverlayApp {
         self.emoji_selected_idx = 0;
         self.mention_last_query.clear();
         self.mention_selected_idx = 0;
+        self.cmd_last_query.clear();
+        self.cmd_selected_idx = 0;
+        self.pm_last_query.clear();
+        self.pm_selected_idx = 0;
         if return_game_focus {
             self.win32.return_focus_to_game();
         }
@@ -1463,6 +1515,67 @@ impl ChatOverlayApp {
             } else {
                 self.push_toast(t("Зайдите в игру, чтобы писать в чат", "Join a game to send messages").to_string(), true);
             }
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case("/pm") {
+            self.push_toast(
+                t(
+                    "Укажите ник игрока: /pm <ник>",
+                    "Specify a player nick: /pm <nick>",
+                )
+                .to_string(),
+                true,
+            );
+            self.request_input_focus = true;
+            return;
+        }
+        if let Some(pm_target_raw) = strip_pm_prefix(&trimmed) {
+            let target = pm_target_raw.trim().trim_start_matches('@').trim();
+            if target.is_empty() {
+                self.push_toast(
+                    t(
+                        "Укажите ник игрока: /pm <ник>",
+                        "Specify a player nick: /pm <nick>",
+                    )
+                    .to_string(),
+                    true,
+                );
+                self.request_input_focus = true;
+                return;
+            }
+            if let Some(ref me) = self.current_user {
+                if me.username.eq_ignore_ascii_case(target)
+                    || me.display_name.eq_ignore_ascii_case(target)
+                    || me.external_username.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(target))
+                    || me.custom_nick.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(target))
+                {
+                    self.push_toast(
+                        t(
+                            "Нельзя открыть личные сообщения с самим собой",
+                            "Cannot open a DM with yourself",
+                        )
+                        .to_string(),
+                        true,
+                    );
+                    self.input_text.clear();
+                    self.input_cursor_char_idx = None;
+                    self.close_input();
+                    return;
+                }
+            }
+            if let Some(local_peer) = self.find_local_pm_peer(target) {
+                self.input_text.clear();
+                self.input_cursor_char_idx = None;
+                self.open_dm_with(&local_peer);
+                return;
+            }
+            self.net.send(NetCommand::LookupDmTarget {
+                query: target.to_string(),
+            });
+            self.input_text.clear();
+            self.input_cursor_char_idx = None;
+            self.last_interactive_at = Some(Instant::now());
+            self.close_input();
             return;
         }
         let Some(room_id) = self.current_target_room_id() else {
@@ -3061,10 +3174,85 @@ impl ChatOverlayApp {
                                     self.mention_selected_idx = 0;
                                 }
 
+                                let active_cmd = if self.input_active
+                                    && suggestions.is_empty()
+                                    && mention_suggestions.is_empty()
+                                {
+                                    active_slash_command_query(
+                                        &self.input_text,
+                                        self.input_cursor_char_idx,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let mut cmd_query_changed = false;
+                                let cmd_suggestions: Vec<SlashCommandDef> = active_cmd
+                                    .as_ref()
+                                    .map(|(_, _, q)| {
+                                        if q != &self.cmd_last_query {
+                                            self.cmd_last_query = q.clone();
+                                            self.cmd_selected_idx = 0;
+                                            cmd_query_changed = true;
+                                        }
+                                        suggest_slash_commands(q)
+                                    })
+                                    .unwrap_or_default();
+                                if !cmd_suggestions.is_empty() {
+                                    self.cmd_selected_idx =
+                                        self.cmd_selected_idx.min(cmd_suggestions.len() - 1);
+                                } else if active_cmd.is_none() {
+                                    self.cmd_last_query.clear();
+                                    self.cmd_selected_idx = 0;
+                                }
+
+                                let active_pm = if self.input_active
+                                    && suggestions.is_empty()
+                                    && mention_suggestions.is_empty()
+                                    && cmd_suggestions.is_empty()
+                                {
+                                    active_pm_nick_query(
+                                        &self.input_text,
+                                        self.input_cursor_char_idx,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let mut pm_query_changed = false;
+                                let pm_suggestions: Vec<UserSummary> = active_pm
+                                    .as_ref()
+                                    .map(|(_, _, q)| {
+                                        if q != &self.pm_last_query {
+                                            self.pm_last_query = q.clone();
+                                            self.pm_selected_idx = 0;
+                                            pm_query_changed = true;
+                                        }
+                                        let members = self.collect_online_member_profiles();
+                                        let my_id = self.current_user.as_ref().map(|u| u.id.as_str());
+                                        suggest_pm_members(
+                                            &members,
+                                            my_id,
+                                            q,
+                                            self.config.show_username,
+                                            20,
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                if !pm_suggestions.is_empty() {
+                                    self.pm_selected_idx =
+                                        self.pm_selected_idx.min(pm_suggestions.len() - 1);
+                                } else if active_pm.is_none() {
+                                    self.pm_last_query.clear();
+                                    self.pm_selected_idx = 0;
+                                }
+
                                 let mut pick_emoji: Option<String> = None;
                                 let mut pick_mention: Option<String> = None;
+                                let mut pick_cmd: Option<String> = None;
+                                let mut pick_pm_nick: Option<String> = None;
                                 let mut nav_moved = false;
                                 let mut mention_nav_moved = false;
+                                let mut cmd_nav_moved = false;
+                                let mut pm_nav_moved = false;
                                 let mut submit_on_enter = false;
                                 if self.input_active {
                                     if !suggestions.is_empty() {
@@ -3107,6 +3295,46 @@ impl ChatOverlayApp {
                                                 let nick = effective_user_nick(user, self.config.show_username);
                                                 pick_mention = Some(format!("@{nick} "));
                                             }
+                                        }
+                                    } else if !cmd_suggestions.is_empty() {
+                                        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+                                            self.cmd_selected_idx = if self.cmd_selected_idx == 0 {
+                                                cmd_suggestions.len() - 1
+                                            } else {
+                                                self.cmd_selected_idx - 1
+                                            };
+                                            cmd_nav_moved = true;
+                                        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
+                                            self.cmd_selected_idx =
+                                                (self.cmd_selected_idx + 1) % cmd_suggestions.len();
+                                            cmd_nav_moved = true;
+                                        } else if ctx.input_mut(|i| {
+                                            i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                                                || i.consume_key(egui::Modifiers::NONE, Key::Tab)
+                                        }) {
+                                            if let Some(cmd) = cmd_suggestions.get(self.cmd_selected_idx) {
+                                                pick_cmd = Some(format!("{} ", cmd.name));
+                                            }
+                                        }
+                                    } else if !pm_suggestions.is_empty() {
+                                        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+                                            self.pm_selected_idx = if self.pm_selected_idx == 0 {
+                                                pm_suggestions.len() - 1
+                                            } else {
+                                                self.pm_selected_idx - 1
+                                            };
+                                            pm_nav_moved = true;
+                                        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
+                                            self.pm_selected_idx =
+                                                (self.pm_selected_idx + 1) % pm_suggestions.len();
+                                            pm_nav_moved = true;
+                                        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab)) {
+                                            if let Some(user) = pm_suggestions.get(self.pm_selected_idx) {
+                                                let nick = effective_user_nick(user, self.config.show_username);
+                                                pick_pm_nick = Some(nick.to_string());
+                                            }
+                                        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+                                            submit_on_enter = true;
                                         }
                                     } else if ctx.input_mut(|i| {
                                         i.consume_key(egui::Modifiers::NONE, Key::Enter)
@@ -3612,6 +3840,318 @@ impl ChatOverlayApp {
                                             self.input_cursor_char_idx = Some(new_char_pos);
                                             self.mention_last_query.clear();
                                             self.mention_selected_idx = 0;
+                                            self.request_input_focus = true;
+                                            if let Some(eid) = edit_id_opt {
+                                                ctx.memory_mut(|m| m.request_focus(eid));
+                                                if let Some(mut state) = egui::TextEdit::load_state(ctx, eid) {
+                                                    let c = egui::text::CCursor::new(new_char_pos);
+                                                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(c)));
+                                                    state.store(ctx, eid);
+                                                }
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                }
+
+                                // Slash command (`/`) autocomplete popup anchored above input bar
+                                if self.input_active
+                                    && suggestions.is_empty()
+                                    && mention_suggestions.is_empty()
+                                    && !cmd_suggestions.is_empty()
+                                {
+                                    let row_h = 28.0 * scale;
+                                    let spacing_y = 2.0 * scale;
+                                    let pad = (6.0 * scale).round() as i8;
+                                    let anchor_y = input_rect.min.y - 4.0 * scale;
+                                    let max_popup_h = (anchor_y - layout.header_reserve_y)
+                                        .max(row_h + (pad as f32) * 2.0 + 2.0);
+                                    let scroll_max_h = (5.0 * row_h + 4.0 * spacing_y)
+                                        .min((max_popup_h - (pad as f32) * 2.0).max(row_h));
+                                    let visible_rows = cmd_suggestions.len().min(5);
+                                    let est_h = (visible_rows as f32) * row_h
+                                        + (visible_rows.saturating_sub(1) as f32) * spacing_y
+                                        + (pad as f32) * 2.0;
+
+                                    let popup_resp = egui::Area::new(egui::Id::new("slash_autocomplete_popup"))
+                                        .pivot(egui::Align2::LEFT_BOTTOM)
+                                        .fixed_pos(Pos2::new(input_rect.min.x, anchor_y))
+                                        .default_size(Vec2::new(chat_width, est_h))
+                                        .constrain(false)
+                                        .fade_in(false)
+                                        .sense(egui::Sense::hover())
+                                        .order(egui::Order::Foreground)
+                                        .show(ctx, |ui| {
+                                            egui::Frame::NONE
+                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 242))
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(rounding)
+                                                .inner_margin(Margin::same(pad))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(chat_width - (pad as f32) * 2.0);
+                                                    let mut scroll = ScrollArea::vertical()
+                                                        .id_salt("slash_ac_scroll")
+                                                        .max_height(scroll_max_h)
+                                                        .auto_shrink([false, true]);
+                                                    if cmd_query_changed {
+                                                        scroll = scroll.vertical_scroll_offset(0.0);
+                                                    }
+                                                    scroll.show(ui, |ui| {
+                                                        ui.spacing_mut().item_spacing.y = spacing_y;
+                                                        for (idx, cmd) in cmd_suggestions.iter().enumerate() {
+                                                            let selected = idx == self.cmd_selected_idx;
+                                                            let (r, resp) = ui.allocate_exact_size(
+                                                                Vec2::new(ui.available_width(), row_h),
+                                                                egui::Sense::click(),
+                                                            );
+                                                            if selected && cmd_nav_moved {
+                                                                resp.scroll_to_me(None);
+                                                            }
+                                                            if selected || resp.hovered() {
+                                                                ui.painter().rect_filled(
+                                                                    r,
+                                                                    btn_rounding,
+                                                                    Color32::from_rgba_unmultiplied(
+                                                                        255,
+                                                                        255,
+                                                                        255,
+                                                                        if selected { 30 } else { 16 },
+                                                                    ),
+                                                                );
+                                                            }
+                                                            let cmd_galley = ui.fonts(|f| {
+                                                                f.layout_no_wrap(
+                                                                    format!("{} {}", cmd.name, cmd.usage_arg),
+                                                                    semibold_font(12.5 * scale),
+                                                                    Color32::from_rgb(0x64, 0xB5, 0xF6),
+                                                                )
+                                                            });
+                                                            let x_cmd = r.left() + 8.0 * scale;
+                                                            ui.painter().galley(
+                                                                Pos2::new(x_cmd, r.center().y - cmd_galley.size().y * 0.5),
+                                                                cmd_galley.clone(),
+                                                                Color32::TRANSPARENT,
+                                                            );
+                                                            let desc = t(cmd.desc_ru, cmd.desc_en);
+                                                            let desc_galley = ui.fonts(|f| {
+                                                                f.layout_no_wrap(
+                                                                    desc.to_string(),
+                                                                    FontId::proportional(11.5 * scale),
+                                                                    Color32::from_rgb(0x9A, 0xA3, 0xB2),
+                                                                )
+                                                            });
+                                                            ui.painter().galley(
+                                                                Pos2::new(
+                                                                    (r.right() - desc_galley.size().x - 8.0 * scale)
+                                                                        .max(x_cmd + cmd_galley.size().x + 10.0 * scale),
+                                                                    r.center().y - desc_galley.size().y * 0.5,
+                                                                ),
+                                                                desc_galley,
+                                                                Color32::TRANSPARENT,
+                                                            );
+                                                            if resp.hovered() {
+                                                                self.cmd_selected_idx = idx;
+                                                            }
+                                                            if resp.clicked() {
+                                                                pick_cmd = Some(format!("{} ", cmd.name));
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                        });
+                                    let p_rect = popup_resp.response.rect;
+                                    if (p_rect.bottom() - anchor_y).abs() > 0.5 {
+                                        ctx.request_repaint();
+                                    }
+                                    hover_rects.push(p_rect);
+                                    click_rects.push(p_rect);
+                                }
+
+                                if let Some(chosen_cmd) = pick_cmd {
+                                    if let Some((b_start, b_end, _)) = active_cmd {
+                                        if b_start <= b_end && b_end <= self.input_text.len() {
+                                            self.input_text.replace_range(b_start..b_end, &chosen_cmd);
+                                            if self.input_text.chars().count() > MAX_MESSAGE_LEN {
+                                                self.input_text =
+                                                    self.input_text.chars().take(MAX_MESSAGE_LEN).collect();
+                                            }
+                                            let new_char_pos = (self.input_text[..b_start.min(self.input_text.len())]
+                                                .chars()
+                                                .count()
+                                                + chosen_cmd.chars().count())
+                                            .min(self.input_text.chars().count());
+                                            self.input_cursor_char_idx = Some(new_char_pos);
+                                            self.cmd_last_query.clear();
+                                            self.cmd_selected_idx = 0;
+                                            self.request_input_focus = true;
+                                            if let Some(eid) = edit_id_opt {
+                                                ctx.memory_mut(|m| m.request_focus(eid));
+                                                if let Some(mut state) = egui::TextEdit::load_state(ctx, eid) {
+                                                    let c = egui::text::CCursor::new(new_char_pos);
+                                                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(c)));
+                                                    state.store(ctx, eid);
+                                                }
+                                            }
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                }
+
+                                // `/pm <nick>` Tab-autocomplete popup (current server members only)
+                                if self.input_active
+                                    && suggestions.is_empty()
+                                    && mention_suggestions.is_empty()
+                                    && cmd_suggestions.is_empty()
+                                    && !pm_suggestions.is_empty()
+                                {
+                                    let row_h = 28.0 * scale;
+                                    let spacing_y = 2.0 * scale;
+                                    let pad = (6.0 * scale).round() as i8;
+                                    let anchor_y = input_rect.min.y - 4.0 * scale;
+                                    let max_popup_h = (anchor_y - layout.header_reserve_y)
+                                        .max(row_h + (pad as f32) * 2.0 + 2.0);
+                                    let scroll_max_h = (5.0 * row_h + 4.0 * spacing_y)
+                                        .min((max_popup_h - (pad as f32) * 2.0).max(row_h));
+                                    let visible_rows = pm_suggestions.len().min(5);
+                                    let est_h = (visible_rows as f32) * row_h
+                                        + (visible_rows.saturating_sub(1) as f32) * spacing_y
+                                        + (pad as f32) * 2.0;
+
+                                    let popup_resp = egui::Area::new(egui::Id::new("pm_autocomplete_popup"))
+                                        .pivot(egui::Align2::LEFT_BOTTOM)
+                                        .fixed_pos(Pos2::new(input_rect.min.x, anchor_y))
+                                        .default_size(Vec2::new(chat_width, est_h))
+                                        .constrain(false)
+                                        .fade_in(false)
+                                        .sense(egui::Sense::hover())
+                                        .order(egui::Order::Foreground)
+                                        .show(ctx, |ui| {
+                                            egui::Frame::NONE
+                                                .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 242))
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(rounding)
+                                                .inner_margin(Margin::same(pad))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(chat_width - (pad as f32) * 2.0);
+                                                    let mut scroll = ScrollArea::vertical()
+                                                        .id_salt("pm_ac_scroll")
+                                                        .max_height(scroll_max_h)
+                                                        .auto_shrink([false, true]);
+                                                    if pm_query_changed {
+                                                        scroll = scroll.vertical_scroll_offset(0.0);
+                                                    }
+                                                    scroll.show(ui, |ui| {
+                                                        ui.spacing_mut().item_spacing.y = spacing_y;
+                                                        let nick_font = semibold_font(12.5 * scale);
+                                                        for (idx, member) in pm_suggestions.iter().enumerate() {
+                                                            let selected = idx == self.pm_selected_idx;
+                                                            let (r, resp) = ui.allocate_exact_size(
+                                                                Vec2::new(ui.available_width(), row_h),
+                                                                egui::Sense::click(),
+                                                            );
+                                                            if selected && pm_nav_moved {
+                                                                resp.scroll_to_me(None);
+                                                            }
+                                                            if selected || resp.hovered() {
+                                                                ui.painter().rect_filled(
+                                                                    r,
+                                                                    btn_rounding,
+                                                                    Color32::from_rgba_unmultiplied(
+                                                                        255,
+                                                                        255,
+                                                                        255,
+                                                                        if selected { 30 } else { 16 },
+                                                                    ),
+                                                                );
+                                                            }
+                                                            let shown = effective_user_nick(member, self.config.show_username);
+                                                            let handle = member
+                                                                .external_username
+                                                                .as_deref()
+                                                                .unwrap_or(&member.username);
+                                                            let nick_spec = resolve_nick_spec(
+                                                                Some(handle),
+                                                                &member.username,
+                                                                member.role_color.as_deref(),
+                                                            );
+                                                            let nick_col = nick_end_color(&nick_spec, now_time_sec);
+                                                            let mut x_cursor = r.left() + 8.0 * scale;
+                                                            if let Some(ref badge_id) = member.active_badge.as_deref().filter(|b| *b != "verified") {
+                                                                let bsz = 13.0 * scale;
+                                                                draw_badge_icon_at(ui.painter(), Pos2::new(x_cursor + bsz * 0.5, r.center().y), bsz, badge_id);
+                                                                x_cursor += bsz + 5.0 * scale;
+                                                            }
+                                                            let nick_galley = ui.fonts(|f| {
+                                                                f.layout_no_wrap(
+                                                                    shown.to_string(),
+                                                                    nick_font.clone(),
+                                                                    nick_col,
+                                                                )
+                                                            });
+                                                            ui.painter().galley(
+                                                                Pos2::new(x_cursor, r.center().y - nick_galley.size().y * 0.5),
+                                                                nick_galley.clone(),
+                                                                Color32::TRANSPARENT,
+                                                            );
+                                                            x_cursor += nick_galley.size().x + 5.0 * scale;
+                                                            if member.verified && !member.hide_verification && member.custom_suffix.is_none() {
+                                                                let vsz = 12.0 * scale;
+                                                                draw_badge_icon_at(ui.painter(), Pos2::new(x_cursor + vsz * 0.5, r.center().y), vsz, "verified");
+                                                            }
+                                                            let hint_text = if !handle.eq_ignore_ascii_case(shown) {
+                                                                format!("@{handle} · Tab")
+                                                            } else {
+                                                                "Tab".to_string()
+                                                            };
+                                                            let sub_galley = ui.fonts(|f| {
+                                                                f.layout_no_wrap(
+                                                                    hint_text,
+                                                                    FontId::proportional(11.0 * scale),
+                                                                    Color32::from_rgb(0x8E, 0x97, 0xA8),
+                                                                )
+                                                            });
+                                                            ui.painter().galley(
+                                                                Pos2::new(
+                                                                    (r.right() - sub_galley.size().x - 8.0 * scale).max(x_cursor + 8.0 * scale),
+                                                                    r.center().y - sub_galley.size().y * 0.5,
+                                                                ),
+                                                                sub_galley,
+                                                                Color32::TRANSPARENT,
+                                                            );
+                                                            if resp.hovered() {
+                                                                self.pm_selected_idx = idx;
+                                                            }
+                                                            if resp.clicked() {
+                                                                pick_pm_nick = Some(shown.to_string());
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                        });
+                                    let p_rect = popup_resp.response.rect;
+                                    if (p_rect.bottom() - anchor_y).abs() > 0.5 {
+                                        ctx.request_repaint();
+                                    }
+                                    hover_rects.push(p_rect);
+                                    click_rects.push(p_rect);
+                                }
+
+                                if let Some(chosen_pm) = pick_pm_nick {
+                                    if let Some((b_start, b_end, _)) = active_pm {
+                                        if b_start <= b_end && b_end <= self.input_text.len() {
+                                            self.input_text.replace_range(b_start..b_end, &chosen_pm);
+                                            if self.input_text.chars().count() > MAX_MESSAGE_LEN {
+                                                self.input_text =
+                                                    self.input_text.chars().take(MAX_MESSAGE_LEN).collect();
+                                            }
+                                            let new_char_pos = (self.input_text[..b_start.min(self.input_text.len())]
+                                                .chars()
+                                                .count()
+                                                + chosen_pm.chars().count())
+                                            .min(self.input_text.chars().count());
+                                            self.input_cursor_char_idx = Some(new_char_pos);
+                                            self.pm_last_query.clear();
+                                            self.pm_selected_idx = 0;
                                             self.request_input_focus = true;
                                             if let Some(eid) = edit_id_opt {
                                                 ctx.memory_mut(|m| m.request_focus(eid));
@@ -6574,6 +7114,136 @@ fn render_announcement_card(
     ui.add_space(2.0 * scale);
 }
 
+#[derive(Clone, Copy)]
+struct SlashCommandDef {
+    name: &'static str,
+    usage_arg: &'static str,
+    desc_ru: &'static str,
+    desc_en: &'static str,
+}
+
+const SLASH_COMMANDS: &[SlashCommandDef] = &[
+    SlashCommandDef {
+        name: "/pm",
+        usage_arg: "[nick]",
+        desc_ru: "Личное сообщение игроку",
+        desc_en: "Direct message a player",
+    },
+    SlashCommandDef {
+        name: "/me",
+        usage_arg: "<действие>",
+        desc_ru: "Действие от третьего лица",
+        desc_en: "Roleplay action",
+    },
+    SlashCommandDef {
+        name: "/b",
+        usage_arg: "<текст>",
+        desc_ru: "OOC сообщение в скобках",
+        desc_en: "Out-of-character message",
+    },
+];
+
+fn active_slash_command_query(
+    text: &str,
+    cursor_char_idx: Option<usize>,
+) -> Option<(usize, usize, String)> {
+    if !text.starts_with('/') {
+        return None;
+    }
+    let end_byte = match cursor_char_idx {
+        Some(ci) => text
+            .char_indices()
+            .nth(ci)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len()),
+        None => text.len(),
+    };
+    let prefix = &text[..end_byte];
+    if prefix.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let token_end = text
+        .char_indices()
+        .find(|(_, c)| c.is_whitespace())
+        .map(|(b, _)| b)
+        .unwrap_or(text.len());
+    let query = prefix[1..].to_ascii_lowercase();
+    Some((0, token_end, query))
+}
+
+fn suggest_slash_commands(query: &str) -> Vec<SlashCommandDef> {
+    let q = query.trim().to_ascii_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|c| q.is_empty() || c.name[1..].starts_with(&q))
+        .collect()
+}
+
+fn strip_pm_prefix(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].eq_ignore_ascii_case(&b'p')
+        && bytes[2].eq_ignore_ascii_case(&b'm')
+        && bytes[3].is_ascii_whitespace()
+    {
+        Some(&text[4..])
+    } else {
+        None
+    }
+}
+
+fn active_pm_nick_query(
+    text: &str,
+    cursor_char_idx: Option<usize>,
+) -> Option<(usize, usize, String)> {
+    let after_pm = strip_pm_prefix(text)?;
+    let arg_start = 4 + (after_pm.len() - after_pm.trim_start().len());
+    let end_byte = match cursor_char_idx {
+        Some(ci) => text
+            .char_indices()
+            .nth(ci)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len()),
+        None => text.len(),
+    };
+    if end_byte < 4 {
+        return None;
+    }
+    let slice_start = arg_start.min(end_byte);
+    let query = text[slice_start..end_byte].trim_start().to_string();
+    if query.chars().count() > 32 {
+        return None;
+    }
+    Some((slice_start, end_byte, query))
+}
+
+fn suggest_pm_members(
+    members: &[UserSummary],
+    my_id: Option<&str>,
+    query: &str,
+    show_username: bool,
+    limit: usize,
+) -> Vec<UserSummary> {
+    let filtered: Vec<UserSummary> = members
+        .iter()
+        .filter(|m| my_id != Some(m.id.as_str()))
+        .cloned()
+        .collect();
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        let mut all = filtered;
+        all.sort_by(|a, b| {
+            effective_user_nick(a, show_username)
+                .to_lowercase()
+                .cmp(&effective_user_nick(b, show_username).to_lowercase())
+        });
+        return all.into_iter().take(limit).collect();
+    }
+    suggest_mention_members(&filtered, &q, show_username, limit)
+}
+
 fn active_mention_query(text: &str, cursor_char_idx: Option<usize>) -> Option<(usize, usize, String)> {
     let end_byte = match cursor_char_idx {
         Some(ci) => text
@@ -7486,9 +8156,15 @@ mod tests {
         }
     }
 
-    fn make_test_app(ctx: &egui::Context) -> (ChatOverlayApp, tokio::sync::mpsc::UnboundedReceiver<NetCommand>) {
+    fn make_test_app_with_events(
+        ctx: &egui::Context,
+    ) -> (
+        ChatOverlayApp,
+        tokio::sync::mpsc::UnboundedReceiver<NetCommand>,
+        std::sync::mpsc::Sender<NetEvent>,
+    ) {
         install_montserrat_fonts(ctx);
-        let (net, cmd_rx, _evt_tx) = NetHandle::mock();
+        let (net, cmd_rx, evt_tx) = NetHandle::mock();
         let mut cfg = AppConfig::default();
         cfg.only_when_game_active = false;
         cfg.target_process_name.clear();
@@ -7540,6 +8216,10 @@ mod tests {
             emoji_last_query: String::new(),
             mention_selected_idx: 0,
             mention_last_query: String::new(),
+            cmd_selected_idx: 0,
+            cmd_last_query: String::new(),
+            pm_selected_idx: 0,
+            pm_last_query: String::new(),
             input_cursor_char_idx: None,
             last_interactive_at: Some(Instant::now()),
             bg_fade: 1.0,
@@ -7572,6 +8252,11 @@ mod tests {
             web_link_busy: false,
             active_room_site_visible: true,
         };
+        (app, cmd_rx, evt_tx)
+    }
+
+    fn make_test_app(ctx: &egui::Context) -> (ChatOverlayApp, tokio::sync::mpsc::UnboundedReceiver<NetCommand>) {
+        let (app, cmd_rx, _evt_tx) = make_test_app_with_events(ctx);
         (app, cmd_rx)
     }
 
@@ -8387,19 +9072,27 @@ mod tests {
         assert!(!is_safe_external_url("https://"));
 
         let ctx = egui::Context::default();
-        let (mut app, mut cmd_rx) = make_test_app(&ctx);
+        let (mut app, mut cmd_rx, evt_tx) = make_test_app_with_events(&ctx);
+        app.active_room_id = Some("inst:891852901:job1".into());
+        app.modal = ModalPanel::Settings;
         if let Some(ref mut cur) = app.current_user {
             cur.verified = false;
             cur.can_hide_server = true;
         }
-        app.active_room_id = Some("inst:891852901:job1".into());
-        app.active_room_site_visible = true;
-        app.modal = ModalPanel::Settings;
-        app.bg_fade = 1.0;
         let mut t = 1.0_f64;
 
         step_frames(&ctx, &mut app, &mut t, 2, vec![]);
         assert!(app.current_user.as_ref().unwrap().can_hide_server);
+
+        // Public UserUpdated carries can_hide_server=false; it must NOT clobber current_user's flag.
+        let mut public_copy = app.current_user.as_ref().unwrap().clone();
+        public_copy.can_hide_server = false;
+        let _ = evt_tx.send(NetEvent::UserUpdated { user: public_copy });
+        app.process_net_events();
+        assert!(
+            app.current_user.as_ref().unwrap().can_hide_server,
+            "public UserUpdated must not wipe personal can_hide_server"
+        );
         assert!(!app.current_user.as_ref().unwrap().verified);
 
         // Emulate RoomVisibility server push keeping server hidden even if someone else joins
@@ -8407,5 +9100,74 @@ mod tests {
         step_frames(&ctx, &mut app, &mut t, 1, vec![]);
         assert!(!app.active_room_site_visible);
         while cmd_rx.try_recv().is_ok() {}
+    }
+
+    #[test]
+    fn slash_command_and_pm_tab_autocomplete_and_remote_lookup() {
+        assert_eq!(active_slash_command_query("/", None), Some((0, 1, String::new())));
+        assert_eq!(active_slash_command_query("/p", None), Some((0, 2, "p".to_string())));
+        assert!(active_slash_command_query("/pm ", None).is_none());
+        assert_eq!(suggest_slash_commands("").len(), 3);
+        assert_eq!(suggest_slash_commands("p")[0].name, "/pm");
+
+        assert_eq!(active_pm_nick_query("/pm ", None), Some((4, 4, String::new())));
+        assert_eq!(active_pm_nick_query("/pm ka", None), Some((4, 6, "ka".to_string())));
+
+        let ctx = egui::Context::default();
+        let (mut app, mut cmd_rx) = make_test_app(&ctx);
+        let peer_local = UserSummary {
+            id: "u2".into(),
+            username: "kas1ya".into(),
+            display_name: "kas1ya".into(),
+            verified: false,
+            verified_note: None,
+            hide_verification: false,
+            active_badge: None,
+            badges: vec![],
+            role_color: None,
+            role_name: None,
+            external_user_id: Some("200".into()),
+            external_username: Some("kas1ya".into()),
+            custom_prefix: None,
+            custom_prefix_color: None,
+            custom_nick: None,
+            custom_suffix: None,
+            custom_suffix_color: None,
+            web_linked: false,
+            can_hide_server: false,
+        };
+        app.room_online_users.insert("u2".into());
+        app.room_member_profiles.insert("u2".into(), peer_local.clone());
+
+        // Typing `/pm ` opens pm_autocomplete_popup; Tab completes `kas1ya`
+        app.input_active = true;
+        app.input_text = "/pm ka".into();
+        app.input_cursor_char_idx = Some(6);
+        let mut t = 1.0_f64;
+        step_frames(&ctx, &mut app, &mut t, 1, vec![egui::Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(app.input_text, "/pm kas1ya");
+
+        // Sending `/pm kas1ya` opens local DM tab immediately
+        app.send_current_input();
+        assert!(matches!(app.active_tab, ChatTab::Dm(ref r) if r == &dm_room_id("u1", "u2")));
+
+        // Sending `/pm FST` (not on current server) triggers LookupDmTarget
+        app.input_active = true;
+        app.input_text = "/pm FST".into();
+        app.send_current_input();
+        let mut found_lookup = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let NetCommand::LookupDmTarget { query } = cmd {
+                assert_eq!(query, "FST");
+                found_lookup = true;
+            }
+        }
+        assert!(found_lookup, "expected LookupDmTarget for offline/remote nick");
     }
 }

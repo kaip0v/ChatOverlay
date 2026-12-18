@@ -5,7 +5,7 @@ use crate::auth::{
 use crate::db::{
     authorize_room_access, check_global_ban, create_report, fetch_public_user_summaries,
     fetch_user_summary, fetch_user_summary_with_admin, insert_player_diagnostic,
-    load_recent_room_messages, record_telemetry_and_check_anomalies,
+    load_recent_room_messages, record_telemetry_and_check_anomalies, resolve_dm_target_user,
     sanitize_unverified_display_name, set_user_active_badge, set_user_hide_verification,
     snapshot_report_context_from_db, touch_user_last_seen, update_auto_display_name,
     PlayerDiagnosticInput, TelemetryInput,
@@ -333,6 +333,26 @@ async fn handle_socket(
             }
             ClientPacket::Ping { ts } => {
                 let _ = send_packet(&out_tx, &ServerPacket::Pong { ts }).await;
+            }
+            ClientPacket::LookupDmTarget { query } => {
+                let Some(ref id) = identity else {
+                    let _ = send_error(&out_tx, "unauthorized", "Authenticate first with HELLO").await;
+                    continue;
+                };
+                if state
+                    .typing_limiter
+                    .check(&format!("dm_lookup:{}", id.user_id))
+                    .await
+                    .is_err()
+                {
+                    let _ = send_error(&out_tx, "rate_limited", "Слишком частый поиск игрока").await;
+                    continue;
+                }
+                let user = resolve_dm_target_user(&state.pool, &state.config, &query, &id.user_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let _ = send_packet(&out_tx, &ServerPacket::DmTargetResolved { query, user }).await;
             }
             ClientPacket::UpdateProfile {
                 game_user_id,

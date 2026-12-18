@@ -17,6 +17,8 @@ pub enum AppError {
     Conflict(String),
     #[error("{0}")]
     TooManyRequests(String),
+    #[error("{0}")]
+    ServiceUnavailable(String),
     #[error("Internal database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("Internal server error: {0}")]
@@ -34,6 +36,11 @@ impl IntoResponse for AppError {
             AppError::TooManyRequests(msg) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
+                msg.clone(),
+            ),
+            AppError::ServiceUnavailable(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
                 msg.clone(),
             ),
             AppError::Database(err) => {

@@ -347,15 +347,14 @@ pub async fn search_users(
     _admin: AdminUser,
     Query(query): Query<LookupQuery>,
 ) -> Result<Json<AdminUsersPage>, AppError> {
-    let (online_ids, in_game_ids) = state.hub.online_presence().await;
+    let presence = state.hub.online_presence_full().await;
     let page = list_users_paginated(
         &state.pool,
         query.q.as_deref().unwrap_or(""),
         query.sort.as_deref().unwrap_or("last_seen"),
         query.page.unwrap_or(1),
         query.limit.unwrap_or(100),
-        &online_ids,
-        &in_game_ids,
+        &presence,
     )
     .await?;
     Ok(Json(page))
@@ -517,8 +516,8 @@ pub async fn get_user_detail_handler(
     Query(query): Query<LookupQuery>,
 ) -> Result<Json<AdminUserDetailView>, AppError> {
     let q = query.q.as_deref().unwrap_or("").trim();
-    let (online_ids, in_game_ids) = state.hub.online_presence().await;
-    let detail = fetch_user_detail(&state.pool, &state.config, q, &online_ids, &in_game_ids)
+    let presence = state.hub.online_presence_full().await;
+    let detail = fetch_user_detail(&state.pool, &state.config, q, &presence)
         .await?
         .ok_or_else(|| AppError::NotFound("Пользователь не найден".to_string()))?;
     Ok(Json(detail))
@@ -1443,15 +1442,14 @@ pub async fn list_accounts_handler(
     _admin: AdminUser,
     Query(query): Query<LookupQuery>,
 ) -> Result<Json<AdminWebAccountsPage>, AppError> {
-    let (online_ids, in_game_ids) = state.hub.online_presence().await;
+    let presence = state.hub.online_presence_full().await;
     let page = list_web_accounts_paginated(
         &state.pool,
         query.q.as_deref().unwrap_or(""),
         query.sort.as_deref().unwrap_or("last_login"),
         query.page.unwrap_or(1),
         query.limit.unwrap_or(50),
-        &online_ids,
-        &in_game_ids,
+        &presence,
     )
     .await?;
     Ok(Json(page))
@@ -1462,8 +1460,8 @@ pub async fn get_account_detail_handler(
     _admin: AdminUser,
     Path(account_id): Path<String>,
 ) -> Result<Json<AdminWebAccountDetail>, AppError> {
-    let (online_ids, in_game_ids) = state.hub.online_presence().await;
-    let detail = fetch_web_account_detail(&state.pool, &account_id, &online_ids, &in_game_ids)
+    let presence = state.hub.online_presence_full().await;
+    let detail = fetch_web_account_detail(&state.pool, &account_id, &presence)
         .await?
         .ok_or_else(|| AppError::NotFound("Аккаунт не найден".to_string()))?;
     Ok(Json(detail))
@@ -1764,6 +1762,9 @@ mod tests {
             google_client_id: None,
             google_client_secret: None,
             discord_app_id: None,
+            nick_moderation_api_base: "https://ai.starimg.ru/v1".to_string(),
+            nick_moderation_api_key: None,
+            nick_moderation_model: "deepseek-chat".to_string(),
         }
     }
 
@@ -1978,7 +1979,8 @@ mod tests {
         assert_eq!(uid1, uid2);
         assert_eq!(wid.as_deref(), Some(cab.id.as_str()));
 
-        let detail = fetch_web_account_detail(&pool, &cab.id, &HashSet::new(), &HashSet::new())
+        let empty_pres = crate::state::OnlinePresenceSets::default();
+        let detail = fetch_web_account_detail(&pool, &cab.id, &empty_pres)
             .await
             .unwrap()
             .unwrap();
@@ -1986,12 +1988,12 @@ mod tests {
         assert_eq!(detail.account.linked_profiles[0].custom_prefix.as_deref(), Some("[РУГВ]"));
         assert!(!detail.account.linked_profiles[0].verified);
 
-        // Pre-linked profile without any actual Roblox login must NOT show up in Users tab,
-        // yet CAN send messages from the web cabinet!
-        let users_before = list_users_paginated(&pool, "", "last_seen", 1, 50, &HashSet::new(), &HashSet::new())
+        // Web-linked profile shows up in Users immediately with last_seen_at = 0 (sorted last until actual login/web chat)
+        let users_before = list_users_paginated(&pool, "", "last_seen", 1, 50, &empty_pres)
             .await
             .unwrap();
-        assert_eq!(users_before.total, 0);
+        assert_eq!(users_before.total, 1);
+        assert_eq!(users_before.items[0].last_seen_at, 0);
         assert!(
             crate::db::get_linked_profile_for_web_send(&pool, &state.config, &cab.id, &uid1)
                 .await
@@ -2002,10 +2004,11 @@ mod tests {
         crate::db::record_user_telemetry(&pool, &uid1, Some("ip:test"), Some("hw:test"), Some("111222333"), Some("FirstRbx"))
             .await
             .unwrap();
-        let users_after = list_users_paginated(&pool, "", "last_seen", 1, 50, &HashSet::new(), &HashSet::new())
+        let users_after = list_users_paginated(&pool, "", "last_seen", 1, 50, &empty_pres)
             .await
             .unwrap();
         assert_eq!(users_after.total, 1);
+        assert!(users_after.items[0].last_seen_at > 0);
 
         let scoped_priv = crate::state::scoped_room_key("ver1", "inst:891852901:priv-job");
         let (_, _, _, _, _, visible_initial) = state
