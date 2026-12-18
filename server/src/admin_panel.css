@@ -989,3 +989,66 @@ input[type="color"] {
 .row.end {
   justify-content: flex-end;
 }
+
+.recap-monitor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.recap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.recap-badges {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.recap-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 1080px) {
+  .recap-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .recap-metrics-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.recap-metric {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(23, 22, 27, 0.72);
+  border: 1px solid var(--border-chat);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.recap-metric-lbl {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.recap-metric-val {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink-heading);
+}
+
+.recap-metric-sub {
+  font-size: 11.5px;
+  color: var(--ink-legal);
+}

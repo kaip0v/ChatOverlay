@@ -1,3 +1,4 @@
+mod analytics;
 mod auth;
 mod config;
 mod db;
@@ -99,6 +100,19 @@ async fn cleanup_expired_messages_loop(pool: sqlx::SqlitePool) {
     }
 }
 
+async fn run_yearly_analytics_loop(state: AppState) {
+    let mut tick: u64 = 0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let snap = state.hub.analytics_minute_snapshot().await;
+        state.analytics.sample_online_minute(snap);
+        tick = tick.saturating_add(1);
+        if tick % 3 == 0 {
+            state.flush_yearly_analytics().await;
+        }
+    }
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -139,6 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.refresh_announcements_cache().await;
     tokio::spawn(watch_release_manifest_loop(state.clone()));
     tokio::spawn(cleanup_expired_messages_loop(state.pool.clone()));
+    tokio::spawn(run_yearly_analytics_loop(state.clone()));
 
     let app = Router::new()
         .merge(routes::api_router())
@@ -162,5 +177,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     state.flush_message_logs().await;
+    state.flush_yearly_analytics().await;
     Ok(())
 }

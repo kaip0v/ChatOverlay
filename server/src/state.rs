@@ -1,3 +1,6 @@
+use crate::analytics::{
+    parse_place_id, AnalyticsMinuteSnapshot, RoomPresenceSnapshot, YearlyCollector,
+};
 use crate::config::AppConfig;
 use crate::rate_limit::{IpLockout, SlidingRateLimiter};
 use chatoverlay_shared::{
@@ -98,6 +101,7 @@ pub struct AppState {
     pub recent_global_announcements: Arc<RwLock<VecDeque<ChatAnnouncement>>>,
     pub place_names_cache: Arc<RwLock<HashMap<String, String>>>,
     pub place_icons_cache: Arc<RwLock<HashMap<String, String>>>,
+    pub analytics: Arc<YearlyCollector>,
 }
 
 async fn run_message_log_writer(
@@ -166,6 +170,7 @@ impl AppState {
             recent_global_announcements: Arc::new(RwLock::new(VecDeque::new())),
             place_names_cache: Arc::new(RwLock::new(HashMap::new())),
             place_icons_cache: Arc::new(RwLock::new(HashMap::new())),
+            analytics: Arc::new(YearlyCollector::new()),
         }
     }
 
@@ -445,6 +450,7 @@ impl AppState {
     }
 
     pub fn enqueue_message_log(&self, version_tag: String, msg: ChatMessage) {
+        self.analytics.record_message(&msg);
         if let Err(mpsc::error::SendError(cmd)) = self.log_tx.send(LogCmd::Message(version_tag, msg)) {
             if let LogCmd::Message(ver, m) = cmd {
                 let pool = self.pool.clone();
@@ -461,6 +467,12 @@ impl AppState {
         let (tx, rx) = oneshot::channel();
         if self.log_tx.send(LogCmd::Flush(tx)).is_ok() {
             let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+        }
+    }
+
+    pub async fn flush_yearly_analytics(&self) {
+        if let Err(err) = self.analytics.flush_to_db(&self.pool).await {
+            tracing::warn!(error = %err, "Failed to flush yearly analytics buffer");
         }
     }
 }
@@ -606,6 +618,50 @@ impl RoomHub {
             }
         }
         (online_ids.len(), in_game_ids.len(), active_inst_rooms)
+    }
+
+    pub async fn analytics_minute_snapshot(&self) -> AnalyticsMinuteSnapshot {
+        let online_ids = self.online_user_ids().await;
+        let total_online = online_ids.len();
+        let user_cache = self.user_cache.read().await;
+        let rooms = self.rooms.read().await;
+
+        let mut active_rooms = Vec::new();
+        for (scoped_key, ch) in rooms.iter() {
+            let raw_room = scoped_key.split_once('|').map(|(_, r)| r).unwrap_or(scoped_key);
+            let Some(place_id) = parse_place_id(raw_room) else {
+                continue;
+            };
+            let mut ext_set: HashSet<String> = HashSet::new();
+            for uid in ch.members.values() {
+                if !online_ids.contains(uid) {
+                    continue;
+                }
+                if let Some(ext_id) = user_cache
+                    .get(uid)
+                    .and_then(|u| u.external_user_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ext_set.insert(ext_id.to_string());
+                }
+            }
+            if ext_set.is_empty() {
+                continue;
+            }
+            let mut sorted_ext_ids: Vec<String> = ext_set.into_iter().collect();
+            sorted_ext_ids.sort();
+            active_rooms.push(RoomPresenceSnapshot {
+                scoped_key: scoped_key.clone(),
+                place_id: place_id.to_string(),
+                sorted_ext_ids,
+            });
+        }
+
+        AnalyticsMinuteSnapshot {
+            total_online,
+            active_rooms,
+        }
     }
 
     pub async fn list_active_rooms(&self) -> Vec<LiveRoomSnapshot> {

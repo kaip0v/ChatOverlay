@@ -1,3 +1,4 @@
+use crate::analytics::AdminYearlyAnalyticsStatus;
 use crate::auth::{
     constant_time_eq, extract_cookie, hash_client_ip, is_admin_ip_allowed,
     issue_admin_session_token, verify_admin_session_token, AdminUser, ADMIN_COOKIE_NAME,
@@ -95,6 +96,10 @@ pub async fn logo_svg() -> Response {
 
 pub async fn apple_touch_icon() -> Response {
     static_bytes("image/png", include_bytes!("../../../assets/logo/app-icon-192.png"))
+}
+
+pub async fn roblox_rpc_icon() -> Response {
+    static_bytes("image/png", include_bytes!("../../../assets/logo/roblox-rpc-512.png"))
 }
 
 pub async fn scene_voxel_svg() -> Response {
@@ -926,6 +931,8 @@ pub struct AdminOverviewResponse {
     pub github_releases_url: &'static str,
     #[serde(default)]
     pub preview_profiles: Vec<UserSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analytics: Option<AdminYearlyAnalyticsStatus>,
 }
 
 pub async fn admin_overview_handler(
@@ -934,6 +941,7 @@ pub async fn admin_overview_handler(
 ) -> Result<Json<AdminOverviewResponse>, AppError> {
     let (total_online, in_game_online, active_rooms) = state.hub.presence_counts().await;
     let latest_release = state.latest_manifest.read().await.clone();
+    let analytics = state.analytics.query_admin_status(&state.pool).await;
     Ok(Json(AdminOverviewResponse {
         in_game_online,
         total_online,
@@ -941,6 +949,7 @@ pub async fn admin_overview_handler(
         latest_release,
         github_releases_url: "https://github.com/kaip0v/ChatOverlay/releases/latest",
         preview_profiles: Vec::new(),
+        analytics: Some(analytics),
     }))
 }
 

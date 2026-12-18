@@ -834,18 +834,125 @@
     }
   }
 
+  let recapStatusData = null;
+  let recapClockOffsetMs = 0;
+  let recapTickTimer = null;
+  let recapTriggeredRollover = false;
+
+  function formatCountdownParts(diffMs) {
+    const totalSec = Math.max(0, Math.floor(diffMs / 1000));
+    const days = Math.floor(totalSec / 86400);
+    const hours = Math.floor((totalSec % 86400) / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${days}д ${pad(hours)}ч ${pad(mins)}м ${pad(secs)}с`;
+  }
+
+  function updateRecapCountdownTick() {
+    if (!recapStatusData) return;
+    const srvNow = Date.now() + recapClockOffsetMs;
+    const startMs = recapStatusData.target_start_ms;
+    const endMs = recapStatusData.target_end_ms;
+    const cdEl = el('recapCountdownBadge');
+    const phaseEl = el('recapPhaseBadge');
+    const subEl = el('recapMonitorSub');
+    if (!cdEl || !phaseEl) return;
+
+    if (srvNow < startMs) {
+      phaseEl.textContent = 'До 2027 (МСК)';
+      phaseEl.className = 'tag tag-violet tabular';
+      cdEl.textContent = formatCountdownParts(startMs - srvNow);
+      if (subEl) {
+        subEl.textContent = 'Старт 01.01.2027 00:00 МСК · сейчас идёт фоновая обкатка сбора за 2026';
+      }
+    } else {
+      if (!recapStatusData.is_active_2027 && !recapTriggeredRollover) {
+        recapTriggeredRollover = true;
+        loadAll();
+      }
+      phaseEl.textContent = 'Сбор 2027 активен';
+      phaseEl.className = 'tag tag-mint tabular';
+      if (srvNow < endMs) {
+        const elapsedDays = Math.floor((srvNow - startMs) / 86400000);
+        const pct = Math.min(100, Math.max(0, ((srvNow - startMs) / (endMs - startMs)) * 100));
+        cdEl.textContent = `День ${elapsedDays + 1} · ${pct.toFixed(1)}%`;
+        if (subEl) {
+          subEl.textContent = `Сбор идёт с 01.01.2027 по 01.01.2028 (МСК) · учтено профилей: ${(recapStatusData.stats_2027 && recapStatusData.stats_2027.unique_users) || 0}`;
+        }
+      } else {
+        cdEl.textContent = 'Год 2027 завершён';
+      }
+    }
+  }
+
+  function renderRecapAnalytics(data) {
+    if (!data) return;
+    recapStatusData = data;
+    recapClockOffsetMs = Number(data.server_now_ms || Date.now()) - Date.now();
+    const active2027 = Boolean(data.is_active_2027);
+    const s = active2027 ? (data.stats_2027 || {}) : (data.stats_2026 || {});
+    const s26 = data.stats_2026 || {};
+
+    if (el('recapScopeLbl')) {
+      el('recapScopeLbl').textContent = active2027 ? 'Игроков в 2027' : 'Игроков (тест 2026)';
+    }
+    if (el('recapUsersVal')) el('recapUsersVal').textContent = String(s.unique_users || 0);
+    if (el('recapDailyRowsVal')) {
+      el('recapDailyRowsVal').textContent = active2027
+        ? `дней-строк: ${s.daily_rows || 0} · 2026 тест: ${s26.daily_rows || 0}`
+        : `дней-строк: ${s.daily_rows || 0}`;
+    }
+    const mins = Number(s.total_minutes || 0);
+    const hrs = (mins / 60).toFixed(1);
+    if (el('recapMinutesVal')) el('recapMinutesVal').textContent = `${mins} мин (${hrs} ч)`;
+    if (el('recapPeakVal')) el('recapPeakVal').textContent = `пик в игре: ${s.peak_in_game || 0}`;
+    if (el('recapMessagesVal')) el('recapMessagesVal').textContent = `${s.total_messages || 0} сообщ.`;
+    if (el('recapSessionsVal')) el('recapSessionsVal').textContent = `сессий входа: ${s.total_sessions || 0}`;
+    if (el('recapPairsVal')) el('recapPairsVal').textContent = `${s.pair_rows || 0} пар`;
+    if (el('recapPlacesVal')) el('recapPlacesVal').textContent = `игровых записей: ${s.place_rows || 0}`;
+
+    const dbMb = (Number(data.db_size_bytes || 0) / (1024 * 1024)).toFixed(2);
+    if (el('recapDbSizeVal')) el('recapDbSizeVal').textContent = `${dbMb} МБ`;
+    if (el('recapFlushInfoVal')) {
+      el('recapFlushInfoVal').textContent = `ОЗУ: ${data.pending_ram_entries || 0} · записей: ${data.flush_count || 0}`;
+    }
+    const healthEl = el('recapHealthBadge');
+    if (healthEl) {
+      const errs = Number(data.flush_errors || 0);
+      if (errs > 0) {
+        healthEl.textContent = `Ошибок БД: ${errs}`;
+        healthEl.className = 'tag tag-red tabular';
+        healthEl.title = data.last_error || 'Ошибка записи аналитики';
+      } else {
+        healthEl.textContent = 'Сбоев: 0';
+        healthEl.className = 'tag tag-mint tabular';
+        healthEl.title = data.last_flush_at
+          ? ('Последний сброс: ' + new Date(data.last_flush_at).toLocaleTimeString('ru-RU'))
+          : 'Ожидает первого сброса на диск';
+      }
+    }
+
+    updateRecapCountdownTick();
+    if (!recapTickTimer) {
+      recapTickTimer = setInterval(updateRecapCountdownTick, 1000);
+    }
+  }
+
   async function loadAll() {
     try {
-      const [reports, alerts, bans, usersMeta, accountsMeta, anns, manualLinks] = await Promise.all([
+      const [reports, alerts, bans, usersMeta, accountsMeta, anns, manualLinks, overview] = await Promise.all([
         api('/api/admin/reports'),
         api('/api/admin/alerts'),
         api('/api/admin/bans'),
         api('/api/admin/users?page=' + usersPage + '&limit=' + USERS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('usersSortSelect').value || 'online') + '&q=' + encodeURIComponent((el('usersFilterInput').value || '').trim())),
         api('/api/admin/accounts?page=' + accountsPage + '&limit=' + ACCOUNTS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('accountsSortSelect').value || 'last_login') + '&q=' + encodeURIComponent((el('accountsFilterInput').value || '').trim())),
         api('/api/admin/announcements'),
-        api('/api/admin/manual-links')
+        api('/api/admin/manual-links'),
+        api('/api/admin/overview')
       ]);
       showAuthed(true);
+      if (overview && overview.analytics) renderRecapAnalytics(overview.analytics);
       renderReports(reports);
       renderAlerts(alerts);
       renderBans(bans);

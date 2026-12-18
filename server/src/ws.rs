@@ -661,6 +661,19 @@ async fn handle_socket(
                             }
                         }
                         if room_id.starts_with("inst:") {
+                            if let Some(place_id) = crate::analytics::parse_place_id(&room_id) {
+                                let ext_opt = match id.external_user_id.as_deref() {
+                                    Some(e) if !e.is_empty() => Some(e.to_string()),
+                                    _ => state
+                                        .hub
+                                        .get_cached_user_summary(&id.user_id)
+                                        .await
+                                        .and_then(|u| u.external_user_id),
+                                };
+                                if let Some(ext_id) = ext_opt {
+                                    state.analytics.record_place_join(&ext_id, place_id);
+                                }
+                            }
                             state.emit_admin_event(AdminLiveEvent::PresenceChanged {
                                 user_id: id.user_id.clone(),
                                 is_online: true,

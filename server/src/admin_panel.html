@@ -101,8 +101,57 @@
         </div>
       </section>
 
-      <!-- TAB 1: MODERATION (Reports + HWID Alerts -> Manual Link Requests -> Active Bans) -->
+      <!-- TAB 1: MODERATION (Recap 2027 Monitor -> Reports + HWID Alerts -> Manual Link Requests -> Active Bans) -->
       <div id="moderationPane" class="moderation-stack">
+        <section id="recapMonitorCard" class="surface-card card recap-monitor-card" aria-label="Монитор Итогов года 2027">
+          <div class="recap-head">
+            <div class="pane-title-group">
+              <span class="pane-icon-tile is-violet" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="10"/>
+                  <polyline points="12 6 12 12 16 14"/>
+                </svg>
+              </span>
+              <div>
+                <h2 id="recapMonitorTitle">Итоги года 2027 (МСК)</h2>
+                <div id="recapMonitorSub" class="muted xs">Ожидание старта сбора за 2027 год · предсбор обкатывается в 2026</div>
+              </div>
+            </div>
+            <div class="row recap-badges">
+              <span id="recapPhaseBadge" class="tag tag-violet tabular">—</span>
+              <span id="recapCountdownBadge" class="pill-count tabular">—</span>
+              <span id="recapHealthBadge" class="tag tag-mint tabular">Сбоев: 0</span>
+            </div>
+          </div>
+          <div id="recapMetricsGrid" class="recap-metrics-grid">
+            <div class="recap-metric">
+              <span class="recap-metric-lbl" id="recapScopeLbl">Срез 2026 (тест)</span>
+              <strong class="recap-metric-val tabular" id="recapUsersVal">—</strong>
+              <span class="recap-metric-sub tabular" id="recapDailyRowsVal">дней-строк: —</span>
+            </div>
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Онлайн в игре</span>
+              <strong class="recap-metric-val tabular" id="recapMinutesVal">—</strong>
+              <span class="recap-metric-sub tabular" id="recapPeakVal">пик: —</span>
+            </div>
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Сообщения и сессии</span>
+              <strong class="recap-metric-val tabular" id="recapMessagesVal">—</strong>
+              <span class="recap-metric-sub tabular" id="recapSessionsVal">сессий: —</span>
+            </div>
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Игры и пары (≥5м)</span>
+              <strong class="recap-metric-val tabular" id="recapPairsVal">—</strong>
+              <span class="recap-metric-sub tabular" id="recapPlacesVal">пар игр: —</span>
+            </div>
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">SQLite и RAM-буфер</span>
+              <strong class="recap-metric-val tabular" id="recapDbSizeVal">—</strong>
+              <span class="recap-metric-sub tabular" id="recapFlushInfoVal">буфер: —</span>
+            </div>
+          </div>
+        </section>
+
         <div class="grid-2col">
           <section class="surface-card col-pane">
             <div class="pane-head">

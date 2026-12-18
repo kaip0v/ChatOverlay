@@ -131,4 +131,5 @@
       }
     });
   }
+  document.documentElement.classList.remove('co-i18n-lock');
 })();

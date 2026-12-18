@@ -76,6 +76,10 @@ html {
   caret-color: var(--accent-mint);
 }
 
+html.co-i18n-lock body {
+  visibility: hidden;
+}
+
 body {
   min-height: 100vh;
   background-color: var(--bg-page);

@@ -139,6 +139,16 @@ fn clamp_rpc_text(raw: &str, max_bytes: usize) -> String {
 }
 
 const TELEGRAM_NEWS_URL: &str = "https://t.me/getoverlay";
+const ROBLOX_FALLBACK_ICON_DEFAULT: &str = "https://chatoverlay.online/roblox-icon.png";
+
+fn fallback_roblox_icon_url(public_base_url: &str) -> String {
+    let trimmed = public_base_url.trim().trim_end_matches('/');
+    if trimmed.starts_with("https://") {
+        format!("{trimmed}/roblox-icon.png")
+    } else {
+        ROBLOX_FALLBACK_ICON_DEFAULT.to_string()
+    }
+}
 
 /// Builds the Discord `activity` JSON object, returning `None` when presence should be cleared.
 pub fn build_activity_payload(
@@ -232,12 +242,11 @@ pub fn build_activity_payload(
         "buttons": buttons,
         "instance": false
     });
-    if let Some(img) = large_image {
-        activity["assets"] = json!({
-            "large_image": img,
-            "large_text": clamp_rpc_text(&large_text, 120)
-        });
-    }
+    let resolved_large_image = large_image.unwrap_or_else(|| fallback_roblox_icon_url(public_base_url));
+    activity["assets"] = json!({
+        "large_image": resolved_large_image,
+        "large_text": clamp_rpc_text(&large_text, 120)
+    });
     if let Some(ts) = started_at_secs.filter(|&t| t > 0) {
         activity["timestamps"] = json!({ "start": ts });
     }
@@ -687,6 +696,24 @@ mod tests {
         .unwrap();
         assert_eq!(priv_act["state"], "Использует ChatOverlay поверх игры");
         assert_eq!(priv_act["buttons"].as_array().unwrap().len(), 2);
+
+        let lobby_snap = RpcSnapshot {
+            enabled: true,
+            roblox_running: true,
+            place_id: None,
+            job_id: None,
+            room_site_visible: false,
+            room_online_count: 0,
+            lang: Lang::Ru,
+        };
+        let lobby_act =
+            build_activity_payload(&lobby_snap, None, Some(1700000000), "https://chatoverlay.online")
+                .unwrap();
+        assert_eq!(
+            lobby_act["assets"]["large_image"],
+            "https://chatoverlay.online/roblox-icon.png"
+        );
+        assert_eq!(lobby_act["assets"]["large_text"], "Roblox");
     }
 
     #[test]

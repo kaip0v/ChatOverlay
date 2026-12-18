@@ -216,11 +216,17 @@ pub async fn rpc_place_info_handler(
         return Err(AppError::BadRequest("Invalid place_id".to_string()));
     }
     let info = state.resolve_place_rpc_info(&pid).await;
+    let base = state.config.public_base_url.trim().trim_end_matches('/');
+    let fallback_icon = if base.starts_with("https://") {
+        format!("{base}/roblox-icon.png")
+    } else {
+        "https://chatoverlay.online/roblox-icon.png".to_string()
+    };
     Ok(Json(RpcPlaceResponse {
         discord_app_id: state.config.discord_app_id.clone(),
         place_id: pid,
         game_name: info.game_name,
-        icon_url: info.icon_url,
+        icon_url: Some(info.icon_url.unwrap_or(fallback_icon)),
     }))
 }
 
@@ -854,6 +860,7 @@ pub async fn web_overview_handler(
         latest_release,
         github_releases_url: "https://github.com/kaip0v/ChatOverlay/releases/latest",
         preview_profiles,
+        analytics: None,
     }))
 }
 

@@ -121,6 +121,7 @@
     'legal.p2_li3_html': '<strong>Roblox profile:</strong> public <code>Roblox User ID</code> and <code>username / displayName</code> (for profile ownership, badges, and anti-alt protection).',
     'legal.p2_li4_html': '<strong>Security hashes:</strong> one-way salted cryptographic hashes (<code>SHA-256</code>) of IP address and device (<code>HWID</code>) — to prevent ban evasion and restore sessions.',
     'legal.p2_li5_html': '<strong>Chat messages:</strong> stored temporarily for up to <strong>7 days</strong> for room history and report moderation.',
+    'legal.p2_li6_html': '<strong>Activity counters (no message text):</strong> daily and yearly aggregated online minutes, message counters, favorite games (<code>PlaceId</code>), and co-session stats — used to build personal annual recaps in your cabinet.',
     'legal.p3_h': '3. Data processing summary',
     'legal.p3_c1': 'Data category',
     'legal.p3_c2': 'Purpose',
@@ -140,6 +141,9 @@
     'legal.p3_r5_1': 'Room & DM messages',
     'legal.p3_r5_2': 'Chat history and report moderation',
     'legal.p3_r5_3': 'Up to 7 days (or until report closes)',
+    'legal.p3_r6_1': 'Activity counters (no text)',
+    'legal.p3_r6_2': 'Personal annual recap in cabinet',
+    'legal.p3_r6_3': 'Yearly aggregates (until deletion)',
     'legal.p4_h': '4. Sharing with third parties',
     'legal.p4_p_html': 'User data and hashes are never sold, rented, or shared with ad networks or data brokers. Google sign-in only requests basic scopes (<code>openid</code>, <code>email</code>, <code>profile</code>) to identify your cabinet.',
     'legal.p5_h': '5. Your rights and data control',
@@ -257,6 +261,7 @@
     if (mobLangBtn) {
       mobLangBtn.textContent = t('Language: English', 'Язык: Русский');
     }
+    document.documentElement.classList.remove('co-i18n-lock');
   }
 
   function setLang(lang) {

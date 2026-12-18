@@ -23,6 +23,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/favicon.ico", get(admin_routes::favicon_ico))
         .route("/logo.svg", get(admin_routes::logo_svg))
         .route("/apple-touch-icon.png", get(admin_routes::apple_touch_icon))
+        .route("/roblox-icon.png", get(admin_routes::roblox_rpc_icon))
         .route("/scene-voxel.svg", get(admin_routes::scene_voxel_svg))
         .route("/", get(admin_routes::home_page))
         .route("/web-common.css", get(admin_routes::web_common_css))
