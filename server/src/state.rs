@@ -48,6 +48,16 @@ pub enum AdminLiveEvent {
     AnnouncementRemoved {
         announcement_id: String,
     },
+    RoomTyping {
+        scoped_key: String,
+        user_id: String,
+        username: String,
+        display_name: String,
+        custom_nick: Option<String>,
+        external_username: Option<String>,
+        from_web: bool,
+        is_typing: bool,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -57,10 +67,21 @@ pub struct LiveRoomSnapshot {
     pub room_id: String,
     pub online_count: u32,
     pub member_ids: Vec<String>,
+    pub in_game_member_ids: HashSet<String>,
+    pub web_only_member_ids: HashSet<String>,
     pub last_message_at: Option<i64>,
     pub last_preview: Option<String>,
     pub recent_count: usize,
     pub hidden_on_site: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebRoomDelta {
+    pub scoped_key: String,
+    pub room_id: String,
+    pub online_count: u32,
+    pub joined_user_ids: Vec<String>,
+    pub left_user_ids: Vec<String>,
 }
 
 pub enum LogCmd {
@@ -606,6 +627,8 @@ struct RoomChannel {
     recent: VecDeque<ChatMessage>,
     /// Active WS connections in this room (`conn_id -> user_id`) for live online count.
     members: HashMap<u64, String>,
+    /// Active authenticated website viewers/participants (`web_account_id -> (user_id, expires_at_ms)`).
+    web_members: HashMap<String, (String, i64)>,
     /// Whether an authorized user explicitly hid this live room from the public website.
     /// Remains true until toggled back off or until every client leaves the room.
     hidden_on_site: bool,
@@ -613,14 +636,47 @@ struct RoomChannel {
 }
 
 impl RoomChannel {
-    fn unique_user_count(&self) -> u32 {
-        let unique: HashSet<&str> = self.members.values().map(String::as_str).collect();
+    fn unique_user_count(&self, now_ms: i64) -> u32 {
+        let mut unique: HashSet<&str> = self.members.values().map(String::as_str).collect();
+        for (uid, exp) in self.web_members.values() {
+            if *exp > now_ms {
+                unique.insert(uid.as_str());
+            }
+        }
         unique.len() as u32
     }
 
-    fn unique_user_ids(&self) -> Vec<String> {
-        let unique: HashSet<&str> = self.members.values().map(String::as_str).collect();
+    fn unique_user_ids(&self, now_ms: i64) -> Vec<String> {
+        let mut unique: HashSet<&str> = self.members.values().map(String::as_str).collect();
+        for (uid, exp) in self.web_members.values() {
+            if *exp > now_ms {
+                unique.insert(uid.as_str());
+            }
+        }
         unique.into_iter().map(str::to_string).collect()
+    }
+
+    fn web_only_user_ids(&self, now_ms: i64) -> HashSet<String> {
+        let in_game: HashSet<&str> = self.members.values().map(String::as_str).collect();
+        self.web_members
+            .values()
+            .filter(|(uid, exp)| *exp > now_ms && !in_game.contains(uid.as_str()))
+            .map(|(uid, _)| uid.clone())
+            .collect()
+    }
+
+    fn has_in_game_user(&self, user_id: &str) -> bool {
+        self.members.values().any(|uid| uid == user_id)
+    }
+
+    fn has_active_web_user(&self, user_id: &str, now_ms: i64) -> bool {
+        self.web_members
+            .values()
+            .any(|(uid, exp)| *exp > now_ms && uid == user_id)
+    }
+
+    fn has_user(&self, user_id: &str, now_ms: i64) -> bool {
+        self.has_in_game_user(user_id) || self.has_active_web_user(user_id, now_ms)
     }
 
     fn is_hidden_on_site(&self) -> bool {
@@ -917,10 +973,14 @@ impl RoomHub {
     }
 
     pub async fn list_active_rooms(&self) -> Vec<LiveRoomSnapshot> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let rooms = self.rooms.read().await;
         let mut out = Vec::with_capacity(rooms.len());
         for (scoped_key, ch) in rooms.iter() {
-            let online_count = ch.unique_user_count();
+            if ch.members.is_empty() {
+                continue;
+            }
+            let online_count = ch.unique_user_count(now_ms);
             if online_count == 0 {
                 continue;
             }
@@ -935,7 +995,9 @@ impl RoomHub {
                 version_tag,
                 room_id,
                 online_count,
-                member_ids: ch.unique_user_ids(),
+                member_ids: ch.unique_user_ids(now_ms),
+                in_game_member_ids: ch.members.values().cloned().collect(),
+                web_only_member_ids: ch.web_only_user_ids(now_ms),
                 last_message_at: last_msg.map(|m| m.created_at),
                 last_preview: last_msg.map(|m| format!("{}: {}", m.author.display_name, m.text)),
                 recent_count: ch.recent.len(),
@@ -1026,9 +1088,12 @@ impl RoomHub {
         Vec<ChatMessage>,
         u32,
         Vec<String>,
+        HashSet<String>,
+        bool,
         bool,
         bool,
     ) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut guard = self.rooms.write().await;
         let ch = guard.entry(room_id.to_string()).or_insert_with(|| {
             let mut recent = VecDeque::with_capacity(ROOM_RING_BUFFER_CAPACITY);
@@ -1040,26 +1105,36 @@ impl RoomHub {
                 tx: broadcast::channel(256).0,
                 recent,
                 members: HashMap::new(),
+                web_members: HashMap::new(),
                 hidden_on_site: false,
                 msg_counter: 0,
             }
         });
-        let already_present = ch.members.values().any(|uid| uid == user_id);
+        let was_present_any = ch.has_user(user_id, now_ms);
+        let was_in_game = ch.has_in_game_user(user_id);
         ch.members.insert(conn_id, user_id.to_string());
-        let count = ch.unique_user_count();
-        let user_ids = ch.unique_user_ids();
+        let count = ch.unique_user_count(now_ms);
+        let user_ids = ch.unique_user_ids(now_ms);
+        let web_only_ids = ch.web_only_user_ids(now_ms);
         let visible_on_site = !ch.is_hidden_on_site();
         (
             ch.tx.subscribe(),
             ch.recent.iter().cloned().collect(),
             count,
             user_ids,
-            !already_present,
+            web_only_ids,
+            !was_present_any,
+            was_present_any && !was_in_game,
             visible_on_site,
         )
     }
 
-    pub async fn unsubscribe(&self, room_id: &str, conn_id: u64) -> Option<(u32, Option<String>)> {
+    pub async fn unsubscribe(
+        &self,
+        room_id: &str,
+        conn_id: u64,
+    ) -> Option<(u32, Option<String>, Option<String>)> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut guard = self.rooms.write().await;
         if let Some(ch) = guard.get_mut(room_id) {
             let removed_uid = ch.members.remove(&conn_id);
@@ -1067,10 +1142,182 @@ impl RoomHub {
                 guard.remove(room_id);
                 return None;
             }
-            let left_uid = removed_uid.filter(|uid| !ch.members.values().any(|other| other == uid));
-            return Some((ch.unique_user_count(), left_uid));
+            let still_in_game = removed_uid
+                .as_deref()
+                .map(|uid| ch.has_in_game_user(uid))
+                .unwrap_or(false);
+            let left_uid = removed_uid.as_ref().and_then(|uid| {
+                if !still_in_game && !ch.has_active_web_user(uid, now_ms) {
+                    Some(uid.clone())
+                } else {
+                    None
+                }
+            });
+            let transitioned_to_web_uid = removed_uid.and_then(|uid| {
+                if !still_in_game && ch.has_active_web_user(&uid, now_ms) {
+                    Some(uid)
+                } else {
+                    None
+                }
+            });
+            return Some((
+                ch.unique_user_count(now_ms),
+                left_uid,
+                transitioned_to_web_uid,
+            ));
         }
         None
+    }
+
+    pub async fn set_web_room_presence(
+        &self,
+        target_scoped_key: &str,
+        account_id: &str,
+        user_id: Option<&str>,
+        active: bool,
+        allow_hidden: bool,
+        ttl_ms: i64,
+    ) -> Vec<WebRoomDelta> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut guard = self.rooms.write().await;
+        let mut deltas = Vec::new();
+
+        for (scoped_key, ch) in guard.iter_mut() {
+            let raw_room = scoped_key
+                .split_once('|')
+                .map(|(_, r)| r)
+                .unwrap_or(scoped_key.as_str())
+                .to_string();
+
+            if active && scoped_key == target_scoped_key {
+                if ch.members.is_empty() || (ch.hidden_on_site && !allow_hidden) {
+                    continue;
+                }
+                let Some(uid) = user_id else {
+                    continue;
+                };
+                let mut joined_user_ids = Vec::new();
+                let mut left_user_ids = Vec::new();
+
+                let prev_entry = ch.web_members.get(account_id).cloned();
+                let prev_valid_uid = prev_entry.and_then(|(old_uid, exp)| {
+                    if exp > now_ms {
+                        Some(old_uid)
+                    } else {
+                        None
+                    }
+                });
+
+                let switched_profile = prev_valid_uid
+                    .as_deref()
+                    .map(|old| old != uid)
+                    .unwrap_or(false);
+                if switched_profile {
+                    if let Some(old_uid) = prev_valid_uid.as_ref() {
+                        ch.web_members.remove(account_id);
+                        if !ch.has_user(old_uid, now_ms) {
+                            left_user_ids.push(old_uid.clone());
+                        }
+                    }
+                }
+
+                let was_present_before = ch.has_user(uid, now_ms);
+                ch.web_members
+                    .insert(account_id.to_string(), (uid.to_string(), now_ms + ttl_ms));
+                if !was_present_before {
+                    joined_user_ids.push(uid.to_string());
+                }
+
+                if !joined_user_ids.is_empty() || !left_user_ids.is_empty() {
+                    deltas.push(WebRoomDelta {
+                        scoped_key: scoped_key.clone(),
+                        room_id: raw_room,
+                        online_count: ch.unique_user_count(now_ms),
+                        joined_user_ids,
+                        left_user_ids,
+                    });
+                }
+            } else if (!active && scoped_key == target_scoped_key) || (active && scoped_key != target_scoped_key) {
+                if let Some((old_uid, exp)) = ch.web_members.remove(account_id) {
+                    if exp > now_ms && !ch.has_user(&old_uid, now_ms) {
+                        deltas.push(WebRoomDelta {
+                            scoped_key: scoped_key.clone(),
+                            room_id: raw_room,
+                            online_count: ch.unique_user_count(now_ms),
+                            joined_user_ids: Vec::new(),
+                            left_user_ids: vec![old_uid],
+                        });
+                    }
+                }
+            }
+        }
+        deltas
+    }
+
+    pub async fn clear_web_room_presence_for_account(&self, account_id: &str) -> Vec<WebRoomDelta> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut guard = self.rooms.write().await;
+        let mut deltas = Vec::new();
+        for (scoped_key, ch) in guard.iter_mut() {
+            if let Some((old_uid, exp)) = ch.web_members.remove(account_id) {
+                if exp > now_ms && !ch.has_user(&old_uid, now_ms) {
+                    let raw_room = scoped_key
+                        .split_once('|')
+                        .map(|(_, r)| r)
+                        .unwrap_or(scoped_key.as_str())
+                        .to_string();
+                    deltas.push(WebRoomDelta {
+                        scoped_key: scoped_key.clone(),
+                        room_id: raw_room,
+                        online_count: ch.unique_user_count(now_ms),
+                        joined_user_ids: Vec::new(),
+                        left_user_ids: vec![old_uid],
+                    });
+                }
+            }
+        }
+        deltas
+    }
+
+    pub async fn prune_expired_web_rooms(&self) -> Vec<WebRoomDelta> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut guard = self.rooms.write().await;
+        let mut deltas = Vec::new();
+        for (scoped_key, ch) in guard.iter_mut() {
+            let mut expired_uids = Vec::new();
+            ch.web_members.retain(|_, (uid, exp)| {
+                if *exp > now_ms {
+                    true
+                } else {
+                    expired_uids.push(uid.clone());
+                    false
+                }
+            });
+            if expired_uids.is_empty() {
+                continue;
+            }
+            let mut left_user_ids = Vec::new();
+            for uid in expired_uids {
+                if !ch.has_user(&uid, now_ms) && !left_user_ids.contains(&uid) {
+                    left_user_ids.push(uid);
+                }
+            }
+            if !left_user_ids.is_empty() {
+                let raw_room = scoped_key
+                    .split_once('|')
+                    .map(|(_, r)| r)
+                    .unwrap_or(scoped_key.as_str())
+                    .to_string();
+                deltas.push(WebRoomDelta {
+                    scoped_key: scoped_key.clone(),
+                    room_id: raw_room,
+                    online_count: ch.unique_user_count(now_ms),
+                    joined_user_ids: Vec::new(),
+                    left_user_ids,
+                });
+            }
+        }
+        deltas
     }
 
     pub async fn set_room_site_visibility(&self, room_id: &str, visible: bool) -> bool {
@@ -1081,6 +1328,98 @@ impl RoomHub {
         } else {
             false
         }
+    }
+
+    pub async fn is_any_user_in_game_room(&self, scoped_key: &str, user_ids: &[String]) -> bool {
+        if user_ids.is_empty() {
+            return false;
+        }
+        let guard = self.rooms.read().await;
+        let Some(ch) = guard.get(scoped_key) else {
+            return false;
+        };
+        ch.members
+            .values()
+            .any(|m| user_ids.iter().any(|u| u == m))
+    }
+
+    pub async fn list_web_member_accounts_in_room(&self, scoped_key: &str) -> Vec<String> {
+        let guard = self.rooms.read().await;
+        guard
+            .get(scoped_key)
+            .map(|ch| ch.web_members.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub async fn evict_web_accounts_in_room(
+        &self,
+        scoped_key: &str,
+        account_ids: &[String],
+    ) -> Vec<WebRoomDelta> {
+        if account_ids.is_empty() {
+            return Vec::new();
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut guard = self.rooms.write().await;
+        let Some(ch) = guard.get_mut(scoped_key) else {
+            return Vec::new();
+        };
+        let mut left_user_ids = Vec::new();
+        for acc_id in account_ids {
+            if let Some((uid, exp)) = ch.web_members.remove(acc_id) {
+                if exp > now_ms && !ch.has_user(&uid, now_ms) && !left_user_ids.contains(&uid) {
+                    left_user_ids.push(uid);
+                }
+            }
+        }
+        if left_user_ids.is_empty() {
+            return Vec::new();
+        }
+        let raw_room = scoped_key
+            .split_once('|')
+            .map(|(_, r)| r)
+            .unwrap_or(scoped_key)
+            .to_string();
+        vec![WebRoomDelta {
+            scoped_key: scoped_key.to_string(),
+            room_id: raw_room,
+            online_count: ch.unique_user_count(now_ms),
+            joined_user_ids: Vec::new(),
+            left_user_ids,
+        }]
+    }
+
+    pub async fn evict_web_members_in_room(&self, scoped_key: &str) -> Vec<WebRoomDelta> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut guard = self.rooms.write().await;
+        let Some(ch) = guard.get_mut(scoped_key) else {
+            return Vec::new();
+        };
+        if ch.web_members.is_empty() {
+            return Vec::new();
+        }
+        let drained: Vec<_> = ch.web_members.drain().collect();
+        let mut left_user_ids = Vec::new();
+        for (_, (uid, exp)) in drained {
+            if exp > now_ms && !ch.has_in_game_user(&uid) && !left_user_ids.contains(&uid) {
+                left_user_ids.push(uid);
+            }
+        }
+        if left_user_ids.is_empty() {
+            return Vec::new();
+        }
+        let raw_room = scoped_key
+            .split_once('|')
+            .map(|(_, r)| r)
+            .unwrap_or(scoped_key)
+            .to_string();
+        vec![WebRoomDelta {
+            scoped_key: scoped_key.to_string(),
+            room_id: raw_room,
+            online_count: ch.unique_user_count(now_ms),
+            joined_user_ids: Vec::new(),
+            left_user_ids,
+        }]
     }
 
     pub async fn is_room_hidden_on_site(&self, room_id: &str) -> bool {

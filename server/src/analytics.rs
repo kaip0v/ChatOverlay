@@ -886,6 +886,7 @@ mod tests {
                 custom_suffix_color: None,
                 web_linked: false,
                 can_hide_server: false,
+                from_web: false,
             },
             text: "hello".to_string(),
             kind,

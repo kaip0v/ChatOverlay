@@ -6,9 +6,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::EnvFilter;
 
-const MAX_RAM_LOG_LINES: usize = 200;
+const MAX_RAM_LOG_LINES: usize = 1200;
+
+type DiagnosticProvider = Arc<dyn Fn() -> String + Send + Sync>;
 
 static RAM_LOG_LINES: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static DIAGNOSTIC_PROVIDER: OnceLock<Mutex<Option<DiagnosticProvider>>> = OnceLock::new();
+
+pub fn register_diagnostic_provider(provider: DiagnosticProvider) {
+    let slot = DIAGNOSTIC_PROVIDER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(provider);
+    }
+}
 
 fn ram_buffer() -> &'static Mutex<VecDeque<String>> {
     RAM_LOG_LINES.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RAM_LOG_LINES)))
@@ -38,7 +48,7 @@ pub fn log_file_path() -> PathBuf {
 /// so no stray log files are created next to `ChatOverlay.exe` during normal use.
 pub fn export_log_for_viewing() -> PathBuf {
     let path = log_file_path();
-    let content = if let Ok(buf) = ram_buffer().lock() {
+    let mut content = if let Ok(buf) = ram_buffer().lock() {
         let mut s = String::new();
         for line in buf.iter() {
             s.push_str(line);
@@ -50,6 +60,24 @@ pub fn export_log_for_viewing() -> PathBuf {
     } else {
         String::new()
     };
+    if let Some(slot) = DIAGNOSTIC_PROVIDER.get() {
+        if let Ok(guard) = slot.lock() {
+            if let Some(ref provider) = *guard {
+                if let Ok(diag) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider())) {
+                    if !diag.trim().is_empty() {
+                        if !content.is_empty() && !content.ends_with('\n') {
+                            content.push('\n');
+                        }
+                        content.push_str("\n=== On-Demand Diagnostic Snapshot ===\n");
+                        content.push_str(&diag);
+                        if !content.ends_with('\n') {
+                            content.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+    }
     let _ = std::fs::write(&path, content);
     path
 }

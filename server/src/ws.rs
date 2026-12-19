@@ -5,12 +5,14 @@ use crate::auth::{
 use crate::db::{
     authorize_room_access, check_global_ban, create_report, fetch_public_user_summaries,
     fetch_user_summary, fetch_user_summary_with_admin, insert_player_diagnostic,
-    load_recent_room_messages, record_telemetry_and_check_anomalies, resolve_dm_target_user,
-    sanitize_unverified_display_name, set_user_active_badge, set_user_hide_verification,
-    snapshot_report_context_from_db, touch_user_last_seen, update_auto_display_name,
-    PlayerDiagnosticInput, TelemetryInput,
+    list_user_ids_for_web_account, load_recent_room_messages, record_telemetry_and_check_anomalies,
+    resolve_dm_target_user, sanitize_unverified_display_name, set_user_active_badge,
+    set_user_hide_verification, snapshot_report_context_from_db, touch_user_last_seen,
+    update_auto_display_name, PlayerDiagnosticInput, TelemetryInput,
 };
-use crate::state::{scoped_room_key, AdminLiveEvent, AppState, ROOM_RING_BUFFER_CAPACITY};
+use crate::state::{
+    scoped_room_key, AdminLiveEvent, AppState, WebRoomDelta, ROOM_RING_BUFFER_CAPACITY,
+};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -570,7 +572,16 @@ async fn handle_socket(
                     } else {
                         Vec::new()
                     };
-                    let (mut rx, recent, count, member_ids, just_joined, visible_on_site) = state
+                    let (
+                        mut rx,
+                        recent,
+                        count,
+                        member_ids,
+                        web_only_ids,
+                        just_joined,
+                        became_in_game,
+                        visible_on_site,
+                    ) = state
                         .hub
                         .subscribe(&hub_key, id.conn_id, &id.user_id, initial_history)
                         .await;
@@ -592,7 +603,17 @@ async fn handle_socket(
                         }
                     });
                     room_tasks.insert(room_id.clone(), (hub_key.clone(), handle));
-                    (recent, Some((count, member_ids, just_joined, visible_on_site)))
+                    (
+                        recent,
+                        Some((
+                            count,
+                            member_ids,
+                            web_only_ids,
+                            just_joined,
+                            became_in_game,
+                            visible_on_site,
+                        )),
+                    )
                 } else {
                     (Vec::new(), None)
                 };
@@ -614,7 +635,15 @@ async fn handle_socket(
                 )
                 .await;
 
-                if let Some((count, member_ids, just_joined, visible_on_site)) = online_info {
+                if let Some((
+                    count,
+                    member_ids,
+                    web_only_ids,
+                    just_joined,
+                    became_in_game,
+                    visible_on_site,
+                )) = online_info
+                {
                     let _ = send_packet(
                         &out_tx,
                         &ServerPacket::RoomVisibilityState {
@@ -631,7 +660,7 @@ async fn handle_socket(
                         },
                     )
                     .await;
-                    if let Ok(members) = fetch_public_user_summaries(
+                    if let Ok(mut members) = fetch_public_user_summaries(
                         &state.pool,
                         &state.config,
                         &member_ids,
@@ -639,6 +668,9 @@ async fn handle_socket(
                     )
                     .await
                     {
+                        for m in &mut members {
+                            m.from_web = web_only_ids.contains(&m.id);
+                        }
                         let _ = send_packet(
                             &out_tx,
                             &ServerPacket::RoomMembersInfo {
@@ -656,12 +688,14 @@ async fn handle_socket(
                         let _ = out_tx.send(Arc::clone(&arc)).await;
                         state.hub.broadcast_bytes(&hub_key, arc).await;
                     }
-                    if just_joined {
-                        if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberJoined {
-                            room_id: room_id.clone(),
-                            user_id: id.user_id.clone(),
-                        }) {
-                            state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                    if just_joined || became_in_game {
+                        if just_joined {
+                            if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberJoined {
+                                room_id: room_id.clone(),
+                                user_id: id.user_id.clone(),
+                            }) {
+                                state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                            }
                         }
                         if let Ok(Some(mut joined_user)) = fetch_user_summary(
                             &state.pool,
@@ -673,6 +707,7 @@ async fn handle_socket(
                         {
                             joined_user.badges.clear();
                             joined_user.can_hide_server = false;
+                            joined_user.from_web = false;
                             if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberJoinedInfo {
                                 room_id: room_id.clone(),
                                 user: joined_user,
@@ -709,31 +744,7 @@ async fn handle_socket(
                 if let Some((hub_key, handle)) = room_tasks.remove(&room_id) {
                     handle.abort();
                     if let Some(conn_id) = identity.as_ref().map(|i| i.conn_id) {
-                        if let Some((count, left_uid)) = state.hub.unsubscribe(&hub_key, conn_id).await {
-                            if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
-                                room_id: room_id.clone(),
-                                count,
-                            }) {
-                                state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
-                            }
-                            if let Some(uid) = left_uid {
-                                if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberLeft {
-                                    room_id: room_id.clone(),
-                                    user_id: uid.clone(),
-                                }) {
-                                    state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
-                                }
-                                if room_id.starts_with("inst:") {
-                                    state.emit_admin_event(AdminLiveEvent::PresenceChanged {
-                                        user_id: uid,
-                                        is_online: true,
-                                    });
-                                }
-                            }
-                        } else {
-                            state.clear_room_announcements(&hub_key).await;
-                        }
-                        state.emit_admin_event(AdminLiveEvent::RoomsChanged);
+                        handle_ws_room_unsubscribe(&state, &hub_key, &room_id, conn_id, true).await;
                     } else {
                         state.hub.cleanup_empty(&hub_key).await;
                     }
@@ -771,6 +782,9 @@ async fn handle_socket(
                 }
                 let hub_key = scoped_room_key(&id.version_tag, &room_id);
                 if state.hub.set_room_site_visibility(&hub_key, visible_on_site).await {
+                    if !visible_on_site {
+                        evict_unauthorized_web_members_in_hidden_room(&state, &hub_key).await;
+                    }
                     if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomVisibilityState {
                         room_id,
                         visible_on_site,
@@ -1019,15 +1033,30 @@ async fn handle_socket(
                 if let Some(user) = cached_user {
                     let hub_key = scoped_room_key(&id.version_tag, &room_id);
                     if let Ok(bytes) = encode_server_packet(&ServerPacket::TypingState {
-                        room_id,
-                        user_id: user.id,
-                        username: user.username,
-                        display_name: user.display_name,
-                        custom_nick: user.custom_nick,
-                        external_username: user.external_username,
+                        room_id: room_id.clone(),
+                        user_id: user.id.clone(),
+                        username: user.username.clone(),
+                        display_name: user.display_name.clone(),
+                        custom_nick: user.custom_nick.clone(),
+                        external_username: user.external_username.clone(),
                         is_typing,
+                        from_web: false,
                     }) {
                         state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
+                    }
+                    if (room_id.starts_with("inst:") || room_id.starts_with("world:"))
+                        && !state.hub.is_room_hidden_on_site(&hub_key).await
+                    {
+                        state.emit_admin_event(AdminLiveEvent::RoomTyping {
+                            scoped_key: hub_key,
+                            user_id: user.id,
+                            username: user.username,
+                            display_name: user.display_name,
+                            custom_nick: user.custom_nick,
+                            external_username: user.external_username,
+                            from_web: false,
+                            is_typing,
+                        });
                     }
                 }
             }
@@ -1090,24 +1119,7 @@ async fn handle_socket(
     for (room_id, (hub_key, handle)) in room_tasks {
         handle.abort();
         if let Some(conn_id) = conn_id_opt {
-            if let Some((count, left_uid)) = state.hub.unsubscribe(&hub_key, conn_id).await {
-                if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
-                    room_id: room_id.clone(),
-                    count,
-                }) {
-                    state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
-                }
-                if let Some(uid) = left_uid {
-                    if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberLeft {
-                        room_id,
-                        user_id: uid,
-                    }) {
-                        state.hub.broadcast_bytes(&hub_key, Arc::new(bytes)).await;
-                    }
-                }
-            } else {
-                state.clear_room_announcements(&hub_key).await;
-            }
+            handle_ws_room_unsubscribe(&state, &hub_key, &room_id, conn_id, false).await;
         } else {
             state.hub.cleanup_empty(&hub_key).await;
         }
@@ -1117,6 +1129,126 @@ async fn handle_socket(
     }
     drop(out_tx);
     let _ = writer_task.await;
+}
+
+async fn handle_ws_room_unsubscribe(
+    state: &AppState,
+    hub_key: &str,
+    room_id: &str,
+    conn_id: u64,
+    emit_rooms_changed: bool,
+) {
+    if let Some((count, left_uid, transitioned_to_web_uid)) =
+        state.hub.unsubscribe(hub_key, conn_id).await
+    {
+        if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
+            room_id: room_id.to_string(),
+            count,
+        }) {
+            state.hub.broadcast_bytes(hub_key, Arc::new(bytes)).await;
+        }
+        if let Some(uid) = left_uid {
+            if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberLeft {
+                room_id: room_id.to_string(),
+                user_id: uid.clone(),
+            }) {
+                state.hub.broadcast_bytes(hub_key, Arc::new(bytes)).await;
+            }
+            if room_id.starts_with("inst:") && emit_rooms_changed {
+                state.emit_admin_event(AdminLiveEvent::PresenceChanged {
+                    user_id: uid,
+                    is_online: true,
+                });
+            }
+        } else if let Some(uid) = transitioned_to_web_uid {
+            if let Ok(Some(mut web_user)) =
+                fetch_user_summary(&state.pool, &state.config, &uid, Some(room_id)).await
+            {
+                web_user.badges.clear();
+                web_user.can_hide_server = false;
+                web_user.from_web = true;
+                if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberJoinedInfo {
+                    room_id: room_id.to_string(),
+                    user: web_user,
+                }) {
+                    state.hub.broadcast_bytes(hub_key, Arc::new(bytes)).await;
+                }
+            }
+        }
+        evict_unauthorized_web_members_in_hidden_room(state, hub_key).await;
+    } else {
+        state.clear_room_announcements(hub_key).await;
+    }
+    if emit_rooms_changed {
+        state.emit_admin_event(AdminLiveEvent::RoomsChanged);
+    }
+}
+
+pub async fn evict_unauthorized_web_members_in_hidden_room(state: &AppState, hub_key: &str) {
+    if !state.hub.is_room_hidden_on_site(hub_key).await {
+        return;
+    }
+    let accounts = state.hub.list_web_member_accounts_in_room(hub_key).await;
+    if accounts.is_empty() {
+        return;
+    }
+    let mut to_evict = Vec::new();
+    for acc_id in accounts {
+        let uids = list_user_ids_for_web_account(&state.pool, &acc_id)
+            .await
+            .unwrap_or_default();
+        if !state.hub.is_any_user_in_game_room(hub_key, &uids).await {
+            to_evict.push(acc_id);
+        }
+    }
+    if !to_evict.is_empty() {
+        let deltas = state.hub.evict_web_accounts_in_room(hub_key, &to_evict).await;
+        apply_web_room_deltas(state, deltas).await;
+    }
+}
+
+pub async fn apply_web_room_deltas(state: &AppState, deltas: Vec<WebRoomDelta>) {
+    if deltas.is_empty() {
+        return;
+    }
+    for d in deltas {
+        if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomOnlineCount {
+            room_id: d.room_id.clone(),
+            count: d.online_count,
+        }) {
+            state.hub.broadcast_bytes(&d.scoped_key, Arc::new(bytes)).await;
+        }
+        for uid in d.left_user_ids {
+            if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberLeft {
+                room_id: d.room_id.clone(),
+                user_id: uid,
+            }) {
+                state.hub.broadcast_bytes(&d.scoped_key, Arc::new(bytes)).await;
+            }
+        }
+        for uid in d.joined_user_ids {
+            if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberJoined {
+                room_id: d.room_id.clone(),
+                user_id: uid.clone(),
+            }) {
+                state.hub.broadcast_bytes(&d.scoped_key, Arc::new(bytes)).await;
+            }
+            if let Ok(Some(mut joined_user)) =
+                fetch_user_summary(&state.pool, &state.config, &uid, Some(&d.room_id)).await
+            {
+                joined_user.badges.clear();
+                joined_user.can_hide_server = false;
+                joined_user.from_web = true;
+                if let Ok(bytes) = encode_server_packet(&ServerPacket::RoomMemberJoinedInfo {
+                    room_id: d.room_id.clone(),
+                    user: joined_user,
+                }) {
+                    state.hub.broadcast_bytes(&d.scoped_key, Arc::new(bytes)).await;
+                }
+            }
+        }
+    }
+    state.emit_admin_event(AdminLiveEvent::RoomsChanged);
 }
 
 async fn send_packet(tx: &mpsc::Sender<Arc<Vec<u8>>>, packet: &ServerPacket) -> Result<(), ()> {

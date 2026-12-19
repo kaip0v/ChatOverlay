@@ -375,9 +375,18 @@ input, select, textarea {
   animation: webNickShimmer 3s linear infinite;
 }
 
+.msg-nick-shimmer-full {
+  animation: webNickShimmerFull 3s linear infinite;
+}
+
 @keyframes webNickShimmer {
   0% { background-position: 0% 50%; }
   100% { background-position: 220% 50%; }
+}
+
+@keyframes webNickShimmerFull {
+  0% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
 }
 
 .live-pill,

@@ -800,38 +800,20 @@ mod platform {
     fn snapshot_roblox_watch_sig(
         logs_dir: Option<&std::path::Path>,
         app_storage_path: Option<&std::path::Path>,
-    ) -> (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>) {
+    ) -> (
+        Option<std::path::PathBuf>,
+        Option<std::time::SystemTime>,
+        u64,
+        Option<std::time::SystemTime>,
+    ) {
         let app_mtime = app_storage_path
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
-        let mut best_log: Option<(std::time::SystemTime, u64)> = None;
-        if let Some(dir) = logs_dir {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("log") {
-                        continue;
-                    }
-                    if path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.contains("CrashHandler"))
-                    {
-                        continue;
-                    }
-                    if let Ok(meta) = entry.metadata() {
-                        if let Ok(mt) = meta.modified() {
-                            if best_log.map(|(bt, _)| mt > bt).unwrap_or(true) {
-                                best_log = Some((mt, meta.len()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let best_log = logs_dir.and_then(crate::game_adapter::latest_player_log_info);
         (
-            best_log.map(|(t, _)| t),
-            best_log.map(|(_, l)| l).unwrap_or(0),
+            best_log.as_ref().map(|(p, _, _)| p.clone()),
+            best_log.as_ref().map(|(_, t, _)| *t),
+            best_log.map(|(_, _, l)| l).unwrap_or(0),
             app_mtime,
         )
     }
@@ -1211,6 +1193,42 @@ mod platform {
         }
         None
     }
+
+    pub fn list_roblox_processes() -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return out;
+            };
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                    let low = name.to_ascii_lowercase();
+                    if low.contains("roblox")
+                        || low.contains("bloxstrap")
+                        || low.contains("fishstrap")
+                        || low.contains("windows10universal")
+                    {
+                        out.push((entry.th32ProcessID, name));
+                    }
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        out
+    }
 }
 
 #[cfg(not(windows))]
@@ -1278,6 +1296,10 @@ mod platform {
             false
         }
     }
+
+    pub fn list_roblox_processes() -> Vec<(u32, String)> {
+        Vec::new()
+    }
 }
 
-pub use platform::{OverlayWin32, TargetWindowState};
+pub use platform::{list_roblox_processes, OverlayWin32, TargetWindowState};

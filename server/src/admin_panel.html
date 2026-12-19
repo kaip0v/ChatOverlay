@@ -529,10 +529,7 @@
           <div class="nick-preview-wrap compact-preview">
             <span class="muted">Чат:</span>
             <span id="modalChatPreview" class="chat-preview-line">
-              <span id="modalPreviewPrefix"></span>
-              <span id="modalNickPreview" class="nick-preview">Player</span>
-              <span id="modalPreviewSuffix"></span>
-              <span class="preview-colon">:</span>
+              <span class="nick-preview">Player</span><span class="preview-colon">:</span>
             </span>
           </div>
 
@@ -554,6 +551,10 @@
               </div>
               <input id="modalColorHex" placeholder="#64B5F6 или grad:..." />
             </div>
+            <label id="modalFullSpanWrap" class="sync-tags-check hidden">
+              <input id="modalFullSpanGrad" type="checkbox" />
+              <span>Растянуть по всему нику (без волн; с префиксом и суффиксом — единый переход)</span>
+            </label>
           </div>
 
           <div class="compact-block">

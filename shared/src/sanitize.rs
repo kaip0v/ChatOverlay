@@ -301,25 +301,35 @@ pub fn parse_hex_rgb(raw: &str) -> Option<[u8; 3]> {
 pub enum NickColorSpec {
     Solid([u8; 3]),
     Gradient(Vec<[u8; 3]>),
+    GradientFull(Vec<[u8; 3]>),
     Shimmer(Vec<[u8; 3]>),
+    ShimmerFull(Vec<[u8; 3]>),
+}
+
+impl NickColorSpec {
+    pub fn is_shimmer(&self) -> bool {
+        matches!(self, Self::Shimmer(_) | Self::ShimmerFull(_))
+    }
+
+    pub fn is_full_span(&self) -> bool {
+        matches!(self, Self::GradientFull(_) | Self::ShimmerFull(_))
+    }
 }
 
 /// Validates a custom nick color string:
 /// - `#RRGGBB` (solid color)
-/// - `grad:#RRGGBB,#RRGGBB[,#RRGGBB[,#RRGGBB]]` (static gradient, 2..=4 stops)
-/// - `shimmer:#RRGGBB,#RRGGBB[,#RRGGBB[,#RRGGBB]]` (animated shimmering gradient, 2..=4 stops)
+/// - `grad:#RRGGBB,#RRGGBB[,...]` / `grad-full:#RRGGBB,...` (static gradient, 2..=4 stops)
+/// - `shimmer:#RRGGBB,#RRGGBB[,...]` / `shimmer-full:#RRGGBB,...` (animated shimmering gradient, 2..=4 stops)
 pub fn validate_nick_color(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("grad:") {
-        let stops = parse_stop_list(rest)?;
-        return Some(format!("grad:{}", stops.join(",")));
-    }
-    if let Some(rest) = trimmed.strip_prefix("shimmer:") {
-        let stops = parse_stop_list(rest)?;
-        return Some(format!("shimmer:{}", stops.join(",")));
+    for prefix in ["grad-full:", "grad:", "shimmer-full:", "shimmer:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let stops = parse_stop_list(rest)?;
+            return Some(format!("{prefix}{}", stops.join(",")));
+        }
     }
     validate_hex_color(trimmed)
 }
@@ -341,15 +351,18 @@ fn parse_stop_list(raw: &str) -> Option<Vec<String>> {
 
 pub fn parse_nick_color(raw: &str) -> Option<NickColorSpec> {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("grad:") {
-        let stops: Option<Vec<[u8; 3]>> = rest.split(',').map(parse_hex_rgb).collect();
-        let stops = stops.filter(|v| (2..=4).contains(&v.len()))?;
-        return Some(NickColorSpec::Gradient(stops));
-    }
-    if let Some(rest) = trimmed.strip_prefix("shimmer:") {
-        let stops: Option<Vec<[u8; 3]>> = rest.split(',').map(parse_hex_rgb).collect();
-        let stops = stops.filter(|v| (2..=4).contains(&v.len()))?;
-        return Some(NickColorSpec::Shimmer(stops));
+    let specs: [(&str, fn(Vec<[u8; 3]>) -> NickColorSpec); 4] = [
+        ("grad-full:", NickColorSpec::GradientFull),
+        ("grad:", NickColorSpec::Gradient),
+        ("shimmer-full:", NickColorSpec::ShimmerFull),
+        ("shimmer:", NickColorSpec::Shimmer),
+    ];
+    for (prefix, ctor) in specs {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let stops: Option<Vec<[u8; 3]>> = rest.split(',').map(parse_hex_rgb).collect();
+            let stops = stops.filter(|v| (2..=4).contains(&v.len()))?;
+            return Some(ctor(stops));
+        }
     }
     parse_hex_rgb(trimmed).map(NickColorSpec::Solid)
 }
@@ -677,6 +690,19 @@ mod tests {
         assert!(validate_nick_color("red; background:url(javascript:alert(1))").is_none());
         assert!(validate_nick_color("grad:#112233").is_none());
         assert!(validate_nick_color("shimmer:#112233,#445566,#778899,#AABBCC,#DDEEFF").is_none());
+        assert_eq!(
+            validate_nick_color("shimmer-full:#ff0000,#00ff00,#0000ff").as_deref(),
+            Some("shimmer-full:#FF0000,#00FF00,#0000FF")
+        );
+        assert_eq!(
+            validate_nick_color("grad-full:#112233,#445566").as_deref(),
+            Some("grad-full:#112233,#445566")
+        );
+        assert!(validate_nick_color("shimmer-full:#112233").is_none());
+        assert!(validate_nick_color("grad-full:bad,#445566").is_none());
+        let parsed = parse_nick_color("shimmer-full:#FF0000,#00FF00,#0000FF").unwrap();
+        assert!(parsed.is_shimmer());
+        assert!(parsed.is_full_span());
     }
 
     #[test]

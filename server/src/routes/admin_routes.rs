@@ -292,6 +292,9 @@ pub async fn admin_events_sse(
         loop {
             match rx.recv().await {
                 Ok(evt) => {
+                    if matches!(evt, AdminLiveEvent::RoomTyping { .. }) {
+                        continue;
+                    }
                     if let Ok(json) = serde_json::to_string(&evt) {
                         return Some((
                             Ok::<Event, Infallible>(Event::default().event("admin_update").data(json)),
@@ -971,6 +974,8 @@ pub struct AdminSessionRoomView {
     pub message_count: i64,
     #[serde(default)]
     pub hidden_on_site: bool,
+    #[serde(skip_serializing)]
+    pub in_game_member_ids: HashSet<String>,
 }
 
 #[derive(Serialize)]
@@ -1026,7 +1031,11 @@ pub(super) async fn build_active_sessions_response(
         let members = s
             .member_ids
             .iter()
-            .filter_map(|uid| member_map.get(uid).cloned())
+            .filter_map(|uid| {
+                let mut u = member_map.get(uid).cloned()?;
+                u.from_web = s.web_only_member_ids.contains(uid);
+                Some(u)
+            })
             .collect();
         active_rooms.push(AdminSessionRoomView {
             scoped_key: s.scoped_key,
@@ -1040,6 +1049,7 @@ pub(super) async fn build_active_sessions_response(
             recent_count: s.recent_count,
             message_count: s.recent_count as i64,
             hidden_on_site: s.hidden_on_site,
+            in_game_member_ids: s.in_game_member_ids,
         });
     }
 
@@ -1133,17 +1143,20 @@ pub(super) async fn build_session_messages_response(
     let _ = &mut messages;
 
     let snapshots = state.hub.list_active_rooms().await;
-    let member_ids = snapshots
-        .into_iter()
-        .find(|s| s.scoped_key == scoped_key)
-        .map(|s| s.member_ids)
+    let room_snap = snapshots.into_iter().find(|s| s.scoped_key == scoped_key);
+    let (member_ids, web_only_ids) = room_snap
+        .map(|s| (s.member_ids, s.web_only_member_ids))
         .unwrap_or_default();
     let online_members = if member_ids.is_empty() {
         Vec::new()
     } else {
-        fetch_public_user_summaries(&state.pool, &state.config, &member_ids, None)
+        let mut list = fetch_public_user_summaries(&state.pool, &state.config, &member_ids, None)
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for m in &mut list {
+            m.from_web = web_only_ids.contains(&m.id);
+        }
+        list
     };
     let game_name = if let Some(pid) = extract_place_id(&room_id) {
         state
@@ -1816,7 +1829,7 @@ mod tests {
             .register_online_user("u_p1", 1, "ver1".to_string(), tx)
             .await;
         let scoped = crate::state::scoped_room_key("ver1", "inst:555:abc");
-        let (mut room_rx, _, _, _, _, _) = state
+        let (mut room_rx, _, _, _, _, _, _, _) = state
             .hub
             .subscribe(&scoped, 1, "u_p1", Vec::new())
             .await;
@@ -2104,7 +2117,7 @@ mod tests {
         assert!(users_after.items[0].last_seen_at > 0);
 
         let scoped_priv = crate::state::scoped_room_key("ver1", "inst:891852901:priv-job");
-        let (_, _, _, _, _, visible_initial) = state
+        let (_, _, _, _, _, _, _, visible_initial) = state
             .hub
             .subscribe(&scoped_priv, 77, &uid1, Vec::new())
             .await;
@@ -2124,7 +2137,7 @@ mod tests {
         assert!(sess_hidden.active_rooms[0].hidden_on_site);
 
         // Another client joining later must NOT unhide or reset the hidden state
-        let (_, _, _, _, _, visible_for_joiner) = state
+        let (_, _, _, _, _, _, _, visible_for_joiner) = state
             .hub
             .subscribe(&scoped_priv, 88, "u_other", Vec::new())
             .await;
@@ -2138,7 +2151,7 @@ mod tests {
         // Last client leaving evicts the room and resets visibility for future sessions
         assert!(state.hub.unsubscribe(&scoped_priv, 88).await.is_none());
         assert!(!state.hub.is_room_hidden_on_site(&scoped_priv).await);
-        let (_, _, _, _, _, visible_after_reset) = state
+        let (_, _, _, _, _, _, _, visible_after_reset) = state
             .hub
             .subscribe(&scoped_priv, 99, &uid1, Vec::new())
             .await;

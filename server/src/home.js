@@ -167,9 +167,6 @@
       renderPreviewSettingsProfile();
     }
 
-    if (data.github_releases_url && el('btnGithubReleases')) {
-      el('btnGithubReleases').href = data.github_releases_url;
-    }
     if (data.latest_release) {
       const rel = data.latest_release;
       const verStr = 'v' + rel.version;

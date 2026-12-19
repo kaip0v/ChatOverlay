@@ -436,10 +436,11 @@
   function parseNickColorSpec(raw, seedNick) {
     const val = String(raw || '').trim();
     const defHex = proceduralNickHex(seedNick || 'Player');
-    if (!val) return { mode: 'solid', stops: [defHex, '#C084FC'], isDefault: true };
-    if (val.startsWith('grad:') || val.startsWith('shimmer:')) {
+    if (!val) return { mode: 'solid', fullSpan: false, stops: [defHex, '#C084FC'], isDefault: true };
+    if (/^(grad|grad-full|shimmer|shimmer-full):/.test(val)) {
       const colon = val.indexOf(':');
       const mode = val.slice(0, colon);
+      const fullSpan = mode.endsWith('-full');
       const stops = val
         .slice(colon + 1)
         .split(',')
@@ -448,18 +449,19 @@
         .slice(0, 4)
         .map((s) => s.toUpperCase());
       if (stops.length >= 2) {
-        return { mode, stops, isDefault: false };
+        return { mode, fullSpan, stops, isDefault: false };
       }
     }
     if (/^#[0-9a-fA-F]{6}$/.test(val)) {
-      return { mode: 'solid', stops: [val.toUpperCase(), '#C084FC'], isDefault: false };
+      return { mode: 'solid', fullSpan: false, stops: [val.toUpperCase(), '#C084FC'], isDefault: false };
     }
-    return { mode: 'solid', stops: [defHex, '#C084FC'], isDefault: true };
+    return { mode: 'solid', fullSpan: false, stops: [defHex, '#C084FC'], isDefault: true };
   }
 
   function applyNickColor(span, spec, seedNick, defaultSolid) {
-    span.classList.remove('msg-nick-grad', 'msg-nick-shimmer');
+    span.classList.remove('msg-nick-grad', 'msg-nick-shimmer', 'msg-nick-shimmer-full');
     span.style.backgroundImage = '';
+    span.style.backgroundSize = '';
     span.style.color = '';
     const raw = String(spec || '').trim();
     if (!raw && defaultSolid) {
@@ -467,13 +469,20 @@
       return;
     }
     const parsed = parseNickColorSpec(raw, seedNick);
-    if (parsed.mode === 'grad') {
+    if (parsed.mode === 'grad' || parsed.mode === 'grad-full') {
       span.classList.add('msg-nick-grad');
       span.style.backgroundImage = 'linear-gradient(90deg, ' + parsed.stops.join(', ') + ')';
     } else if (parsed.mode === 'shimmer') {
       span.classList.add('msg-nick-grad', 'msg-nick-shimmer');
       const loopStops = parsed.stops.concat([parsed.stops[0]]);
       span.style.backgroundImage = 'linear-gradient(90deg, ' + loopStops.join(', ') + ')';
+    } else if (parsed.mode === 'shimmer-full') {
+      const m = parsed.stops.length;
+      const bgPct = ((2 * m - 1) / (m - 1)) * 100;
+      const dblStops = parsed.stops.concat(parsed.stops);
+      span.classList.add('msg-nick-grad', 'msg-nick-shimmer-full');
+      span.style.backgroundSize = bgPct.toFixed(3) + '% 100%';
+      span.style.backgroundImage = 'linear-gradient(90deg, ' + dblStops.join(', ') + ')';
     } else {
       span.style.color = parsed.stops[0];
     }
@@ -483,7 +492,7 @@
     const raw = String(spec || '').trim();
     if (!raw && defaultSolid) return defaultSolid;
     const parsed = parseNickColorSpec(raw, seedNick);
-    if (parsed.mode === 'grad') {
+    if (parsed.mode === 'grad' || parsed.mode === 'grad-full') {
       return parsed.stops[parsed.stops.length - 1];
     }
     return parsed.stops[0];
@@ -514,34 +523,57 @@
     }
     if (o.showGlobe) {
       const gWrap = mk('span', 'id-icon-wrap');
-      gWrap.setAttribute('data-tip', t('Отправлено с браузера', 'Sent from browser'));
+      gWrap.setAttribute('data-tip', o.globeTip || t('Отправлено с браузера', 'Sent from browser'));
       gWrap.appendChild(createWebGlobeSvg(sz));
       container.appendChild(gWrap);
     }
-    if (customPrefix) {
+    const roleParsed = parseNickColorSpec(u.role_color, colorSeed);
+    const normRole = String(u.role_color || '').trim().toUpperCase();
+    const joinPrefix = roleParsed.fullSpan && Boolean(customPrefix)
+      && String(u.custom_prefix_color || '').trim().toUpperCase() === normRole;
+    const customSuffix = u.custom_suffix && u.custom_suffix.trim();
+    const joinSuffix = roleParsed.fullSpan && Boolean(customSuffix)
+      && String(u.custom_suffix_color || '').trim().toUpperCase() === normRole;
+
+    if (customPrefix && !joinPrefix) {
       const pSpan = mk('span', 'msg-nick', customPrefix);
       applyNickColor(pSpan, u.custom_prefix_color || '#FFFFFF', colorSeed, '#FFFFFF');
       if (o.spaceAfterPrefix !== false) {
         pSpan.style.marginRight = '4px';
       }
       container.appendChild(pSpan);
-    } else if (u.active_badge && u.active_badge !== 'verified') {
+    } else if (!customPrefix && u.active_badge && u.active_badge !== 'verified') {
       const bWrap = mk('span', 'id-icon-wrap');
-      bWrap.setAttribute('data-tip', t('Значок', 'Badge') + ': ' + badgeLabel(u.active_badge));
+      bWrap.setAttribute('data-tip', badgeLabel(u.active_badge));
       bWrap.appendChild(createBadgeSvg(u.active_badge, sz));
       container.appendChild(bWrap);
     }
-    const nickSpan = mk('span', 'msg-nick', shownNick);
-    applyNickColor(nickSpan, u.role_color, colorSeed);
-    container.appendChild(nickSpan);
 
-    const customSuffix = u.custom_suffix && u.custom_suffix.trim();
-    if (customSuffix) {
+    const nickSpan = mk('span', 'msg-nick', shownNick);
+    if (joinPrefix || joinSuffix) {
+      const joinedWrap = mk('span', 'msg-nick');
+      if (joinPrefix) {
+        joinedWrap.appendChild(mk('span', 'msg-nick', customPrefix));
+        joinedWrap.appendChild(document.createTextNode(' '));
+      }
+      joinedWrap.appendChild(nickSpan);
+      if (joinSuffix) {
+        joinedWrap.appendChild(document.createTextNode(' '));
+        joinedWrap.appendChild(mk('span', 'msg-nick', customSuffix));
+      }
+      applyNickColor(joinedWrap, u.role_color, colorSeed);
+      container.appendChild(joinedWrap);
+    } else {
+      applyNickColor(nickSpan, u.role_color, colorSeed);
+      container.appendChild(nickSpan);
+    }
+
+    if (customSuffix && !joinSuffix) {
       const sSpan = mk('span', 'msg-nick', customSuffix);
       applyNickColor(sSpan, u.custom_suffix_color || '#FFFFFF', colorSeed, '#FFFFFF');
       sSpan.style.marginLeft = '4px';
       container.appendChild(sSpan);
-    } else if (u.verified && (!u.hide_verification || o.showHiddenVerified)) {
+    } else if (!customSuffix && u.verified && (!u.hide_verification || o.showHiddenVerified)) {
       const vWrap = mk('span', 'id-icon-wrap is-verified');
       if (u.hide_verification) {
         vWrap.style.opacity = '0.55';

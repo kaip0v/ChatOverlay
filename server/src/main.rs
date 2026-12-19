@@ -100,6 +100,14 @@ async fn cleanup_expired_messages_loop(pool: sqlx::SqlitePool) {
     }
 }
 
+async fn run_web_presence_prune_loop(state: AppState) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let deltas = state.hub.prune_expired_web_rooms().await;
+        ws::apply_web_room_deltas(&state, deltas).await;
+    }
+}
+
 async fn run_yearly_analytics_loop(state: AppState) {
     let mut tick: u64 = 0;
     loop {
@@ -154,6 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(watch_release_manifest_loop(state.clone()));
     tokio::spawn(cleanup_expired_messages_loop(state.pool.clone()));
     tokio::spawn(run_yearly_analytics_loop(state.clone()));
+    tokio::spawn(run_web_presence_prune_loop(state.clone()));
 
     let app = Router::new()
         .merge(routes::api_router())

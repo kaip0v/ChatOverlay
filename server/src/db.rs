@@ -212,6 +212,7 @@ pub async fn fetch_user_summary_with_admin(
             verified_note,
             web_linked,
             can_hide_server,
+            from_web: false,
         },
         is_admin,
     )))
@@ -1421,6 +1422,7 @@ fn fallback_user_summary(user_id: &str, username: &str, display_name: &str, ext_
         verified_note: None,
         web_linked: false,
         can_hide_server: false,
+        from_web: false,
     }
 }
 
@@ -1633,6 +1635,7 @@ pub async fn fetch_web_admin_sender(
         verified_note: None,
         web_linked: false,
         can_hide_server: false,
+        from_web: false,
     })
 }
 

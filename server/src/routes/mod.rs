@@ -78,6 +78,8 @@ pub fn api_router() -> Router<AppState> {
             get(web_routes::web_session_messages_handler),
         )
         .route("/api/web/sessions/send", post(web_routes::web_session_send_handler))
+        .route("/api/web/sessions/presence", post(web_routes::web_session_presence_handler))
+        .route("/api/web/sessions/typing", post(web_routes::web_session_typing_handler))
         .route("/api/web/events", get(web_routes::web_events_sse))
         .route("/api/client/link-ticket", post(web_routes::client_create_link_ticket_handler))
         .route("/api/client/redeem-link-code", post(web_routes::client_redeem_link_code_handler))

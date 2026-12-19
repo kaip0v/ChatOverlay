@@ -1400,7 +1400,7 @@
 
   function currentEditorColorSpec(fallbackNick) {
     const rawHex = (el('modalColorHex').value || '').trim();
-    if (/^(#[0-9a-fA-F]{6}|(grad|shimmer):#[0-9a-fA-F]{6}(,#[0-9a-fA-F]{6}){1,3})$/.test(rawHex)) {
+    if (/^(#[0-9a-fA-F]{6}|(grad|grad-full|shimmer|shimmer-full):#[0-9a-fA-F]{6}(,#[0-9a-fA-F]{6}){1,3})$/.test(rawHex)) {
       return rawHex;
     }
     return proceduralNickHex(fallbackNick || 'Player');
@@ -1418,8 +1418,6 @@
 
     const shownNick = customNickVal || currentDetail.display_name || currentDetail.username;
     const colorSeed = currentDetail.external_username || currentDetail.username || shownNick;
-    el('modalNickPreview').textContent = shownNick;
-
     const activeNickSpec = currentEditorColorSpec(colorSeed);
     const prefixSpec = followNick
       ? activeNickSpec
@@ -1428,62 +1426,64 @@
       ? activeNickSpec
       : (el('modalSuffixColor').value || '#FFFFFF').toUpperCase();
 
-    const prefWrap = el('modalPreviewPrefix');
-    clearNode(prefWrap);
-    if (prefixVal) {
-      const s = mk('span', { className: 'preview-tag nick-preview' }, prefixVal);
-      applyColorSpecToSpan(s, prefixSpec, colorSeed, '#FFFFFF');
-      s.style.marginRight = '4px';
-      prefWrap.appendChild(s);
-    } else if (currentDetail.active_badge && currentDetail.active_badge !== 'verified') {
-      const wrap = mk('span', { className: 'id-icon-wrap' });
-      wrap.appendChild(createBadgeSvg(currentDetail.active_badge, 15));
-      prefWrap.appendChild(wrap);
-    }
-
-    const sufWrap = el('modalPreviewSuffix');
-    clearNode(sufWrap);
-    if (suffixVal) {
-      const s = mk('span', { className: 'preview-suffix nick-preview' }, suffixVal);
-      applyColorSpecToSpan(s, suffixSpec, colorSeed, '#FFFFFF');
-      s.style.marginLeft = '4px';
-      sufWrap.appendChild(s);
-    } else if (currentDetail.verified && !currentDetail.hide_verification) {
-      const wrap = mk('span', { className: 'id-icon-wrap is-verified' });
-      wrap.appendChild(createBadgeSvg('verified', 15));
-      sufWrap.appendChild(wrap);
-    }
+    const previewBox = el('modalChatPreview');
+    clearNode(previewBox);
+    CO.renderIdentityInline(previewBox, {
+      username: currentDetail.username,
+      display_name: currentDetail.display_name,
+      external_username: currentDetail.external_username,
+      verified: currentDetail.verified,
+      verified_note: currentDetail.verified_note,
+      hide_verification: currentDetail.hide_verification,
+      active_badge: currentDetail.active_badge,
+      role_color: activeNickSpec,
+      custom_prefix: prefixVal || null,
+      custom_prefix_color: prefixVal ? prefixSpec : null,
+      custom_nick: customNickVal || null,
+      custom_suffix: suffixVal || null,
+      custom_suffix_color: suffixVal ? suffixSpec : null
+    }, { iconSize: 15 });
+    const colon = mk('span', { className: 'preview-colon' }, ':');
+    colon.style.color = CO.nickEndColor(suffixVal ? suffixSpec : activeNickSpec, colorSeed);
+    previewBox.appendChild(colon);
   }
 
   function updateColorEditorUi(syncHexFromPickers) {
     const mode = el('modalColorMode').value;
     const isMulti = mode === 'grad' || mode === 'shimmer';
+    const fullSpan = isMulti && Boolean(el('modalFullSpanGrad') && el('modalFullSpanGrad').checked);
+    const effectiveMode = isMulti && fullSpan ? (mode + '-full') : mode;
     const activeCount = isMulti ? Math.max(2, Math.min(4, stopCount)) : 1;
     for (let i = 1; i <= 4; i++) {
       el('modalStop' + i).classList.toggle('hidden', i > activeCount);
     }
     el('btnAddStop').classList.toggle('hidden', !isMulti || activeCount >= 4);
     el('btnRemStop').classList.toggle('hidden', !isMulti || activeCount <= 2);
+    if (el('modalFullSpanWrap')) {
+      el('modalFullSpanWrap').classList.toggle('hidden', !isMulti);
+    }
 
     const stops = [];
     for (let i = 1; i <= activeCount; i++) {
       stops.push(el('modalStop' + i).value.toUpperCase());
     }
     if (syncHexFromPickers) {
-      el('modalColorHex').value = isMulti ? (mode + ':' + stops.join(',')) : stops[0];
+      el('modalColorHex').value = isMulti ? (effectiveMode + ':' + stops.join(',')) : stops[0];
       el('modalColorModeHint').textContent = 'Кастомный цвет';
     }
 
-    const preview = el('modalNickPreview');
-    const previewSpec = isMulti ? (mode + ':' + stops.join(',')) : stops[0];
-    applyColorSpecToSpan(preview, previewSpec, 'Player');
     renderLiveChatPreview();
   }
 
   function loadColorIntoEditor(rawColor, displayName, colorSeed) {
-    el('modalNickPreview').textContent = displayName || 'Player';
     const parsed = parseNickSpec(rawColor, colorSeed || displayName);
-    el('modalColorMode').value = parsed.mode;
+    const baseMode = parsed.mode.startsWith('grad')
+      ? 'grad'
+      : (parsed.mode.startsWith('shimmer') ? 'shimmer' : 'solid');
+    el('modalColorMode').value = baseMode;
+    if (el('modalFullSpanGrad')) {
+      el('modalFullSpanGrad').checked = Boolean(parsed.fullSpan);
+    }
     stopCount = Math.max(2, parsed.stops.length);
     const defaults = [parsed.stops[0], '#C084FC', '#F472B6', '#FBBF24'];
     for (let i = 1; i <= 4; i++) {
@@ -1593,8 +1593,8 @@
         (d.custom_prefix && prefCol === roleCol) ||
         (d.custom_suffix && sufCol === roleCol)
       );
-      const hasGradTag = prefCol.startsWith('grad:') || prefCol.startsWith('shimmer:') ||
-        sufCol.startsWith('grad:') || sufCol.startsWith('shimmer:');
+      const isMultiTag = (v) => /^(grad|grad-full|shimmer|shimmer-full):/.test(v);
+      const hasGradTag = isMultiTag(prefCol) || isMultiTag(sufCol);
       el('modalTagsFollowColor').checked = Boolean(matchesRole || hasGradTag);
 
       loadColorIntoEditor(d.role_color || '', d.custom_nick || d.display_name || d.username, d.external_username || d.username);
@@ -2084,6 +2084,9 @@
   if (el('btnModalSaveVerifyNote')) el('btnModalSaveVerifyNote').addEventListener('click', modalSaveVerifyNote);
   el('btnModalGrantBadge').addEventListener('click', () => modalGrantBadge(el('modalBadgeCustom').value));
   el('modalColorMode').addEventListener('change', () => updateColorEditorUi(true));
+  if (el('modalFullSpanGrad')) {
+    el('modalFullSpanGrad').addEventListener('change', () => updateColorEditorUi(true));
+  }
   for (let i = 1; i <= 4; i++) {
     el('modalStop' + i).addEventListener('input', () => updateColorEditorUi(true));
   }
@@ -2095,9 +2098,14 @@
   });
   el('modalColorHex').addEventListener('input', () => {
     const val = el('modalColorHex').value.trim();
-    if (/^(#[0-9a-fA-F]{6}|(grad|shimmer):#[0-9a-fA-F]{6}(,#[0-9a-fA-F]{6}){1,3})$/.test(val)) {
+    if (/^(#[0-9a-fA-F]{6}|(grad|grad-full|shimmer|shimmer-full):#[0-9a-fA-F]{6}(,#[0-9a-fA-F]{6}){1,3})$/.test(val)) {
       const parsed = parseNickSpec(val, currentDetail ? (currentDetail.external_username || currentDetail.username) : 'Player');
-      el('modalColorMode').value = parsed.mode;
+      el('modalColorMode').value = parsed.mode.startsWith('grad')
+        ? 'grad'
+        : (parsed.mode.startsWith('shimmer') ? 'shimmer' : 'solid');
+      if (el('modalFullSpanGrad')) {
+        el('modalFullSpanGrad').checked = Boolean(parsed.fullSpan);
+      }
       stopCount = Math.max(2, parsed.stops.length);
       for (let i = 1; i <= 4; i++) {
         if (parsed.stops[i - 1]) el('modalStop' + i).value = parsed.stops[i - 1];

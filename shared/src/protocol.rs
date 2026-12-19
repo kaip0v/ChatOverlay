@@ -65,6 +65,8 @@ pub struct UserSummary {
     pub web_linked: bool,
     #[serde(default)]
     pub can_hide_server: bool,
+    #[serde(default)]
+    pub from_web: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +245,8 @@ pub enum ServerPacket {
         custom_nick: Option<String>,
         external_username: Option<String>,
         is_typing: bool,
+        #[serde(default)]
+        from_web: bool,
     },
     UpdateAvailable {
         manifest: UpdateManifest,
@@ -814,6 +818,7 @@ mod tests {
                     verified_note: Some("Owner".to_string()),
                     web_linked: true,
                     can_hide_server: false,
+                    from_web: false,
                 },
                 text: "Hello world".to_string(),
                 kind: MessageKind::Normal,
@@ -855,6 +860,7 @@ mod tests {
             verified_note: None,
             web_linked: false,
             can_hide_server: false,
+            from_web: false,
         };
         for pkt in [
             ServerPacket::RoomMembers {
@@ -922,6 +928,7 @@ mod tests {
             verified_note: None,
             web_linked: false,
             can_hide_server: false,
+            from_web: false,
         };
         let msg = ChatMessage {
             id: "m-web".to_string(),
@@ -978,6 +985,21 @@ mod tests {
         assert_eq!(
             decode_server_packet(&encode_server_packet(&rm_pkt).unwrap()).unwrap(),
             rm_pkt
+        );
+
+        let typ_pkt = ServerPacket::TypingState {
+            room_id: "inst:100:abc".to_string(),
+            user_id: "u1".to_string(),
+            username: "web_user".to_string(),
+            display_name: "WebUser".to_string(),
+            custom_nick: None,
+            external_username: Some("web_user".to_string()),
+            is_typing: true,
+            from_web: true,
+        };
+        assert_eq!(
+            decode_server_packet(&encode_server_packet(&typ_pkt).unwrap()).unwrap(),
+            typ_pkt
         );
     }
 }

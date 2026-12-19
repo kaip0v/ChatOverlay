@@ -19,14 +19,17 @@ use crate::db::{
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState};
-use crate::ws::broadcast_user_profile_refresh;
+use crate::ws::{apply_web_room_deltas, broadcast_user_profile_refresh};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chatoverlay_shared::{sanitize_display_name, validate_cabinet_custom_nick};
+use chatoverlay_shared::{
+    encode_server_packet, sanitize_display_name, validate_cabinet_custom_nick, ServerPacket,
+};
+use std::sync::Arc;
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -1118,11 +1121,24 @@ pub async fn web_overview_handler(
     }))
 }
 
+async fn can_web_account_access_room(
+    state: &AppState,
+    account_id: &str,
+    scoped_key: &str,
+) -> Result<bool, AppError> {
+    if !state.hub.is_room_hidden_on_site(scoped_key).await {
+        return Ok(true);
+    }
+    let uids = list_user_ids_for_web_account(&state.pool, account_id).await?;
+    Ok(state.hub.is_any_user_in_game_room(scoped_key, &uids).await)
+}
+
 pub async fn web_sessions_handler(
     State(state): State<AppState>,
     web: WebUser,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let base = build_active_sessions_response(&state).await?;
+    let my_user_ids = list_user_ids_for_web_account(&state.pool, &web.account_id).await?;
     let mut hidden_servers_count: u64 = 0;
     let mut hidden_in_game_count: u64 = 0;
     let mut visible_rooms = Vec::new();
@@ -1131,7 +1147,12 @@ pub async fn web_sessions_handler(
             continue;
         }
         if r.hidden_on_site {
-            if r.online_count > 0 {
+            let own_in_game = my_user_ids
+                .iter()
+                .any(|uid| r.in_game_member_ids.contains(uid));
+            if own_in_game {
+                visible_rooms.push(r);
+            } else if r.online_count > 0 {
                 hidden_servers_count += 1;
                 hidden_in_game_count += u64::from(r.online_count);
             }
@@ -1151,7 +1172,7 @@ pub async fn web_sessions_handler(
 
 pub async fn web_session_messages_handler(
     State(state): State<AppState>,
-    _web: WebUser,
+    web: WebUser,
     Query(query): Query<SessionMessagesQuery>,
 ) -> Result<Json<super::admin_routes::AdminSessionMessagesResponse>, AppError> {
     let (_, room_id) = parse_scoped_key(&query.scoped_key)?;
@@ -1160,14 +1181,14 @@ pub async fn web_session_messages_handler(
             "Личные переписки и закрытые каналы недоступны через общий список комнат".to_string(),
         ));
     }
-    if state.hub.is_room_hidden_on_site(&query.scoped_key).await {
-        return Err(AppError::Forbidden(
-            "Этот сервер скрыт из списка сессий".to_string(),
-        ));
-    }
     if !state.hub.has_room(&query.scoped_key).await {
         return Err(AppError::NotFound(
             "Сервер уже закрыт или неактивен".to_string(),
+        ));
+    }
+    if !can_web_account_access_room(&state, &web.account_id, &query.scoped_key).await? {
+        return Err(AppError::Forbidden(
+            "Этот сервер скрыт из списка сессий".to_string(),
         ));
     }
     Ok(Json(
@@ -1193,14 +1214,14 @@ pub async fn web_session_send_handler(
             "Отправка в чужие личные сообщения и закрытые каналы запрещена".to_string(),
         ));
     }
-    if state.hub.is_room_hidden_on_site(&req.scoped_key).await {
-        return Err(AppError::Forbidden(
-            "Этот сервер скрыт из списка сессий".to_string(),
-        ));
-    }
     if !state.hub.has_room(&req.scoped_key).await {
         return Err(AppError::NotFound(
             "Сервер уже закрыт или неактивен".to_string(),
+        ));
+    }
+    if !can_web_account_access_room(&state, &web.account_id, &req.scoped_key).await? {
+        return Err(AppError::Forbidden(
+            "Этот сервер скрыт из списка сессий".to_string(),
         ));
     }
 
@@ -1266,6 +1287,199 @@ pub async fn web_session_send_handler(
         "ok": true,
         "message": chat_msg,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct WebSessionPresenceRequest {
+    pub scoped_key: String,
+    #[serde(default)]
+    pub profile_user_id: Option<String>,
+    pub active: bool,
+}
+
+pub async fn web_session_presence_handler(
+    State(state): State<AppState>,
+    web: WebUser,
+    Json(req): Json<WebSessionPresenceRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (_, room_id) = parse_scoped_key(&req.scoped_key)?;
+    if !(room_id.starts_with("inst:") || room_id.starts_with("world:")) {
+        return Err(AppError::Forbidden(
+            "Просмотр приватных комнат недоступен через веб-сессии".to_string(),
+        ));
+    }
+
+    if !req.active {
+        let deltas = state
+            .hub
+            .set_web_room_presence(&req.scoped_key, &web.account_id, None, false, false, 0)
+            .await;
+        apply_web_room_deltas(&state, deltas).await;
+        return Ok(Json(serde_json::json!({ "ok": true })));
+    }
+
+    if state
+        .msg_limiter
+        .check(&format!("web_pres:{}", web.account_id))
+        .await
+        .is_err()
+    {
+        return Ok(Json(serde_json::json!({ "ok": true })));
+    }
+
+    if !state.hub.has_room(&req.scoped_key).await {
+        return Err(AppError::NotFound(
+            "Сервер уже закрыт или неактивен".to_string(),
+        ));
+    }
+    if !can_web_account_access_room(&state, &web.account_id, &req.scoped_key).await? {
+        return Err(AppError::Forbidden(
+            "Этот сервер скрыт из списка сессий".to_string(),
+        ));
+    }
+
+    let Some(pid) = req
+        .profile_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        let deltas = state
+            .hub
+            .clear_web_room_presence_for_account(&web.account_id)
+            .await;
+        apply_web_room_deltas(&state, deltas).await;
+        return Ok(Json(serde_json::json!({ "ok": true })));
+    };
+
+    let author = get_linked_profile_for_web_send(&state.pool, &state.config, &web.account_id, pid)
+        .await?
+        .ok_or_else(|| {
+            AppError::Forbidden("Выбранный профиль не привязан к вашему кабинету".to_string())
+        })?;
+    if check_global_ban(
+        &state.pool,
+        Some(&author.id),
+        author.external_user_id.as_deref(),
+        None,
+        None,
+    )
+    .await?
+    .is_some()
+    {
+        return Err(AppError::Forbidden("Выбранный профиль заблокирован".to_string()));
+    }
+
+    let deltas = state
+        .hub
+        .set_web_room_presence(
+            &req.scoped_key,
+            &web.account_id,
+            Some(&author.id),
+            true,
+            true,
+            35_000,
+        )
+        .await;
+    apply_web_room_deltas(&state, deltas).await;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct WebSessionTypingRequest {
+    pub scoped_key: String,
+    pub profile_user_id: String,
+    pub is_typing: bool,
+}
+
+pub async fn web_session_typing_handler(
+    State(state): State<AppState>,
+    web: WebUser,
+    Json(req): Json<WebSessionTypingRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (_, room_id) = parse_scoped_key(&req.scoped_key)?;
+    if !(room_id.starts_with("inst:") || room_id.starts_with("world:")) {
+        return Err(AppError::Forbidden(
+            "Комната недоступна через веб-чат".to_string(),
+        ));
+    }
+    if !state.hub.has_room(&req.scoped_key).await
+        || !can_web_account_access_room(&state, &web.account_id, &req.scoped_key).await?
+    {
+        return Ok(Json(serde_json::json!({ "ok": false })));
+    }
+    let pid = req.profile_user_id.trim();
+    if pid.is_empty() {
+        return Ok(Json(serde_json::json!({ "ok": false })));
+    }
+    let rl_key = if req.is_typing {
+        format!("web_typ_acc:{}", web.account_id)
+    } else {
+        format!("web_typ_stop:{}", web.account_id)
+    };
+    if state.typing_limiter.check(&rl_key).await.is_err() {
+        return Ok(Json(serde_json::json!({ "ok": true })));
+    }
+
+    let author = get_linked_profile_for_web_send(&state.pool, &state.config, &web.account_id, pid)
+        .await?
+        .ok_or_else(|| {
+            AppError::Forbidden("Выбранный профиль не привязан к вашему кабинету".to_string())
+        })?;
+    if check_global_ban(
+        &state.pool,
+        Some(&author.id),
+        author.external_user_id.as_deref(),
+        None,
+        None,
+    )
+    .await?
+    .is_some()
+    {
+        return Err(AppError::Forbidden("Выбранный профиль заблокирован".to_string()));
+    }
+
+    if req.is_typing {
+        let deltas = state
+            .hub
+            .set_web_room_presence(
+                &req.scoped_key,
+                &web.account_id,
+                Some(&author.id),
+                true,
+                true,
+                35_000,
+            )
+            .await;
+        apply_web_room_deltas(&state, deltas).await;
+    }
+
+    if let Ok(bytes) = encode_server_packet(&ServerPacket::TypingState {
+        room_id,
+        user_id: author.id.clone(),
+        username: author.username.clone(),
+        display_name: author.display_name.clone(),
+        custom_nick: author.custom_nick.clone(),
+        external_username: author.external_username.clone(),
+        is_typing: req.is_typing,
+        from_web: true,
+    }) {
+        state
+            .hub
+            .broadcast_bytes(&req.scoped_key, Arc::new(bytes))
+            .await;
+    }
+    state.emit_admin_event(AdminLiveEvent::RoomTyping {
+        scoped_key: req.scoped_key,
+        user_id: author.id,
+        username: author.username,
+        display_name: author.display_name,
+        custom_nick: author.custom_nick,
+        external_username: author.external_username,
+        from_web: true,
+        is_typing: req.is_typing,
+    });
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 const MANUAL_PHRASE_WORDS: &[&str] = &[
@@ -1431,6 +1645,11 @@ impl Drop for WebSsePresenceGuard {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if state.hub.unregister_web_sse(&account_id, conn_id).await {
+                    let deltas = state
+                        .hub
+                        .clear_web_room_presence_for_account(&account_id)
+                        .await;
+                    apply_web_room_deltas(&state, deltas).await;
                     state.emit_admin_event(AdminLiveEvent::PresenceChanged {
                         user_id: String::new(),
                         is_online: false,
@@ -1439,6 +1658,26 @@ impl Drop for WebSsePresenceGuard {
             });
         }
     }
+}
+
+async fn is_web_sse_room_allowed(
+    state: &AppState,
+    account_id: Option<&str>,
+    scoped_key: &str,
+) -> bool {
+    if !(scoped_key.contains("|inst:") || scoped_key.contains("|world:")) {
+        return false;
+    }
+    if !state.hub.is_room_hidden_on_site(scoped_key).await {
+        return true;
+    }
+    let Some(acc_id) = account_id else {
+        return false;
+    };
+    let uids = list_user_ids_for_web_account(&state.pool, acc_id)
+        .await
+        .unwrap_or_default();
+    state.hub.is_any_user_in_game_room(scoped_key, &uids).await
 }
 
 pub async fn web_events_sse(
@@ -1479,9 +1718,11 @@ pub async fn web_events_sse(
     };
 
     let rx = state.admin_tx.subscribe();
-    let hub = state.hub.clone();
+    let sse_state = state.clone();
+    let sse_acc_id = web_account_id.clone();
     let stream = futures_util::stream::unfold((rx, sse_guard), move |(mut rx, guard)| {
-        let hub = hub.clone();
+        let sse_state = sse_state.clone();
+        let sse_acc_id = sse_acc_id.clone();
         async move {
             loop {
                 match rx.recv().await {
@@ -1493,23 +1734,32 @@ pub async fn web_events_sse(
                                     Some(AdminLiveEvent::RoomsChanged)
                                 }
                                 AdminLiveEvent::RoomAnnouncement { ref scoped_key, .. } => {
-                                    let hidden = match scoped_key {
+                                    let allowed = match scoped_key {
                                         Some(sk) => {
-                                            !(sk.contains("|inst:") || sk.contains("|world:"))
-                                                || hub.is_room_hidden_on_site(sk).await
+                                            is_web_sse_room_allowed(
+                                                &sse_state,
+                                                sse_acc_id.as_deref(),
+                                                sk,
+                                            )
+                                            .await
                                         }
-                                        None => false,
+                                        None => true,
                                     };
-                                    if hidden { None } else { Some(evt) }
+                                    if allowed { Some(evt) } else { None }
                                 }
                                 AdminLiveEvent::AnnouncementRemoved { .. } => Some(evt),
-                                AdminLiveEvent::RoomMessage { ref scoped_key, .. } => {
-                                    if !(scoped_key.contains("|inst:") || scoped_key.contains("|world:"))
-                                        || hub.is_room_hidden_on_site(scoped_key).await
+                                AdminLiveEvent::RoomMessage { ref scoped_key, .. }
+                                | AdminLiveEvent::RoomTyping { ref scoped_key, .. } => {
+                                    if is_web_sse_room_allowed(
+                                        &sse_state,
+                                        sse_acc_id.as_deref(),
+                                        scoped_key,
+                                    )
+                                    .await
                                     {
-                                        None
-                                    } else {
                                         Some(evt)
+                                    } else {
+                                        None
                                     }
                                 }
                                 _ => None,
@@ -1772,5 +2022,310 @@ mod tests {
                 "unexpected blocklist rejection for {good}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn web_room_presence_and_typing_sync_with_ws_and_sessions() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        let cfg = crate::config::AppConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            database_url: "sqlite::memory:".to_string(),
+            jwt_secret: "test-jwt-secret-key-at-least-32-bytes!".to_string(),
+            ip_hash_salt: "test-salt".to_string(),
+            admin_api_key: "admin-key-at-least-32-characters-long!".to_string(),
+            admin_allowed_ips: Vec::new(),
+            admin_usernames: vec!["kaip0v".to_string()],
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_days: 30,
+            allowed_build_codes: Vec::new(),
+            allow_opensource_build: true,
+            releases_dir: std::path::PathBuf::from("releases"),
+            public_base_url: "https://chatoverlay.online".to_string(),
+            google_client_id: None,
+            google_client_secret: None,
+            discord_app_id: None,
+            nick_moderation_api_base: "https://ai.starimg.ru/v1".to_string(),
+            nick_moderation_api_key: None,
+            nick_moderation_model: "deepseek-chat".to_string(),
+        };
+        let state = AppState::new(pool.clone(), cfg);
+
+        let (uid_game, _) = crate::db::admin_create_or_link_roblox_account(
+            &pool, "111222", "InGameUser", "InGameDisplay", None, None, None, None, None, None,
+        )
+        .await
+        .unwrap();
+        let cab = crate::db::create_email_web_account(&pool, "web-pres@example.com", "pw", "WebCab")
+            .await
+            .unwrap();
+        let (uid_web, _) = crate::db::admin_create_or_link_roblox_account(
+            &pool, "333444", "WebUser", "WebDisplay", Some(&cab.id), None, None, None, None, None,
+        )
+        .await
+        .unwrap();
+
+        let scoped = crate::state::scoped_room_key("ver1", "inst:891852901:live-job");
+        let (mut ws_rx, _, _, _, _, _, _, _) = state
+            .hub
+            .subscribe(&scoped, 1, &uid_game, Vec::new())
+            .await;
+        let mut sse_rx = state.admin_tx.subscribe();
+
+        let web = WebUser {
+            account_id: cab.id.clone(),
+            csrf: "csrf".into(),
+        };
+
+        let _ = web_session_presence_handler(
+            State(state.clone()),
+            web.clone(),
+            Json(WebSessionPresenceRequest {
+                scoped_key: scoped.clone(),
+                profile_user_id: Some(uid_web.clone()),
+                active: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let detail = crate::routes::admin_routes::build_session_messages_response(&state, scoped.clone())
+            .await
+            .unwrap();
+        assert_eq!(detail.online_members.len(), 2);
+        let m_game = detail.online_members.iter().find(|m| m.id == uid_game).unwrap();
+        let m_web = detail.online_members.iter().find(|m| m.id == uid_web).unwrap();
+        assert!(!m_game.from_web);
+        assert!(m_web.from_web);
+
+        // Verify WS receives RoomOnlineCount(2) + RoomMemberJoinedInfo(from_web=true)
+        let mut saw_joined_web = false;
+        while let Ok(bytes) = ws_rx.try_recv() {
+            if let Ok(ServerPacket::RoomMemberJoinedInfo { user, .. }) =
+                chatoverlay_shared::decode_server_packet(&bytes)
+            {
+                if user.id == uid_web && user.from_web {
+                    saw_joined_web = true;
+                }
+            }
+        }
+        assert!(saw_joined_web);
+
+        let _ = web_session_typing_handler(
+            State(state.clone()),
+            web.clone(),
+            Json(WebSessionTypingRequest {
+                scoped_key: scoped.clone(),
+                profile_user_id: uid_web.clone(),
+                is_typing: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut saw_ws_typing = false;
+        while let Ok(bytes) = ws_rx.try_recv() {
+            if let Ok(ServerPacket::TypingState { user_id, is_typing, from_web, .. }) =
+                chatoverlay_shared::decode_server_packet(&bytes)
+            {
+                if user_id == uid_web && is_typing && from_web {
+                    saw_ws_typing = true;
+                }
+            }
+        }
+        assert!(saw_ws_typing);
+
+        let mut saw_sse_typing = false;
+        while let Ok(evt) = sse_rx.try_recv() {
+            if let AdminLiveEvent::RoomTyping { user_id, from_web, is_typing, .. } = evt {
+                if user_id == uid_web && from_web && is_typing {
+                    saw_sse_typing = true;
+                }
+            }
+        }
+        assert!(saw_sse_typing);
+
+        let _ = web_session_presence_handler(
+            State(state.clone()),
+            web.clone(),
+            Json(WebSessionPresenceRequest {
+                scoped_key: scoped.clone(),
+                profile_user_id: Some(uid_web.clone()),
+                active: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let detail_after = crate::routes::admin_routes::build_session_messages_response(&state, scoped.clone())
+            .await
+            .unwrap();
+        assert_eq!(detail_after.online_members.len(), 1);
+        assert_eq!(detail_after.online_members[0].id, uid_game);
+
+        // Re-join via web, then hide the room -> evict_web_members_in_room must remove web member
+        let _ = web_session_presence_handler(
+            State(state.clone()),
+            web,
+            Json(WebSessionPresenceRequest {
+                scoped_key: scoped.clone(),
+                profile_user_id: Some(uid_web.clone()),
+                active: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(state.hub.set_room_site_visibility(&scoped, false).await);
+        let deltas = state.hub.evict_web_members_in_room(&scoped).await;
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].left_user_ids, vec![uid_web]);
+        assert_eq!(deltas[0].online_count, 1);
+    }
+
+    #[tokio::test]
+    async fn hidden_server_is_visible_on_site_only_while_linked_profile_is_in_game() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        let cfg = crate::config::AppConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            database_url: "sqlite::memory:".to_string(),
+            jwt_secret: "test-jwt-secret-key-at-least-32-bytes!".to_string(),
+            ip_hash_salt: "test-salt".to_string(),
+            admin_api_key: "admin-key-at-least-32-characters-long!".to_string(),
+            admin_allowed_ips: Vec::new(),
+            admin_usernames: vec!["kaip0v".to_string()],
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_days: 30,
+            allowed_build_codes: Vec::new(),
+            allow_opensource_build: true,
+            releases_dir: std::path::PathBuf::from("releases"),
+            public_base_url: "https://chatoverlay.online".to_string(),
+            google_client_id: None,
+            google_client_secret: None,
+            discord_app_id: None,
+            nick_moderation_api_base: "https://ai.starimg.ru/v1".to_string(),
+            nick_moderation_api_key: None,
+            nick_moderation_model: "deepseek-chat".to_string(),
+        };
+        let state = AppState::new(pool.clone(), cfg);
+
+        let cab_owner = crate::db::create_email_web_account(&pool, "owner-hid@example.com", "pw", "Owner")
+            .await
+            .unwrap();
+        let (uid_owner, _) = crate::db::admin_create_or_link_roblox_account(
+            &pool, "555111", "OwnerRbx", "OwnerRbx", Some(&cab_owner.id), None, None, None, None, None,
+        )
+        .await
+        .unwrap();
+
+        let cab_stranger = crate::db::create_email_web_account(&pool, "stranger-hid@example.com", "pw", "Stranger")
+            .await
+            .unwrap();
+        let (uid_stranger, _) = crate::db::admin_create_or_link_roblox_account(
+            &pool, "555222", "StrangerRbx", "StrangerRbx", Some(&cab_stranger.id), None, None, None, None, None,
+        )
+        .await
+        .unwrap();
+
+        let (uid_peer, _) = crate::db::admin_create_or_link_roblox_account(
+            &pool, "555333", "PeerRbx", "PeerRbx", None, None, None, None, None, None,
+        )
+        .await
+        .unwrap();
+
+        let scoped = crate::state::scoped_room_key("ver1", "inst:891852901:hidden-self");
+        let (_rx1, _, _, _, _, _, _, _) = state.hub.subscribe(&scoped, 10, &uid_owner, Vec::new()).await;
+        let (_rx2, _, _, _, _, _, _, _) = state.hub.subscribe(&scoped, 20, &uid_peer, Vec::new()).await;
+        assert!(state.hub.set_room_site_visibility(&scoped, false).await);
+
+        let web_owner = WebUser {
+            account_id: cab_owner.id.clone(),
+            csrf: "csrf".into(),
+        };
+        let web_stranger = WebUser {
+            account_id: cab_stranger.id.clone(),
+            csrf: "csrf".into(),
+        };
+
+        // Stranger must NOT see the hidden room and must be blocked on messages/send/presence/SSE
+        let Json(stranger_list) = web_sessions_handler(State(state.clone()), web_stranger.clone())
+            .await
+            .unwrap();
+        assert_eq!(stranger_list["active_rooms"].as_array().unwrap().len(), 0);
+        assert_eq!(stranger_list["hidden_servers_count"].as_u64(), Some(1));
+        assert!(matches!(
+            web_session_messages_handler(
+                State(state.clone()),
+                web_stranger.clone(),
+                Query(SessionMessagesQuery { scoped_key: scoped.clone() }),
+            )
+            .await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            web_session_presence_handler(
+                State(state.clone()),
+                web_stranger.clone(),
+                Json(WebSessionPresenceRequest {
+                    scoped_key: scoped.clone(),
+                    profile_user_id: Some(uid_stranger),
+                    active: true,
+                }),
+            )
+            .await
+            .unwrap_err(),
+            AppError::Forbidden(_)
+        ));
+        assert!(!is_web_sse_room_allowed(&state, Some(&cab_stranger.id), &scoped).await);
+
+        // Owner whose Roblox profile IS in-game on the hidden server sees and can use it
+        let Json(owner_list) = web_sessions_handler(State(state.clone()), web_owner.clone())
+            .await
+            .unwrap();
+        let owner_rooms = owner_list["active_rooms"].as_array().unwrap();
+        assert_eq!(owner_rooms.len(), 1);
+        assert_eq!(owner_rooms[0]["hidden_on_site"].as_bool(), Some(true));
+        assert_eq!(owner_list["hidden_servers_count"].as_u64(), Some(0));
+
+        assert!(is_web_sse_room_allowed(&state, Some(&cab_owner.id), &scoped).await);
+        let _ = web_session_presence_handler(
+            State(state.clone()),
+            web_owner.clone(),
+            Json(WebSessionPresenceRequest {
+                scoped_key: scoped.clone(),
+                profile_user_id: Some(uid_owner.clone()),
+                active: true,
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = web_session_send_handler(
+            State(state.clone()),
+            web_owner.clone(),
+            Json(WebChatSendRequest {
+                scoped_key: scoped.clone(),
+                text: "msg from phone on hidden server".into(),
+                profile_user_id: Some(uid_owner),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Owner leaves the game while peer remains -> owner loses web access & is evicted immediately
+        assert!(state.hub.unsubscribe(&scoped, 10).await.is_some());
+        crate::ws::evict_unauthorized_web_members_in_hidden_room(&state, &scoped).await;
+
+        let Json(owner_list_after) = web_sessions_handler(State(state.clone()), web_owner.clone())
+            .await
+            .unwrap();
+        assert_eq!(owner_list_after["active_rooms"].as_array().unwrap().len(), 0);
+        assert_eq!(owner_list_after["hidden_servers_count"].as_u64(), Some(1));
+        assert!(matches!(
+            web_session_messages_handler(
+                State(state.clone()),
+                web_owner,
+                Query(SessionMessagesQuery { scoped_key: scoped.clone() }),
+            )
+            .await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(!is_web_sse_room_allowed(&state, Some(&cab_owner.id), &scoped).await);
     }
 }

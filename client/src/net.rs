@@ -170,6 +170,7 @@ pub enum NetEvent {
         custom_nick: Option<String>,
         external_username: Option<String>,
         is_typing: bool,
+        from_web: bool,
     },
     VersionUnsupported,
     Notice(String),
@@ -480,6 +481,7 @@ async fn network_loop(
                                                     custom_nick,
                                                     external_username,
                                                     is_typing,
+                                                    from_web,
                                                 } => {
                                                     emit(
                                                         &evt_tx,
@@ -492,6 +494,7 @@ async fn network_loop(
                                                             custom_nick,
                                                             external_username,
                                                             is_typing,
+                                                            from_web,
                                                         },
                                                     );
                                                 }

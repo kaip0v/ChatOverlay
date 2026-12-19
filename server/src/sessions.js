@@ -10,6 +10,11 @@
   let selectedProfileUserId = '';
   let fallbackPollTimer = null;
   let roomsRefreshTimer = null;
+  let presenceTimer = null;
+  let typingCleanupTimer = null;
+  let lastTypingSentAt = 0;
+  let lastTypingActive = false;
+  let typingPeers = new Map();
   let toastTimer = null;
   let activeRooms = [];
   let hiddenServersCount = 0;
@@ -25,6 +30,7 @@
   const chatFeed = el('chatFeed');
   const msgInput = el('msgInput');
   const charCounter = el('charCounter');
+  const typingIndicator = el('typingIndicator');
 
   function showToast(msg, isError) {
     const t = el('toastNotice');
@@ -44,6 +50,8 @@
       startFallbackPoll();
     } else {
       stopFallbackPoll();
+      stopPresenceHeartbeat();
+      clearTypingPeers();
       linkedProfiles = [];
       activeRooms = [];
       hiddenServersCount = 0;
@@ -195,6 +203,7 @@
         selectedProfileUserId = p.user_id;
         closeProfileMenu();
         renderComposerIdentity();
+        if (selectedScopedKey) sendPresence(selectedScopedKey, true);
       });
       pop.appendChild(item);
     }
@@ -291,8 +300,20 @@
     container.appendChild(mk('div', 'rooms-section-label', CO.t('Активные серверы', 'Active servers')));
     for (const room of filteredActive) {
       const info = formatRoomLabel(room.room_id, room.game_name);
-      const btn = mk('button', 'room-item' + (room.scoped_key === selectedScopedKey ? ' active' : ''));
+      const isHiddenRoom = Boolean(room.hidden_on_site);
+      const btn = mk(
+        'button',
+        'room-item'
+          + (isHiddenRoom ? ' is-hidden-room' : '')
+          + (room.scoped_key === selectedScopedKey ? ' active' : '')
+      );
       btn.type = 'button';
+      if (isHiddenRoom) {
+        btn.title = CO.t(
+          'Скрытый сервер — виден только вам, пока ваш аккаунт в игре',
+          'Hidden server — visible only to you while your account is in-game'
+        );
+      }
 
       const top = mk('div', 'room-item-top');
       top.appendChild(mk('span', 'room-item-title', info.title));
@@ -458,7 +479,11 @@
           const item = mk('button', 'member-pop-item');
           item.type = 'button';
           const left = mk('span', 'member-pop-name');
-          CO.renderIdentityInline(left, m, { iconSize: 12 });
+          CO.renderIdentityInline(left, m, {
+            iconSize: 12,
+            showGlobe: Boolean(m.from_web),
+            globeTip: CO.t('Сейчас в сеансе с браузера', 'In session from browser')
+          });
           const handle = m.external_username || m.username;
           const right = mk('span', 'member-pop-sub', '@' + handle);
           item.appendChild(left);
@@ -482,13 +507,145 @@
     }
   }
 
+  function typingDisplayNick(evt) {
+    if (evt.custom_nick && evt.custom_nick.trim()) return evt.custom_nick.trim();
+    return evt.display_name || evt.external_username || evt.username || 'Player';
+  }
+
+  function renderTypingIndicator() {
+    if (!typingIndicator) return;
+    const now = Date.now();
+    for (const [uid, p] of typingPeers.entries()) {
+      if (p.expiresAt <= now) typingPeers.delete(uid);
+    }
+    if (!selectedScopedKey || typingPeers.size === 0) {
+      typingIndicator.classList.add('hidden');
+      while (typingIndicator.firstChild) typingIndicator.removeChild(typingIndicator.firstChild);
+      return;
+    }
+    const entries = Array.from(typingPeers.values()).sort((a, b) =>
+      a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+    );
+    const anyWeb = entries.some((e) => e.fromWeb);
+    const text = entries.length === 1
+      ? entries[0].name + CO.t(' печатает…', ' is typing…')
+      : entries.length === 2
+        ? entries[0].name + ', ' + entries[1].name + CO.t(' печатают…', ' are typing…')
+        : CO.t('Печатают (', 'Typing (') + entries.length + ')…';
+
+    while (typingIndicator.firstChild) typingIndicator.removeChild(typingIndicator.firstChild);
+    if (anyWeb) {
+      const gWrap = mk('span', 'typing-indicator-globe');
+      gWrap.title = CO.t('Печатает с браузера', 'Typing from browser');
+      gWrap.appendChild(CO.createWebGlobeSvg(12));
+      typingIndicator.appendChild(gWrap);
+    }
+    typingIndicator.appendChild(document.createTextNode(text));
+    typingIndicator.classList.remove('hidden');
+  }
+
+  function clearTypingPeers() {
+    typingPeers.clear();
+    if (typingCleanupTimer) {
+      clearInterval(typingCleanupTimer);
+      typingCleanupTimer = null;
+    }
+    renderTypingIndicator();
+  }
+
+  function handleIncomingTyping(evt) {
+    if (!selectedScopedKey || evt.scoped_key !== selectedScopedKey) return;
+    if (!evt.user_id) return;
+    if (selectedProfileUserId && evt.user_id === selectedProfileUserId) return;
+    if (evt.is_typing) {
+      typingPeers.set(evt.user_id, {
+        name: typingDisplayNick(evt),
+        fromWeb: Boolean(evt.from_web),
+        expiresAt: Date.now() + 6000
+      });
+      if (!typingCleanupTimer) {
+        typingCleanupTimer = setInterval(() => {
+          renderTypingIndicator();
+          if (typingPeers.size === 0 && typingCleanupTimer) {
+            clearInterval(typingCleanupTimer);
+            typingCleanupTimer = null;
+          }
+        }, 1000);
+      }
+    } else {
+      typingPeers.delete(evt.user_id);
+    }
+    renderTypingIndicator();
+  }
+
+  function sendPresence(scopedKey, active, useKeepalive) {
+    if (!isWebUser || !scopedKey) return;
+    if (active && !selectedProfileUserId) return;
+    const body = JSON.stringify({
+      scoped_key: scopedKey,
+      profile_user_id: selectedProfileUserId || null,
+      active: Boolean(active)
+    });
+    CO.api('/api/web/sessions/presence', {
+      method: 'POST',
+      body,
+      keepalive: Boolean(useKeepalive)
+    }).catch(() => {});
+  }
+
+  function startPresenceHeartbeat(scopedKey) {
+    stopPresenceHeartbeat();
+    if (!isWebUser || !scopedKey || !selectedProfileUserId) return;
+    sendPresence(scopedKey, true);
+    presenceTimer = setInterval(() => {
+      if (isWebUser && selectedScopedKey === scopedKey && selectedProfileUserId && !document.hidden) {
+        sendPresence(scopedKey, true);
+      }
+    }, 15000);
+  }
+
+  function stopPresenceHeartbeat() {
+    if (presenceTimer) {
+      clearInterval(presenceTimer);
+      presenceTimer = null;
+    }
+  }
+
+  function sendTypingSignal(isTyping, useKeepalive) {
+    if (!isWebUser || !selectedScopedKey || !selectedProfileUserId) return;
+    const now = Date.now();
+    if (isTyping) {
+      if (lastTypingActive && now - lastTypingSentAt < 2800) return;
+      lastTypingSentAt = now;
+      lastTypingActive = true;
+    } else {
+      if (!lastTypingActive) return;
+      lastTypingActive = false;
+      lastTypingSentAt = 0;
+    }
+    CO.api('/api/web/sessions/typing', {
+      method: 'POST',
+      body: JSON.stringify({
+        scoped_key: selectedScopedKey,
+        profile_user_id: selectedProfileUserId,
+        is_typing: Boolean(isTyping)
+      }),
+      keepalive: Boolean(useKeepalive)
+    }).catch(() => {});
+  }
+
   async function selectRoom(scopedKey) {
+    if (selectedScopedKey && selectedScopedKey !== scopedKey) {
+      sendTypingSignal(false);
+    }
     selectedScopedKey = scopedKey;
+    clearTypingPeers();
     currentOnlineMemberIds = new Set();
     currentOnlineSynced = false;
     renderRoomsList();
     el('chatEmptyState').classList.add('hidden');
     el('chatWorkspace').classList.remove('hidden');
+    startPresenceHeartbeat(scopedKey);
 
     try {
       const data = await CO.api('/api/web/sessions/messages?scoped_key=' + encodeURIComponent(scopedKey));
@@ -523,6 +680,8 @@
       if (selectedScopedKey) {
         const activeMatch = activeRooms.find((r) => r.scoped_key === selectedScopedKey);
         if (!activeMatch) {
+          stopPresenceHeartbeat();
+          clearTypingPeers();
           selectedScopedKey = null;
           currentMessages = [];
           currentAnnouncements = [];
@@ -570,7 +729,11 @@
         renderMessages(nearBottom);
       }
       renderRoomHeader(keyAtStart, data.online_members || [], data.game_name);
-    } catch (_) {}
+    } catch (e) {
+      if (e && (e.status === 403 || e.status === 404)) {
+        loadSessions();
+      }
+    }
   }
 
   function scheduleRoomsRefresh() {
@@ -590,6 +753,9 @@
     renderRoomsList();
 
     if (selectedScopedKey === scopedKey) {
+      if (message && message.author && message.author.id && typingPeers.delete(message.author.id)) {
+        renderTypingIndicator();
+      }
       if (!currentMessages.some((m) => m.id === message.id)) {
         const nearBottom = (chatFeed.scrollHeight - chatFeed.scrollTop - chatFeed.clientHeight) < 80;
         if (currentMessages.length === 0 && currentAnnouncements.length === 0) {
@@ -647,6 +813,7 @@
       });
       msgInput.value = '';
       updateCharCounter();
+      sendTypingSignal(false);
       if (res && res.message) {
         handleIncomingRoomMessage(selectedScopedKey, res.message);
         chatFeed.scrollTop = chatFeed.scrollHeight;
@@ -737,7 +904,28 @@
     if (selectedScopedKey) selectRoom(selectedScopedKey);
   });
   el('composerForm').addEventListener('submit', sendMessage);
-  msgInput.addEventListener('input', updateCharCounter);
+  msgInput.addEventListener('input', () => {
+    updateCharCounter();
+    const hasText = msgInput.value.trim().length > 0;
+    sendTypingSignal(hasText);
+  });
+  msgInput.addEventListener('blur', () => {
+    sendTypingSignal(false);
+  });
+  window.addEventListener('pagehide', () => {
+    if (selectedScopedKey) {
+      sendTypingSignal(false, true);
+      sendPresence(selectedScopedKey, false, true);
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!isWebUser || !selectedScopedKey) return;
+    if (document.hidden) {
+      sendTypingSignal(false);
+    } else if (selectedProfileUserId) {
+      sendPresence(selectedScopedKey, true);
+    }
+  });
 
   selectedProfileUserId = localStorage.getItem('co_active_profile') || '';
 
@@ -767,6 +955,8 @@
       if (!isWebUser) return;
       if (evt.type === 'room_message' && evt.scoped_key && evt.message) {
         handleIncomingRoomMessage(evt.scoped_key, evt.message);
+      } else if (evt.type === 'room_typing' && evt.scoped_key) {
+        handleIncomingTyping(evt);
       } else if (evt.type === 'room_announcement' && evt.announcement) {
         handleIncomingAnnouncement(evt.scoped_key, evt.announcement);
       } else if (evt.type === 'announcement_removed' && evt.announcement_id) {

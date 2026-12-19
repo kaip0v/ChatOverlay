@@ -3,15 +3,15 @@ use crate::config::{
     load_or_create_device_key, load_refresh_token_for, set_windows_autostart, AppConfig,
 };
 use crate::emoji::{active_emoji_query, EmojiRegistry, TextOrEmoji};
-use crate::game_adapter::GameLogAdapter;
+use crate::game_adapter::{build_on_demand_roblox_diagnostics, GameLogAdapter};
 use crate::hwid::compute_hwid_hash;
 use crate::i18n::{apply_language_pref, current_lang, t, AppLanguage, Lang};
-use crate::logger::export_log_for_viewing;
+use crate::logger::register_diagnostic_provider;
 use crate::net::{NetCommand, NetEvent, NetHandle};
 use crate::discord_rpc::{DiscordRpcHandle, RpcSnapshot};
 use crate::tray::{TrayAction, TrayHandle};
 use crate::updater::{CURRENT_VERSION, GITHUB_RELEASES_URL};
-use crate::win32::{OverlayWin32, TargetWindowState};
+use crate::win32::{list_roblox_processes, OverlayWin32, TargetWindowState};
 use chatoverlay_shared::{
     dm_room_id, parse_nick_color, procedural_nick_rgb, AdminBanRequest, AdminReportView,
     AnnouncementKind, ChatAnnouncement, ChatMessage, MessageKind, NickColorSpec, UpdateManifest,
@@ -149,6 +149,7 @@ struct TypingPeer {
     display_name: String,
     custom_nick: Option<String>,
     external_username: Option<String>,
+    from_web: bool,
     expires_at: Instant,
 }
 
@@ -276,6 +277,26 @@ pub struct ChatOverlayApp {
     web_link_code_input: String,
     web_link_busy: bool,
     active_room_site_visible: bool,
+    diag_state: Arc<std::sync::Mutex<LiveDiagState>>,
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+struct LiveDiagState {
+    ws_connected: bool,
+    server_unreachable: bool,
+    active_room_id: Option<String>,
+    room_online_count: u32,
+    user_id: Option<String>,
+    username: Option<String>,
+    external_user_id: Option<String>,
+    game_place_id: Option<String>,
+    game_job_id: Option<String>,
+    game_user_id: Option<String>,
+    game_username: Option<String>,
+    only_when_game_active: bool,
+    target_process_name: String,
+    target_running_and_visible: bool,
+    target_foreground: bool,
 }
 
 struct E2eVisualDriver {
@@ -436,6 +457,47 @@ impl ChatOverlayApp {
         let edge_blur = EdgeBlurRenderer::new(cc.gl.as_ref());
         tracing::info!(gl_blur = edge_blur.is_available(), "Initialized edge blur renderer");
 
+        let diag_state = Arc::new(std::sync::Mutex::new(LiveDiagState::default()));
+        {
+            let diag_ref = Arc::clone(&diag_state);
+            register_diagnostic_provider(Arc::new(move || {
+                let mut out = String::new();
+                if let Ok(st) = diag_ref.lock() {
+                    out.push_str(&format!(
+                        "ws_connected={} server_unreachable={} active_room_id={:?} room_online_count={}\n",
+                        st.ws_connected, st.server_unreachable, st.active_room_id, st.room_online_count
+                    ));
+                    out.push_str(&format!(
+                        "auth_user_id={:?} auth_username={:?} auth_ext_id={:?}\n",
+                        st.user_id, st.username, st.external_user_id
+                    ));
+                    out.push_str(&format!(
+                        "game_state: place_id={:?} job_id={:?} game_user_id={:?} game_username={:?}\n",
+                        st.game_place_id, st.game_job_id, st.game_user_id, st.game_username
+                    ));
+                    out.push_str(&format!(
+                        "window_watch: target={:?} only_when_game_active={} visible={} fg={}\n",
+                        st.target_process_name,
+                        st.only_when_game_active,
+                        st.target_running_and_visible,
+                        st.target_foreground
+                    ));
+                }
+                let procs = list_roblox_processes();
+                if procs.is_empty() {
+                    out.push_str("roblox_processes: <none>\n");
+                } else {
+                    let list: Vec<String> = procs
+                        .into_iter()
+                        .map(|(pid, name)| format!("{name}({pid})"))
+                        .collect();
+                    out.push_str(&format!("roblox_processes: {}\n", list.join(", ")));
+                }
+                out.push_str(&build_on_demand_roblox_diagnostics());
+                out
+            }));
+        }
+
         Self {
             config,
             win32,
@@ -519,6 +581,7 @@ impl ChatOverlayApp {
             web_link_code_input: String::new(),
             web_link_busy: false,
             active_room_site_visible: true,
+            diag_state,
         }
     }
 
@@ -786,21 +849,27 @@ impl ChatOverlayApp {
         earliest.map(|t| t.saturating_duration_since(now))
     }
 
-    fn active_typing_names_for_tab(&self) -> Vec<String> {
+    fn active_typing_peers_for_tab(&self) -> (Vec<String>, bool) {
         let Some(rid) = self.current_target_room_id() else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let Some(map) = self.typing_peers.get(&rid) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let now = Instant::now();
+        let mut any_from_web = false;
         let mut names: Vec<String> = map
             .values()
             .filter(|p| p.expires_at > now)
-            .map(|p| p.display_nick(self.config.show_username).to_string())
+            .map(|p| {
+                if p.from_web {
+                    any_from_web = true;
+                }
+                p.display_nick(self.config.show_username).to_string()
+            })
             .collect();
         names.sort_by_key(|a| a.to_lowercase());
-        names
+        (names, any_from_web)
     }
 
     fn find_local_pm_peer(&self, target: &str) -> Option<UserSummary> {
@@ -1354,6 +1423,7 @@ impl ChatOverlayApp {
                     custom_nick,
                     external_username,
                     is_typing,
+                    from_web,
                 } => {
                     let my_id = self
                         .current_user
@@ -1372,6 +1442,7 @@ impl ChatOverlayApp {
                                 display_name,
                                 custom_nick,
                                 external_username,
+                                from_web,
                                 expires_at: Instant::now() + Duration::from_secs(6),
                             },
                         );
@@ -1638,6 +1709,7 @@ impl ChatOverlayApp {
                     verified_note: None,
                     web_linked: false,
                     can_hide_server: false,
+                    from_web: false,
                 };
                 self.current_user = Some(seed_user.clone());
                 self.messages.push_back(ChatMessage {
@@ -1672,6 +1744,7 @@ impl ChatOverlayApp {
                         verified_note: None,
                         web_linked: false,
                         can_hide_server: false,
+                        from_web: false,
                     },
                     text: "*достаёт ключи от Bayro и заводит двигатель*".into(),
                     kind: MessageKind::RpAction,
@@ -1701,6 +1774,7 @@ impl ChatOverlayApp {
                         verified_note: None,
                         web_linked: false,
                         can_hide_server: false,
+                        from_web: false,
                     },
                     text: "// @Tester1 всё ровно работает".into(),
                     kind: MessageKind::Ooc,
@@ -1768,6 +1842,7 @@ impl ChatOverlayApp {
                 verified_note: None,
                 web_linked: false,
                 can_hide_server: false,
+                from_web: false,
             });
             self.messages.push_back(ChatMessage {
                 id: "e2e-1".into(),
@@ -1801,6 +1876,7 @@ impl ChatOverlayApp {
                     verified_note: None,
                     web_linked: false,
                     can_hide_server: false,
+                    from_web: false,
                 },
                 text: "*достаёт ключи от Bayro и заводит двигатель*".into(),
                 kind: MessageKind::RpAction,
@@ -1830,6 +1906,7 @@ impl ChatOverlayApp {
                     verified_note: None,
                     web_linked: false,
                     can_hide_server: false,
+                    from_web: false,
                 },
                 text: "// @Tester1 всё ровно работает".into(),
                 kind: MessageKind::Ooc,
@@ -1937,6 +2014,7 @@ impl ChatOverlayApp {
                         verified_note: None,
                         web_linked: false,
                         can_hide_server: false,
+                        from_web: false,
                     });
                     self.messages.push_back(ChatMessage {
                         id: format!("e2e-extra-{idx}"),
@@ -1957,6 +2035,7 @@ impl ChatOverlayApp {
                             display_name: "Alex_RP".into(),
                             custom_nick: None,
                             external_username: None,
+                            from_web: false,
                             expires_at: Instant::now() + Duration::from_secs(5),
                         },
                     );
@@ -2023,6 +2102,48 @@ impl ChatOverlayApp {
         let target = self
             .win32
             .query_target_window(&self.config.target_process_name);
+        if let Ok(mut ds) = self.diag_state.try_lock() {
+            let cur_uid = self.current_user.as_ref().map(|u| u.id.as_str());
+            let cur_uname = self.current_user.as_ref().map(|u| u.username.as_str());
+            let cur_ext = self
+                .current_user
+                .as_ref()
+                .and_then(|u| u.external_user_id.as_deref());
+            let dirty = ds.ws_connected != self.ws_connected
+                || ds.server_unreachable != self.server_unreachable
+                || ds.active_room_id != self.active_room_id
+                || ds.room_online_count != self.room_online_count
+                || ds.user_id.as_deref() != cur_uid
+                || ds.username.as_deref() != cur_uname
+                || ds.external_user_id.as_deref() != cur_ext
+                || ds.game_place_id != self.game_logs.state.place_id
+                || ds.game_job_id != self.game_logs.state.job_id
+                || ds.game_user_id != self.game_logs.state.game_user_id
+                || ds.game_username != self.game_logs.state.game_username
+                || ds.only_when_game_active != self.config.only_when_game_active
+                || ds.target_process_name != self.config.target_process_name
+                || ds.target_running_and_visible != target.running_and_visible
+                || ds.target_foreground != target.foreground;
+            if dirty {
+                *ds = LiveDiagState {
+                    ws_connected: self.ws_connected,
+                    server_unreachable: self.server_unreachable,
+                    active_room_id: self.active_room_id.clone(),
+                    room_online_count: self.room_online_count,
+                    user_id: cur_uid.map(str::to_string),
+                    username: cur_uname.map(str::to_string),
+                    external_user_id: cur_ext.map(str::to_string),
+                    game_place_id: self.game_logs.state.place_id.clone(),
+                    game_job_id: self.game_logs.state.job_id.clone(),
+                    game_user_id: self.game_logs.state.game_user_id.clone(),
+                    game_username: self.game_logs.state.game_username.clone(),
+                    only_when_game_active: self.config.only_when_game_active,
+                    target_process_name: self.config.target_process_name.clone(),
+                    target_running_and_visible: target.running_and_visible,
+                    target_foreground: target.foreground,
+                };
+            }
+        }
         let in_inst_room = self
             .active_room_id
             .as_deref()
@@ -2986,18 +3107,20 @@ impl ChatOverlayApp {
 
                             // Typing indicator: crisp text floating directly over localized feathered blur
                             // (only blurred when chat backdrop is active; passive mode sits below feed_rect with zero blur).
-                            let typing_names = if self.config.show_typing_indicator {
-                                self.active_typing_names_for_tab()
+                            let (typing_names, typing_from_web) = if self.config.show_typing_indicator {
+                                self.active_typing_peers_for_tab()
                             } else {
-                                Vec::new()
+                                (Vec::new(), false)
                             };
                             if !typing_names.is_empty() {
                                 let typ_font = semibold_font(11.5 * scale);
+                                let globe_sz = 11.5 * scale;
+                                let globe_pad = if typing_from_web { globe_sz + 4.0 * scale } else { 0.0 };
                                 let typ_label = format_typing_indicator_label(
                                     ctx,
                                     &typing_names,
                                     &typ_font,
-                                    (chat_width - 36.0 * scale).max(80.0),
+                                    (chat_width - 36.0 * scale - globe_pad).max(80.0),
                                 );
                                 let typ_y_off = egui::lerp((22.0 * scale)..=(-6.0 * scale), fade);
                                 let typ_origin =
@@ -3009,16 +3132,17 @@ impl ChatOverlayApp {
                                         Color32::from_rgb(0xF2, 0xF5, 0xFA),
                                     )
                                 });
+                                let typ_shadow_color = Color32::from_rgba_unmultiplied(
+                                    0,
+                                    0,
+                                    0,
+                                    if fade > 0.03 { 150 } else { 215 },
+                                );
                                 let typ_shadow_galley = ctx.fonts(|f| {
                                     f.layout_no_wrap(
                                         typ_label.clone(),
                                         typ_font.clone(),
-                                        Color32::from_rgba_unmultiplied(
-                                            0,
-                                            0,
-                                            0,
-                                            if fade > 0.03 { 150 } else { 215 },
-                                        ),
+                                        typ_shadow_color,
                                     )
                                 });
                                 let typ_area = egui::Area::new(egui::Id::new("overlay_typing_indicator"))
@@ -3028,16 +3152,24 @@ impl ChatOverlayApp {
                                     .interactable(false)
                                     .show(ctx, |ui| {
                                         let (rect, _) = ui.allocate_exact_size(
-                                            typ_galley.size() + Vec2::new(0.0, 2.0 * scale),
+                                            typ_galley.size() + Vec2::new(globe_pad, 2.0 * scale),
                                             egui::Sense::hover(),
                                         );
                                         let p = ui.painter();
+                                        if typing_from_web {
+                                            let gc = Pos2::new(
+                                                rect.min.x + globe_sz * 0.5,
+                                                rect.min.y + typ_galley.size().y * 0.5,
+                                            );
+                                            draw_web_globe_icon_at(p, gc, globe_sz, scale, typ_shadow_color);
+                                        }
+                                        let text_min = rect.min + Vec2::new(globe_pad, 0.0);
                                         p.galley(
-                                            rect.min + Vec2::new(0.8 * scale, 1.0 * scale),
+                                            text_min + Vec2::new(0.8 * scale, 1.0 * scale),
                                             typ_shadow_galley,
                                             Color32::TRANSPARENT,
                                         );
-                                        p.galley(rect.min, typ_galley, Color32::TRANSPARENT);
+                                        p.galley(text_min, typ_galley, Color32::TRANSPARENT);
                                     });
                                 let typ_rect = typ_area.response.rect;
                                 if fade > 0.03 {
@@ -4409,7 +4541,7 @@ impl ChatOverlayApp {
                     .into_iter()
                     .flatten()
                     .filter_map(parse_nick_color)
-                    .any(|s| matches!(s, NickColorSpec::Shimmer(_)))
+                    .any(|s| s.is_shimmer())
                 })
                 .unwrap_or(false);
         if should_show {
@@ -4467,6 +4599,12 @@ impl ChatOverlayApp {
                 schedule_min(dur + Duration::from_millis(20));
             }
 
+            if self.active_room_id.is_none()
+                && !self.config.target_process_name.trim().is_empty()
+            {
+                schedule_min(Duration::from_millis(500));
+            }
+
             if let Some(dur) = next_wake {
                 ctx.request_repaint_after(dur);
             }
@@ -4484,7 +4622,7 @@ impl ChatOverlayApp {
         ));
     }
 
-    /// Renders a user's `[custom_prefix / badge] + [colored nick] + [custom_suffix / verified]` row.
+    /// Renders a user's `[web_globe] + [custom_prefix / badge] + [colored nick] + [custom_suffix / verified]` row.
     fn render_user_nick_line(
         &self,
         ui: &mut egui::Ui,
@@ -4492,6 +4630,7 @@ impl ChatOverlayApp {
         scale: f32,
         font: &FontId,
         time_sec: f64,
+        show_web_globe: bool,
     ) {
         let shown_nick = effective_user_nick(author, self.config.show_username);
         let nick_spec = resolve_nick_spec(
@@ -4524,8 +4663,35 @@ impl ChatOverlayApp {
         };
         let show_verified = custom_suffix.is_none() && author.verified && !author.hide_verification;
 
+        let expanded_nick = self.emoji.replace_shortcodes_in_text(shown_nick);
+        let (prefix_span, nick_span, suffix_span) = compute_joined_spans(
+            custom_prefix.as_deref(),
+            &custom_prefix_spec,
+            &expanded_nick,
+            &nick_spec,
+            custom_suffix.as_deref(),
+            &custom_suffix_spec,
+            &self.emoji,
+        );
+
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            if show_web_globe {
+                let (gr, g_resp) = ui.allocate_exact_size(Vec2::splat(badge_sz), egui::Sense::hover());
+                draw_web_globe_icon_at(
+                    ui.painter(),
+                    gr.center(),
+                    badge_sz,
+                    scale,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                );
+                let _ = show_extend_hover_tip(
+                    g_resp,
+                    t("Сейчас в сеансе с браузера", "Currently in session from browser"),
+                    scale,
+                );
+                ui.add_space(4.0 * scale);
+            }
             if let Some(ref pref) = custom_prefix {
                 let mut job = egui::text::LayoutJob::default();
                 let mut cur = 0usize;
@@ -4536,6 +4702,7 @@ impl ChatOverlayApp {
                     " ",
                     font,
                     &custom_prefix_spec,
+                    prefix_span,
                     &self.emoji,
                     &emoji_sp,
                     time_sec,
@@ -4553,7 +4720,6 @@ impl ChatOverlayApp {
                 ui.add_space(4.0 * scale);
             }
 
-            let expanded_nick = self.emoji.replace_shortcodes_in_text(shown_nick);
             let mut job = egui::text::LayoutJob::default();
             let mut cursor = 0usize;
             let mut emoji_pos = Vec::new();
@@ -4563,6 +4729,7 @@ impl ChatOverlayApp {
                 "",
                 font,
                 &nick_spec,
+                nick_span,
                 &self.emoji,
                 &emoji_sp,
                 time_sec,
@@ -4602,6 +4769,7 @@ impl ChatOverlayApp {
                     "",
                     font,
                     &custom_suffix_spec,
+                    suffix_span,
                     &self.emoji,
                     &emoji_sp,
                     time_sec,
@@ -4709,7 +4877,7 @@ impl ChatOverlayApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 let header_font = semibold_font(12.5 * scale);
-                                self.render_user_nick_line(ui, &menu.message.author, scale, &header_font, time_sec);
+                                self.render_user_nick_line(ui, &menu.message.author, scale, &header_font, time_sec, false);
                                 ui.label(
                                     RichText::new(format!("@{secondary_handle} • ID: {ext_id}"))
                                         .size(10.5 * scale)
@@ -5066,6 +5234,7 @@ impl ChatOverlayApp {
                                                                     scale,
                                                                     &nick_font,
                                                                     time_sec,
+                                                                    member.from_web,
                                                                 );
                                                                 let handle = member
                                                                     .external_username
@@ -5318,17 +5487,33 @@ impl ChatOverlayApp {
                                 let preview_font = semibold_font(14.5 * scale);
                                 let preview_emoji_sz = (14.5 * scale * 1.12).max(13.0 * scale);
                                 let (preview_sp, preview_sp_w) = badge_spacer_text(ui, &preview_font, preview_emoji_sz);
-                                if let Some(ref pref) = custom_prefix {
-                                    let exp_pref = self.emoji.replace_shortcodes_in_text(pref.trim());
+                                let exp_pref = custom_prefix
+                                    .as_deref()
+                                    .map(|p| self.emoji.replace_shortcodes_in_text(p.trim()));
+                                let exp_nick = self.emoji.replace_shortcodes_in_text(nick);
+                                let exp_suf = custom_suffix
+                                    .as_deref()
+                                    .map(|s| self.emoji.replace_shortcodes_in_text(s.trim()));
+                                let (prefix_span, nick_span, suffix_span) = compute_joined_spans(
+                                    exp_pref.as_deref(),
+                                    &custom_prefix_spec,
+                                    &exp_nick,
+                                    &nick_spec,
+                                    exp_suf.as_deref(),
+                                    &custom_suffix_spec,
+                                    &self.emoji,
+                                );
+                                if let Some(ref exp_pref) = exp_pref {
                                     let mut pref_job = egui::text::LayoutJob::default();
                                     let mut cur = 0usize;
                                     let mut ep = Vec::new();
                                     append_nickname_with_spec(
                                         &mut pref_job,
-                                        &exp_pref,
+                                        exp_pref,
                                         " ",
                                         &preview_font,
                                         &custom_prefix_spec,
+                                        prefix_span,
                                         &self.emoji,
                                         &preview_sp,
                                         time_sec,
@@ -5344,7 +5529,6 @@ impl ChatOverlayApp {
                                     draw_badge_icon(ui, badge_id, scale * 1.05);
                                     ui.add_space(5.0 * scale);
                                 }
-                                let exp_nick = self.emoji.replace_shortcodes_in_text(nick);
                                 let mut nick_job = egui::text::LayoutJob::default();
                                 let mut n_cur = 0usize;
                                 let mut n_ep = Vec::new();
@@ -5354,6 +5538,7 @@ impl ChatOverlayApp {
                                     "",
                                     &preview_font,
                                     &nick_spec,
+                                    nick_span,
                                     &self.emoji,
                                     &preview_sp,
                                     time_sec,
@@ -5365,8 +5550,7 @@ impl ChatOverlayApp {
                                 let (n_r, _) = ui.allocate_exact_size(n_galley.size(), egui::Sense::hover());
                                 ui.painter().galley(n_r.min, n_galley.clone(), Color32::TRANSPARENT);
                                 draw_galley_emojis(ui.painter(), n_r.min, &n_galley, &self.emoji, &n_ep, preview_emoji_sz, preview_sp_w);
-                                if let Some(ref suf) = custom_suffix {
-                                    let exp_suf = self.emoji.replace_shortcodes_in_text(suf.trim());
+                                if let Some(ref exp_suf) = exp_suf {
                                     let mut suf_job = egui::text::LayoutJob::default();
                                     suf_job.append(
                                         " ",
@@ -5381,10 +5565,11 @@ impl ChatOverlayApp {
                                     let mut s_ep = Vec::new();
                                     append_nickname_with_spec(
                                         &mut suf_job,
-                                        &exp_suf,
+                                        exp_suf,
                                         "",
                                         &preview_font,
                                         &custom_suffix_spec,
+                                        suffix_span,
                                         &self.emoji,
                                         &preview_sp,
                                         time_sec,
@@ -5888,23 +6073,6 @@ impl ChatOverlayApp {
                         self.config.save();
                         self.modal = ModalPanel::None;
                         self.win32.return_focus_to_game();
-                    }
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(t("Лог", "Log"))
-                                    .size(12.0 * scale)
-                                    .color(Color32::WHITE),
-                            )
-                            .corner_radius(btn_rounding),
-                        )
-                        .on_hover_text(t("Открыть ChatOverlay.log", "Open ChatOverlay.log"))
-                        .clicked()
-                    {
-                        let _ = std::process::Command::new("notepad.exe")
-                            .arg(export_log_for_viewing())
-                            .spawn();
                     }
 
                     if let Some(manifest) = self.available_update.clone() {
@@ -6536,9 +6704,18 @@ fn render_message_row(
     let custom_suffix_spec = resolve_tag_spec(msg.author.custom_suffix_color.as_deref());
     let expanded_nick = emoji.replace_shortcodes_in_text(shown_nick);
     let shown_nick_ref = expanded_nick.as_str();
-    let is_shimmer = matches!(nick_spec, NickColorSpec::Shimmer(_))
-        || (custom_prefix.is_some() && matches!(custom_prefix_spec, NickColorSpec::Shimmer(_)))
-        || (custom_suffix.is_some() && matches!(custom_suffix_spec, NickColorSpec::Shimmer(_)));
+    let is_shimmer = nick_spec.is_shimmer()
+        || (custom_prefix.is_some() && custom_prefix_spec.is_shimmer())
+        || (custom_suffix.is_some() && custom_suffix_spec.is_shimmer());
+    let (prefix_span, nick_span, suffix_span) = compute_joined_spans(
+        custom_prefix,
+        &custom_prefix_spec,
+        shown_nick_ref,
+        &nick_spec,
+        custom_suffix,
+        &custom_suffix_spec,
+        emoji,
+    );
 
     let effective_badge = if custom_prefix.is_some() {
         None
@@ -6618,6 +6795,7 @@ fn render_message_row(
             trailing,
             &nick_font,
             spec,
+            None,
             emoji,
             &emoji_spacer_str,
             time_sec,
@@ -6698,6 +6876,7 @@ fn render_message_row(
                     " ",
                     &nick_font,
                     &custom_prefix_spec,
+                    prefix_span,
                     emoji,
                     &emoji_spacer_str,
                     time_sec,
@@ -6725,6 +6904,7 @@ fn render_message_row(
                     "",
                     &nick_font,
                     &nick_spec,
+                    nick_span,
                     emoji,
                     &emoji_spacer_str,
                     time_sec,
@@ -6748,6 +6928,7 @@ fn render_message_row(
                     ": ",
                     &nick_font,
                     &custom_suffix_spec,
+                    suffix_span,
                     emoji,
                     &emoji_spacer_str,
                     time_sec,
@@ -6762,6 +6943,7 @@ fn render_message_row(
                     "",
                     &nick_font,
                     &nick_spec,
+                    nick_span,
                     emoji,
                     &emoji_spacer_str,
                     time_sec,
@@ -6793,7 +6975,14 @@ fn render_message_row(
                 let colon_col = if is_shadow {
                     shadow_color
                 } else {
-                    nick_end_color(&nick_spec, time_sec)
+                    nick_span
+                        .map(|sp| {
+                            let n_units = count_nick_units(shown_nick_ref, emoji);
+                            let end_t = (sp.offset + n_units.saturating_sub(1)) as f32
+                                / sp.total.saturating_sub(1).max(1) as f32;
+                            sample_spec_color(&nick_spec, end_t, time_sec)
+                        })
+                        .unwrap_or_else(|| nick_end_color(&nick_spec, time_sec))
                 };
                 job.append(
                     ": ",
@@ -6812,6 +7001,7 @@ fn render_message_row(
                     ": ",
                     &nick_font,
                     &nick_spec,
+                    nick_span,
                     emoji,
                     &emoji_spacer_str,
                     time_sec,
@@ -6916,7 +7106,7 @@ fn render_message_row(
                 );
                 draw_badge_icon_at(p, badge_center, badge_sz, badge_id);
                 let hit = Rect::from_center_size(badge_center, Vec2::splat(badge_sz + 5.0 * scale));
-                record_prefix_tip(hit, format!("{}: {}", t("Значок", "Badge"), badge_label(badge_id)));
+                record_prefix_tip(hit, badge_label(badge_id).to_string());
             }
         }
         let nick_x_off = dm_w + offline_spacer_w + web_spacer_w + custom_prefix_w + badge_spacer_w;
@@ -7484,6 +7674,81 @@ fn draw_web_globe_icon_at(
     paint_pass(c, col, sw, inner_sw);
 }
 
+/// High-quality premultiplied-alpha area-average downsampler for crisp small UI badges.
+/// Prevents OpenGL non-mipmapped `GL_LINEAR` aliasing when shrinking 64x64 PNGs to ~13-18px.
+fn downsample_rgba_area_premultiplied(
+    src_rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return src_rgba.to_vec();
+    }
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    let scale_x = src_w as f32 / dst_w as f32;
+    let scale_y = src_h as f32 / dst_h as f32;
+
+    for dy in 0..dst_h {
+        let sy0 = dy as f32 * scale_y;
+        let sy1 = (dy + 1) as f32 * scale_y;
+        let iy0 = (sy0.floor() as usize).min(src_h - 1);
+        let iy1 = ((sy1.ceil() as usize).saturating_sub(1)).min(src_h - 1);
+
+        for dx in 0..dst_w {
+            let sx0 = dx as f32 * scale_x;
+            let sx1 = (dx + 1) as f32 * scale_x;
+            let ix0 = (sx0.floor() as usize).min(src_w - 1);
+            let ix1 = ((sx1.ceil() as usize).saturating_sub(1)).min(src_w - 1);
+
+            let mut acc_r = 0.0_f32;
+            let mut acc_g = 0.0_f32;
+            let mut acc_b = 0.0_f32;
+            let mut acc_a = 0.0_f32;
+            let mut acc_w = 0.0_f32;
+
+            for iy in iy0..=iy1 {
+                let wy = (sy1.min((iy + 1) as f32) - sy0.max(iy as f32)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                for ix in ix0..=ix1 {
+                    let wx = (sx1.min((ix + 1) as f32) - sx0.max(ix as f32)).max(0.0);
+                    let w = wx * wy;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let idx = (iy * src_w + ix) * 4;
+                    let a = src_rgba[idx + 3] as f32;
+                    let a_norm = a / 255.0;
+                    acc_r += src_rgba[idx] as f32 * a_norm * w;
+                    acc_g += src_rgba[idx + 1] as f32 * a_norm * w;
+                    acc_b += src_rgba[idx + 2] as f32 * a_norm * w;
+                    acc_a += a * w;
+                    acc_w += w;
+                }
+            }
+
+            let out_idx = (dy * dst_w + dx) * 4;
+            if acc_w > 0.0 {
+                let a_out = acc_a / acc_w;
+                if a_out > 0.5 {
+                    let inv_a = 255.0 / (a_out * acc_w);
+                    out[out_idx] = (acc_r * inv_a).round().clamp(0.0, 255.0) as u8;
+                    out[out_idx + 1] = (acc_g * inv_a).round().clamp(0.0, 255.0) as u8;
+                    out[out_idx + 2] = (acc_b * inv_a).round().clamp(0.0, 255.0) as u8;
+                    out[out_idx + 3] = a_out.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Client-side badge icon registry mapped from short server string IDs.
 fn draw_badge_icon_at(p: &egui::Painter, c: Pos2, size: f32, badge_id: &str) {
     let rect = Rect::from_center_size(c, Vec2::splat(size));
@@ -7516,18 +7781,34 @@ fn draw_badge_icon_at(p: &egui::Painter, c: Pos2, size: f32, badge_id: &str) {
             p.circle_filled(p3, cap_r, Color32::WHITE);
         }
         "tolyan" => {
-            let tex_id = egui::Id::new("badge_tolyan_tex");
+            let ppp = p.ctx().pixels_per_point().max(0.5);
+            let target_px = (size * ppp).round().clamp(12.0, 64.0) as usize;
+            let tex_id = egui::Id::new(("badge_tolyan_tex_px", target_px));
             let tex_opt: Option<egui::TextureHandle> = p
                 .ctx()
                 .data(|d| d.get_temp(tex_id))
                 .or_else(|| {
                     let icon = eframe::icon_data::from_png_bytes(TOLYAN_BADGE_PNG).ok()?;
-                    let img = egui::ColorImage::from_rgba_unmultiplied(
-                        [icon.width as usize, icon.height as usize],
-                        &icon.rgba,
-                    );
+                    let src_w = icon.width as usize;
+                    let src_h = icon.height as usize;
+                    let (final_w, final_h, rgba) = if src_w > target_px || src_h > target_px {
+                        (
+                            target_px,
+                            target_px,
+                            downsample_rgba_area_premultiplied(
+                                &icon.rgba,
+                                src_w,
+                                src_h,
+                                target_px,
+                                target_px,
+                            ),
+                        )
+                    } else {
+                        (src_w, src_h, icon.rgba)
+                    };
+                    let img = egui::ColorImage::from_rgba_unmultiplied([final_w, final_h], &rgba);
                     let tex = p.ctx().load_texture(
-                        "badge_tolyan",
+                        format!("badge_tolyan_{target_px}"),
                         img,
                         egui::TextureOptions::LINEAR,
                     );
@@ -7535,9 +7816,15 @@ fn draw_badge_icon_at(p: &egui::Painter, c: Pos2, size: f32, badge_id: &str) {
                     Some(tex)
                 });
             if let Some(tex) = tex_opt {
+                let snapped_min = Pos2::new(
+                    (rect.left() * ppp).round() / ppp,
+                    (rect.top() * ppp).round() / ppp,
+                );
+                let snapped_sz = Vec2::splat(target_px as f32 / ppp);
+                let snapped_rect = Rect::from_min_size(snapped_min, snapped_sz);
                 p.image(
                     tex.id(),
-                    rect,
+                    snapped_rect,
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
@@ -7822,12 +8109,85 @@ fn sample_shimmer_rgb(stops: &[[u8; 3]], t: f32, time_sec: f64) -> Color32 {
     lerp_rgb(stops[idx], stops[next_idx], local_t)
 }
 
-fn nick_end_color(spec: &NickColorSpec, time_sec: f64) -> Color32 {
+fn sample_shimmer_full_rgb(stops: &[[u8; 3]], t: f32, time_sec: f64) -> Color32 {
+    if stops.is_empty() {
+        return Color32::WHITE;
+    }
+    if stops.len() == 1 {
+        return Color32::from_rgb(stops[0][0], stops[0][1], stops[0][2]);
+    }
+    let m = stops.len();
+    // Spread stops 1..m once across t in [0, 1] without periodic wave compression
+    let span = (m - 1) as f32 / (m as f32);
+    let phase = (time_sec * 0.35) as f32;
+    let u = (t.clamp(0.0, 1.0) * span - phase).rem_euclid(1.0);
+    let scaled = u * (m as f32);
+    let idx = (scaled.floor() as usize) % m;
+    let next_idx = (idx + 1) % m;
+    let local_t = scaled - scaled.floor();
+    lerp_rgb(stops[idx], stops[next_idx], local_t)
+}
+
+fn sample_spec_color(spec: &NickColorSpec, t: f32, time_sec: f64) -> Color32 {
     match spec {
         NickColorSpec::Solid(rgb) => Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-        NickColorSpec::Gradient(stops) => sample_gradient_rgb(stops, 1.0),
-        NickColorSpec::Shimmer(stops) => sample_shimmer_rgb(stops, 1.0, time_sec),
+        NickColorSpec::Gradient(stops) | NickColorSpec::GradientFull(stops) => {
+            sample_gradient_rgb(stops, t)
+        }
+        NickColorSpec::Shimmer(stops) => sample_shimmer_rgb(stops, t, time_sec),
+        NickColorSpec::ShimmerFull(stops) => sample_shimmer_full_rgb(stops, t, time_sec),
     }
+}
+
+fn nick_end_color(spec: &NickColorSpec, time_sec: f64) -> Color32 {
+    sample_spec_color(spec, 1.0, time_sec)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NickSpan {
+    offset: usize,
+    total: usize,
+}
+
+fn count_nick_units(text: &str, emoji: &EmojiRegistry) -> usize {
+    emoji
+        .split_text(text)
+        .into_iter()
+        .map(|p| match p {
+            TextOrEmoji::Text(s) => s.chars().count(),
+            TextOrEmoji::Emoji { .. } => 1,
+        })
+        .sum()
+}
+
+fn compute_joined_spans(
+    custom_prefix: Option<&str>,
+    prefix_spec: &NickColorSpec,
+    nick: &str,
+    nick_spec: &NickColorSpec,
+    custom_suffix: Option<&str>,
+    suffix_spec: &NickColorSpec,
+    emoji: &EmojiRegistry,
+) -> (Option<NickSpan>, Option<NickSpan>, Option<NickSpan>) {
+    if !nick_spec.is_full_span() {
+        return (None, None, None);
+    }
+    let join_prefix = custom_prefix.is_some() && prefix_spec == nick_spec;
+    let join_suffix = custom_suffix.is_some() && suffix_spec == nick_spec;
+    if !join_prefix && !join_suffix {
+        return (None, None, None);
+    }
+    let p_units = custom_prefix.map(|p| count_nick_units(p, emoji)).unwrap_or(0);
+    let n_units = count_nick_units(nick, emoji);
+    let s_units = custom_suffix.map(|s| count_nick_units(s, emoji)).unwrap_or(0);
+    let nick_offset = if join_prefix { p_units + 1 } else { 0 };
+    let suffix_offset = nick_offset + n_units + 1;
+    let total = nick_offset + n_units + if join_suffix { 1 + s_units } else { 0 };
+    (
+        join_prefix.then_some(NickSpan { offset: 0, total }),
+        Some(NickSpan { offset: nick_offset, total }),
+        join_suffix.then_some(NickSpan { offset: suffix_offset, total }),
+    )
 }
 
 fn draw_galley_emojis(
@@ -7861,6 +8221,7 @@ fn append_nickname_with_spec(
     suffix: &str,
     font: &FontId,
     spec: &NickColorSpec,
+    span_override: Option<NickSpan>,
     emoji: &EmojiRegistry,
     emoji_spacer: &str,
     time_sec: f64,
@@ -7879,7 +8240,9 @@ fn append_nickname_with_spec(
             TextOrEmoji::Emoji { .. } => 1,
         })
         .sum();
-    let denom = total_units.saturating_sub(1).max(1) as f32;
+    let span_offset = span_override.map(|s| s.offset).unwrap_or(0);
+    let span_total = span_override.map(|s| s.total).unwrap_or(total_units);
+    let denom = span_total.saturating_sub(1).max(1) as f32;
     let mut unit_idx = 0usize;
 
     for piece in pieces {
@@ -7931,16 +8294,14 @@ fn append_nickname_with_spec(
                             *char_cursor += cnt;
                             unit_idx += cnt;
                         }
-                        NickColorSpec::Gradient(stops) | NickColorSpec::Shimmer(stops) => {
-                            let is_shimmer = matches!(spec, NickColorSpec::Shimmer(_));
+                        NickColorSpec::Gradient(_)
+                        | NickColorSpec::GradientFull(_)
+                        | NickColorSpec::Shimmer(_)
+                        | NickColorSpec::ShimmerFull(_) => {
                             let mut buf = [0u8; 4];
                             for ch in sub.chars() {
-                                let t = unit_idx as f32 / denom;
-                                let col = if is_shimmer {
-                                    sample_shimmer_rgb(stops, t, time_sec)
-                                } else {
-                                    sample_gradient_rgb(stops, t)
-                                };
+                                let t = (span_offset + unit_idx) as f32 / denom;
+                                let col = sample_spec_color(spec, t, time_sec);
                                 let s = ch.encode_utf8(&mut buf);
                                 job.append(
                                     s,
@@ -7964,6 +8325,9 @@ fn append_nickname_with_spec(
     if !suffix.is_empty() {
         let suf_col = if is_shadow {
             shadow_color
+        } else if span_override.is_some() {
+            let end_t = (span_offset + total_units.saturating_sub(1)) as f32 / denom;
+            sample_spec_color(spec, end_t, time_sec)
         } else {
             nick_end_color(spec, time_sec)
         };
@@ -8084,6 +8448,7 @@ mod tests {
             verified_note: None,
             web_linked: false,
             can_hide_server: false,
+            from_web: false,
         };
         // Custom nick overrides both DisplayName and Username
         assert_eq!(effective_user_nick(&u, false), "OverrideNick");
@@ -8116,6 +8481,7 @@ mod tests {
             verified_note: None,
             web_linked: false,
             can_hide_server: false,
+            from_web: false,
         }
     }
 
@@ -8214,6 +8580,7 @@ mod tests {
             web_link_code_input: String::new(),
             web_link_busy: false,
             active_room_site_visible: true,
+            diag_state: Arc::new(std::sync::Mutex::new(LiveDiagState::default())),
         };
         (app, cmd_rx, evt_tx)
     }
@@ -8467,6 +8834,7 @@ mod tests {
             verified_note: None,
             web_linked: false,
             can_hide_server: false,
+            from_web: false,
         };
         let expanded = app.emoji.replace_shortcodes_in_text(target_author.custom_prefix.as_deref().unwrap());
         assert_eq!(expanded, "🐱");
@@ -8583,6 +8951,7 @@ mod tests {
             verified_note: None,
             web_linked: false,
             can_hide_server: false,
+            from_web: false,
         };
         app.messages.push_back(ChatMessage {
             id: "m_bob".into(),
@@ -8673,6 +9042,7 @@ mod tests {
                         display_name: "GFQ_Nazar".into(),
                         custom_nick: None,
                         external_username: Some("GFQ_Nazar".into()),
+                        from_web: false,
                         expires_at: Instant::now() + Duration::from_secs(5),
                     },
                 ),
@@ -8683,6 +9053,7 @@ mod tests {
                         display_name: "kaip0v".into(),
                         custom_nick: None,
                         external_username: Some("kaip0v".into()),
+                        from_web: false,
                         expires_at: Instant::now() + Duration::from_secs(5),
                     },
                 ),
@@ -8750,6 +9121,7 @@ mod tests {
             verified_note: None,
             web_linked: false,
             can_hide_server: false,
+            from_web: false,
         };
         let _ = evt_tx.send(NetEvent::RoomMembersInfo {
             room_id: "inst:1:1".into(),
@@ -8798,6 +9170,7 @@ mod tests {
                 verified_note: None,
                 web_linked: false,
                 can_hide_server: false,
+                from_web: false,
             },
             text: "Test message".into(),
             kind: MessageKind::Normal,
@@ -9107,6 +9480,7 @@ mod tests {
             custom_suffix_color: None,
             web_linked: false,
             can_hide_server: false,
+            from_web: false,
         };
         app.room_online_users.insert("u2".into());
         app.room_member_profiles.insert("u2".into(), peer_local.clone());
@@ -9180,6 +9554,7 @@ mod tests {
                     display_name: "TolyanFan".into(),
                     custom_nick: None,
                     external_username: None,
+                    from_web: false,
                     expires_at: Instant::now() + Duration::from_secs(5),
                 },
             );
@@ -9207,5 +9582,90 @@ mod tests {
             tooltip_above_fg,
             "autocomplete popup (Order::Tooltip) must render above typing indicator (Order::Foreground)"
         );
+    }
+
+    #[test]
+    fn downsample_rgba_preserves_opaque_center_and_transparent_corners() {
+        let mut src = vec![0u8; 64 * 64 * 4];
+        for y in 8..56 {
+            for x in 8..56 {
+                let idx = (y * 64 + x) * 4;
+                src[idx] = 200;
+                src[idx + 1] = 100;
+                src[idx + 2] = 50;
+                src[idx + 3] = 255;
+            }
+        }
+        let dst = downsample_rgba_area_premultiplied(&src, 64, 64, 14, 14);
+        assert_eq!(dst.len(), 14 * 14 * 4);
+        // Top-left corner pixel (0,0) is completely transparent
+        assert_eq!(dst[3], 0);
+        // Center pixel (7,7) is fully opaque with preserved RGB
+        let c = (7 * 14 + 7) * 4;
+        assert_eq!(dst[c], 200);
+        assert_eq!(dst[c + 1], 100);
+        assert_eq!(dst[c + 2], 50);
+        assert_eq!(dst[c + 3], 255);
+    }
+
+    #[test]
+    fn web_typing_event_and_web_member_flag_render_cleanly() {
+        let ctx = egui::Context::default();
+        install_montserrat_fonts(&ctx);
+        let (mut app, _cmd_rx, evt_tx) = make_test_app_with_events(&ctx);
+        app.active_room_id = Some("inst:1:1".into());
+        app.config.show_typing_indicator = true;
+        let mut t = 1.0_f64;
+
+        let mut web_member = test_user();
+        web_member.id = "u_web".into();
+        web_member.username = "browser_pal".into();
+        web_member.display_name = "BrowserPal".into();
+        web_member.from_web = true;
+        let _ = evt_tx.send(NetEvent::RoomMembersInfo {
+            room_id: "inst:1:1".into(),
+            members: vec![web_member],
+        });
+        let _ = evt_tx.send(NetEvent::TypingState {
+            room_id: "inst:1:1".into(),
+            user_id: "u_web".into(),
+            username: "browser_pal".into(),
+            display_name: "BrowserPal".into(),
+            custom_nick: None,
+            external_username: Some("browser_pal".into()),
+            is_typing: true,
+            from_web: true,
+        });
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+
+        let members = app.collect_online_member_profiles();
+        assert!(members.iter().any(|m| m.id == "u_web" && m.from_web));
+        let (names, from_web) = app.active_typing_peers_for_tab();
+        assert_eq!(names, vec!["BrowserPal".to_string()]);
+        assert!(from_web);
+    }
+
+    #[test]
+    fn full_span_shimmer_and_joined_tags_stretch_stops_once() {
+        let stops = vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+        assert_eq!(sample_shimmer_full_rgb(&stops, 0.0, 0.0), Color32::from_rgb(255, 0, 0));
+        assert_eq!(sample_shimmer_full_rgb(&stops, 0.5, 0.0), Color32::from_rgb(0, 255, 0));
+        assert_eq!(sample_shimmer_full_rgb(&stops, 1.0, 0.0), Color32::from_rgb(0, 0, 255));
+
+        let emoji = EmojiRegistry::load();
+        let spec = NickColorSpec::ShimmerFull(stops);
+        let (p_sp, n_sp, s_sp) = compute_joined_spans(
+            Some("[ADM]"),
+            &spec,
+            "Nick",
+            &spec,
+            Some("[VIP]"),
+            &spec,
+            &emoji,
+        );
+        // 5 + 1 + 4 + 1 + 5 = 16 units across prefix + nick + suffix
+        assert_eq!(p_sp, Some(NickSpan { offset: 0, total: 16 }));
+        assert_eq!(n_sp, Some(NickSpan { offset: 6, total: 16 }));
+        assert_eq!(s_sp, Some(NickSpan { offset: 11, total: 16 }));
     }
 }
