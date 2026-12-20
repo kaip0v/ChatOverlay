@@ -17,7 +17,7 @@
 
 [![Платформа](https://img.shields.io/badge/Платформа-Windows-0078D4.svg?style=flat-square&logo=windows&logoColor=white)](README.md)
 [![Сеть](https://img.shields.io/badge/Сеть-VPN_не_нужен-2ea44f.svg?style=flat-square&logo=shield&logoColor=white)](README.md)
-[![Размер](https://img.shields.io/badge/Размер-~15.2_МБ_(Rust)-8A2BE2.svg?style=flat-square&logo=rust&logoColor=white)](https://github.com/kaip0v/ChatOverlay/releases)
+[![Размер](https://img.shields.io/badge/Размер-~16.8_МБ_(Rust)-8A2BE2.svg?style=flat-square&logo=rust&logoColor=white)](https://github.com/kaip0v/ChatOverlay/releases)
 [![Лицензия](https://img.shields.io/badge/Лицензия-MIT-informational.svg?style=flat-square)](LICENSE)
 
 <p align="center">
@@ -75,6 +75,9 @@
 
 * **Не мешает играть:** когда вы не пишете и не наводите мышку на чат, клики свободно проходят в игру.
 * **Чат вашего сервера:** общайтесь с игроками, которые находятся с вами на одном игровом сервере.
+* **Единое меню чатов (`⋯`), ЛС и группы:** в правом верхнем углу чата собраны общий чат, личные переписки (со скрытием диалогов и автоочисткой через 7 дней неактивности) и закрытые группы до 20 участников по приглашениям с живыми статусами онлайна в игре.
+* **Два стиля чата («Обычный» и «Ретро»):** в разделе `Настройки → Вид` можно выбрать современный безрамочный интерфейс или классический ретро-стиль со шрифтом Source Sans 3, никами в `[скобках]` (включая префиксы, бейджи и галочки внутри) и серой строкой ввода со счётчиком символов.
+* **Удобный веб-чат и мобильная версия (`/sessions`):** общайтесь со своего сервера с ПК или телефона — на мобильных устройствах реализован раздельный двухэкранный режим (список серверов ↔ окно чата) с кнопкой возврата.
 * **Личные сообщения и упоминания:** нажмите правой кнопкой мыши по сообщению или введите `/pm ник` (с автодополнением по `Tab`), чтобы упомянуть игрока (`@ник`), написать в ЛС или отправить жалобу.
 * **Ролеплей-режим:** поддержка `*действий*`, `/me`, `/b` и `//`.
 * **Discord Rich Presence (по желанию):** включён по умолчанию (переключатель находится в настройках оверлея) — показывает текущую игру, её иконку, счётчик участников ChatOverlay на сервере и кнопки со ссылками на сайт и новости; на скрытых серверах детали сервера не раскрываются.
@@ -105,12 +108,12 @@
 * **Клиент Windows (`client/` → `ChatOverlay.exe`):**
   * Сборка и манифест: `client/Cargo.toml`, `client/build.rs`, `client/assets/app.rc`, `tools/build-release.ps1`
   * Исходный код: `client/src/main.rs`, `client/src/ui.rs`, `client/src/net.rs`, `client/src/win32.rs`, `client/src/blur.rs`, `client/src/game_adapter.rs`, `client/src/discord_rpc.rs`, `client/src/i18n.rs`, `client/src/tray.rs`, `client/src/config.rs`, `client/src/emoji.rs`, `client/src/hwid.rs`, `client/src/logger.rs`, `client/src/updater.rs`, `client/src/bin/release_signer.rs`
-  * Ресурсы: `client/assets/fonts/Montserrat-{Medium,SemiBold}.ttf`, `client/assets/emojis/{twemoji_32.png,twemoji_map.tsv}`, `assets/logo/*`, `assets/badges/*`
+  * Ресурсы: `client/assets/fonts/Montserrat-{Medium,SemiBold}.ttf`, `client/assets/fonts/SourceSans3-{Semibold,Bold}.ttf`, `client/assets/emojis/{twemoji_32.png,twemoji_map.tsv}`, `assets/logo/*`, `assets/badges/*`
 * **Сервер и веб-интерфейс (`server/` → `chatoverlay-server`):**
   * Манифест и конфиг: `server/Cargo.toml`, `server/.env.example`
   * Код: `server/src/main.rs`, `server/src/config.rs`, `server/src/state.rs`, `server/src/analytics.rs`, `server/src/db.rs`, `server/src/ws.rs`, `server/src/auth.rs`, `server/src/rate_limit.rs`, `server/src/error.rs`, `server/src/routes/{mod.rs,auth_routes.rs,web_routes.rs,admin_routes.rs}`
   * Встраиваемый веб-интерфейс: `server/src/{web_common,home,sessions,profile,admin_panel,legal,error}.{html,css,js}`, `server/src/report_chat.css`, `server/src/scene-voxel.svg`
-  * SQLite-миграции: `server/migrations/0001_init.sql` … `server/migrations/0020_badges_cleanup_and_analytics_v2.sql`
+  * SQLite-миграции: `server/migrations/0001_init.sql` … `server/migrations/0021_group_chats.sql`
 * **Утилиты (`tools/`):** `tools/build-release.ps1`, `tools/mod-console.ps1`, `tools/mod-console.cmd`
 
 ### Сборка на Windows
