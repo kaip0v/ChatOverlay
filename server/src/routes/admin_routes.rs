@@ -877,7 +877,7 @@ pub async fn report_chat_html_handler(
 <html lang=\"ru\">\
 <head>\
   <meta charset=\"utf-8\" />\
-  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" />\
+  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\" />\
   <title>Чат жалобы — ChatOverlay</title>\
   <link rel=\"icon\" href=\"/favicon.ico\" sizes=\"any\" />\
   <link rel=\"stylesheet\" href=\"/admin/report-chat.css\" />\
@@ -1000,7 +1000,9 @@ pub(super) async fn build_active_sessions_response(
         .list_active_rooms()
         .await
         .into_iter()
-        .filter(|s| s.online_count > 0 && !s.room_id.starts_with("dm:"))
+        .filter(|s| {
+            s.online_count > 0 && !s.room_id.starts_with("dm:") && !s.room_id.starts_with("group:")
+        })
         .collect();
     let mut place_ids = Vec::new();
     let mut all_member_ids = Vec::new();
@@ -1167,7 +1169,7 @@ pub(super) async fn build_session_messages_response(
         None
     };
 
-    let announcements = if room_id.starts_with("dm:") {
+    let announcements = if room_id.starts_with("dm:") || room_id.starts_with("group:") {
         Vec::new()
     } else {
         state.get_room_announcements(&scoped_key).await

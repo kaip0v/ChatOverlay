@@ -168,6 +168,7 @@
     'sessions.title': 'Sessions',
     'sessions.filter_ph': 'Filter by ID or nick…',
     'sessions.refresh': 'Refresh',
+    'sessions.back': 'Servers',
     'sessions.empty_title': 'Select a game session on the left',
     'sessions.empty_sub': 'Live room messages and server participants are displayed here. You can send messages directly from the site with a globe icon.',
     'sessions.members_title': 'Players with ChatOverlay',
@@ -719,6 +720,13 @@
           menuToggleBtn.setAttribute('aria-expanded', 'false');
         }
       });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !mobileMenuPanel.classList.contains('hidden')) {
+          mobileMenuPanel.classList.add('hidden');
+          menuToggleBtn.setAttribute('aria-expanded', 'false');
+          menuToggleBtn.focus();
+        }
+      });
     }
     if (el('btnLogout')) el('btnLogout').addEventListener('click', logout);
     if (el('btnMobileLogout')) el('btnMobileLogout').addEventListener('click', logout);
@@ -762,7 +770,243 @@
     floatingTipEl.style.top = Math.round(top) + 'px';
   }
 
+  let cursorInteractionsInited = false;
+
+  function initCursorInteractions() {
+    if (cursorInteractionsInited) return;
+    cursorInteractionsInited = true;
+
+    if (!window.matchMedia) return;
+    const fineHover = window.matchMedia('(hover: hover) and (pointer: fine)');
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    if (!fineHover.matches || reducedMotion.matches) return;
+
+    const RIM_BTN_SEL = [
+      '.btn-primary-lit',
+      '.btn-glass',
+      '.nav-pill',
+      '.btn-cabinet-nav',
+      '.btn-top-action',
+      '.btn-lang-switch',
+      '.btn-google',
+      '.btn-google-dark',
+      '.legal-tab',
+      '.btn-members-pill',
+      '.btn-cabinet-logout',
+      '.admin-main button:not(.no-bubble)',
+      '.modal-dialog button:not(.no-bubble)'
+    ].join(', ');
+
+    const PRIMARY_SEL = '.btn-primary-lit, .admin-main button.primary, .modal-dialog button.primary';
+    const GLOBAL_CTA_SEL = '#btnDownloadExe, #btnDownloadExeBottom';
+    const PROX_BTN = 60;
+    const PROX_PULL = 140;
+    const PROX_CARD = 72;
+
+    const GLOW_CARD_SEL = [
+      '.step-card',
+      '.cab-card',
+      '.privacy-card',
+      '.telemetry-card',
+      '.col-pane',
+      '.room-item',
+      '.user-row-card',
+      '.account-card'
+    ].join(', ');
+
+    let targetsDirty = true;
+    let rimBtns = [];
+    let primaryBtns = [];
+    let glowCards = [];
+    const primaryStates = new WeakMap();
+    const activeRims = new Set();
+
+    const refreshTargets = () => {
+      targetsDirty = false;
+      rimBtns = [];
+      document.querySelectorAll(RIM_BTN_SEL).forEach((node) => {
+        if (!node || !node.classList) return;
+        if (node.closest && node.closest('.chip')) return;
+        node.classList.add('co-rim-btn');
+        rimBtns.push(node);
+      });
+      primaryBtns = Array.from(document.querySelectorAll(PRIMARY_SEL));
+      primaryBtns.forEach((node) => {
+        if (!primaryStates.has(node)) {
+          const isGlobal = Boolean(node.matches && node.matches(GLOBAL_CTA_SEL));
+          primaryStates.set(node, {
+            mx: 50,
+            my: 50,
+            tmx: 50,
+            tmy: 50,
+            op: isGlobal ? 0.94 : 0.42,
+            top: isGlobal ? 0.94 : 0.42,
+            globalTrack: isGlobal
+          });
+        }
+      });
+      glowCards = [];
+      document.querySelectorAll(GLOW_CARD_SEL).forEach((node) => {
+        if (!node || !node.classList) return;
+        node.classList.add('co-glow-card');
+        glowCards.push(node);
+      });
+    };
+
+    if (typeof MutationObserver !== 'undefined' && document.body) {
+      const mo = new MutationObserver(() => {
+        targetsDirty = true;
+      });
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['class'],
+      });
+    }
+
+    let mouseX = 0;
+    let mouseY = 0;
+    let hasMouse = false;
+    let rafId = 0;
+
+    const updateProximity = (node, prox) => {
+      if (!node || !node.isConnected) return;
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const dx = Math.max(rect.left - mouseX, 0, mouseX - rect.right);
+      const dy = Math.max(rect.top - mouseY, 0, mouseY - rect.bottom);
+      const dist = Math.hypot(dx, dy);
+
+      if (dist <= prox) {
+        const rx = mouseX - rect.left;
+        const ry = mouseY - rect.top;
+        const linear = Math.max(0, Math.min(1, 1 - dist / prox));
+        const op = linear * linear;
+        node.style.setProperty('--rx', rx.toFixed(1) + 'px');
+        node.style.setProperty('--ry', ry.toFixed(1) + 'px');
+        node.style.setProperty('--rim-op', op.toFixed(2));
+        activeRims.add(node);
+      } else if (activeRims.has(node)) {
+        node.style.setProperty('--rim-op', '0');
+        activeRims.delete(node);
+      }
+    };
+
+    const tick = () => {
+      rafId = 0;
+      if (!hasMouse) return;
+      if (targetsDirty) refreshTargets();
+
+      let needsMore = false;
+
+      for (const btn of primaryBtns) {
+        if (!btn.isConnected || btn.disabled) continue;
+        const rect = btn.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        const st = primaryStates.get(btn);
+        if (!st) continue;
+
+        const cx = Math.max(0, Math.min(rect.width, mouseX - rect.left));
+        const cy = Math.max(0, Math.min(rect.height, mouseY - rect.top));
+        const edgeX = (cx / rect.width) * 100;
+        const edgeY = (cy / rect.height) * 100;
+
+        if (st.globalTrack) {
+          st.tmx = edgeX;
+          st.tmy = edgeY;
+          st.top = 0.94;
+        } else {
+          const dx = Math.max(rect.left - mouseX, 0, mouseX - rect.right);
+          const dy = Math.max(rect.top - mouseY, 0, mouseY - rect.bottom);
+          const dist = Math.hypot(dx, dy);
+          const t = Math.max(0, Math.min(1, 1 - dist / PROX_PULL));
+          const w = t * t * (3 - 2 * t);
+          st.tmx = 50 + (edgeX - 50) * w;
+          st.tmy = 50 + (edgeY - 50) * w;
+          st.top = 0.42 + (1.0 - 0.42) * w;
+        }
+
+        if (
+          Math.abs(st.tmx - st.mx) > 0.12 ||
+          Math.abs(st.tmy - st.my) > 0.12 ||
+          Math.abs(st.top - st.op) > 0.01
+        ) {
+          st.mx += (st.tmx - st.mx) * 0.14;
+          st.my += (st.tmy - st.my) * 0.14;
+          st.op += (st.top - st.op) * 0.14;
+          btn.style.setProperty('--mx', st.mx.toFixed(1) + '%');
+          btn.style.setProperty('--my', st.my.toFixed(1) + '%');
+          if (!st.globalTrack) {
+            btn.style.setProperty('--lit-op', st.op.toFixed(2));
+          }
+          needsMore = true;
+        }
+      }
+
+      for (const btn of rimBtns) {
+        if (btn.disabled || btn.classList.contains('is-disabled')) {
+          if (activeRims.has(btn)) {
+            btn.style.setProperty('--rim-op', '0');
+            activeRims.delete(btn);
+          }
+          continue;
+        }
+        updateProximity(btn, PROX_BTN);
+      }
+
+      for (const card of glowCards) {
+        updateProximity(card, PROX_CARD);
+      }
+
+      if (needsMore) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+
+    const scheduleTick = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(tick);
+    };
+
+    refreshTargets();
+
+    document.addEventListener('pointermove', (e) => {
+      if (e.pointerType && e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
+      mouseX = e.clientX;
+      mouseY = e.clientY;
+      hasMouse = true;
+      scheduleTick();
+    }, { passive: true });
+
+    document.addEventListener('scroll', () => {
+      if (hasMouse) scheduleTick();
+    }, { passive: true, capture: true });
+
+    const clearCursorGlow = () => {
+      for (const node of activeRims) {
+        node.style.setProperty('--rim-op', '0');
+      }
+      activeRims.clear();
+      for (const btn of primaryBtns) {
+        const st = primaryStates.get(btn);
+        if (!st || st.globalTrack) continue;
+        st.tmx = 50;
+        st.tmy = 50;
+        st.top = 0.42;
+        btn.style.setProperty('--mx', '50.0%');
+        btn.style.setProperty('--my', '50.0%');
+        btn.style.setProperty('--lit-op', '0.42');
+      }
+    };
+
+    document.addEventListener('pointerleave', clearCursorGlow);
+
+    window.addEventListener('blur', clearCursorGlow);
+  }
+
   function initFloatingTooltips() {
+    initCursorInteractions();
     document.addEventListener('mouseover', (e) => {
       const target = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
       if (target) {
@@ -814,6 +1058,7 @@
     nickEndColor,
     renderIdentityInline,
     initFloatingTooltips,
+    initCursorInteractions,
     loadOverview,
     loadMe,
     reconnectEvents,

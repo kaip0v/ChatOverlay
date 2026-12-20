@@ -27,10 +27,31 @@
 
   const authGateBox = el('authGateBox');
   const sessionsBody = el('sessionsBody');
+  const sessionsLayout = el('sessionsLayout');
+  const btnMobileBackRooms = el('btnMobileBackRooms');
   const chatFeed = el('chatFeed');
   const msgInput = el('msgInput');
   const charCounter = el('charCounter');
   const typingIndicator = el('typingIndicator');
+
+  function isMobileLayout() {
+    return window.matchMedia && window.matchMedia('(max-width: 900px)').matches;
+  }
+
+  function setMobileChatOpen(open) {
+    if (!sessionsLayout) return;
+    sessionsLayout.classList.toggle('is-chat-open', Boolean(open));
+  }
+
+  function readRoomHash() {
+    const h = window.location.hash || '';
+    if (!h.startsWith('#room=')) return null;
+    try {
+      return decodeURIComponent(h.slice(6)) || null;
+    } catch (_) {
+      return null;
+    }
+  }
 
   function showToast(msg, isError) {
     const t = el('toastNotice');
@@ -52,6 +73,7 @@
       stopFallbackPoll();
       stopPresenceHeartbeat();
       clearTypingPeers();
+      setMobileChatOpen(false);
       linkedProfiles = [];
       activeRooms = [];
       hiddenServersCount = 0;
@@ -634,7 +656,37 @@
     }).catch(() => {});
   }
 
-  async function selectRoom(scopedKey) {
+  function closeMobileChat(opts) {
+    const o = opts || {};
+    if (selectedScopedKey) {
+      sendTypingSignal(false);
+      sendPresence(selectedScopedKey, false);
+    }
+    stopPresenceHeartbeat();
+    clearTypingPeers();
+    closeProfileMenu();
+    if (el('membersPopover')) el('membersPopover').classList.add('hidden');
+    if (el('btnMembersToggle')) el('btnMembersToggle').setAttribute('aria-expanded', 'false');
+    selectedScopedKey = null;
+    currentMessages = [];
+    currentAnnouncements = [];
+    currentOnlineMemberIds = new Set();
+    currentOnlineSynced = false;
+    setMobileChatOpen(false);
+    el('chatWorkspace').classList.add('hidden');
+    el('chatEmptyState').classList.remove('hidden');
+    renderRoomsList();
+    if (!o.fromHistory && window.location.hash.startsWith('#room=')) {
+      if (window.history && window.history.state && window.history.state.room) {
+        window.history.back();
+      } else if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    }
+  }
+
+  async function selectRoom(scopedKey, opts) {
+    const o = opts || {};
     if (selectedScopedKey && selectedScopedKey !== scopedKey) {
       sendTypingSignal(false);
     }
@@ -643,9 +695,21 @@
     currentOnlineMemberIds = new Set();
     currentOnlineSynced = false;
     renderRoomsList();
+    setMobileChatOpen(true);
     el('chatEmptyState').classList.add('hidden');
     el('chatWorkspace').classList.remove('hidden');
     startPresenceHeartbeat(scopedKey);
+
+    if (!o.fromHistory && isMobileLayout() && window.history && window.history.pushState) {
+      const nextHash = '#room=' + encodeURIComponent(scopedKey);
+      if (window.location.hash !== nextHash) {
+        if (window.history.state && window.history.state.room) {
+          window.history.replaceState({ room: scopedKey }, '', nextHash);
+        } else {
+          window.history.pushState({ room: scopedKey }, '', nextHash);
+        }
+      }
+    }
 
     try {
       const data = await CO.api('/api/web/sessions/messages?scoped_key=' + encodeURIComponent(scopedKey));
@@ -655,7 +719,7 @@
       syncOnlineMembers(data.online_members || []);
       renderRoomHeader(scopedKey, data.online_members || [], data.game_name);
       renderMessages(true);
-      if (!msgInput.disabled) msgInput.focus();
+      if (!msgInput.disabled && !isMobileLayout()) msgInput.focus();
     } catch (e) {
       if (e.status === 401) {
         showAuthed(false);
@@ -677,6 +741,13 @@
       }
       renderComposerIdentity();
       renderRoomsList();
+      if (!selectedScopedKey) {
+        const hashRoom = readRoomHash();
+        if (hashRoom && activeRooms.some((r) => r.scoped_key === hashRoom)) {
+          selectRoom(hashRoom, { fromHistory: true });
+          return;
+        }
+      }
       if (selectedScopedKey) {
         const activeMatch = activeRooms.find((r) => r.scoped_key === selectedScopedKey);
         if (!activeMatch) {
@@ -687,8 +758,12 @@
           currentAnnouncements = [];
           currentOnlineMemberIds = new Set();
           currentOnlineSynced = false;
+          setMobileChatOpen(false);
           el('chatWorkspace').classList.add('hidden');
           el('chatEmptyState').classList.remove('hidden');
+          if (window.location.hash.startsWith('#room=') && window.history && window.history.replaceState) {
+            window.history.replaceState(null, '', window.location.pathname + window.location.search);
+          }
         } else {
           const onlineChanged = syncOnlineMembers(activeMatch.members || []);
           renderRoomHeader(selectedScopedKey, activeMatch.members || [], activeMatch.game_name);
@@ -762,7 +837,9 @@
           while (chatFeed.firstChild) chatFeed.removeChild(chatFeed.firstChild);
         }
         currentMessages.push(message);
-        chatFeed.appendChild(buildMessageRow(message));
+        const msgRow = buildMessageRow(message);
+        msgRow.classList.add('is-new-msg');
+        chatFeed.appendChild(msgRow);
         if (nearBottom) {
           chatFeed.scrollTop = chatFeed.scrollHeight;
         }
@@ -875,8 +952,16 @@
         btnMembersToggle.setAttribute('aria-expanded', 'false');
       }
     });
-    membersWrap.addEventListener('mouseenter', openMembersPop);
-    membersWrap.addEventListener('mouseleave', closeMembersPopSoon);
+    membersWrap.addEventListener('mouseenter', () => {
+      if (window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+        openMembersPop();
+      }
+    });
+    membersWrap.addEventListener('mouseleave', () => {
+      if (window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+        closeMembersPopSoon();
+      }
+    });
     document.addEventListener('click', (e) => {
       if (!membersWrap.contains(e.target)) {
         membersPopover.classList.add('hidden');
@@ -884,6 +969,20 @@
       }
     });
   }
+
+  if (btnMobileBackRooms) {
+    btnMobileBackRooms.addEventListener('click', () => closeMobileChat());
+  }
+
+  window.addEventListener('popstate', () => {
+    if (!isWebUser) return;
+    const hashRoom = readRoomHash();
+    if (!hashRoom && selectedScopedKey) {
+      closeMobileChat({ fromHistory: true });
+    } else if (hashRoom && hashRoom !== selectedScopedKey && activeRooms.some((r) => r.scoped_key === hashRoom)) {
+      selectRoom(hashRoom, { fromHistory: true });
+    }
+  });
 
   if (el('chatRoomKindBtn')) {
     el('chatRoomKindBtn').addEventListener('click', () => {

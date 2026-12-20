@@ -240,19 +240,38 @@
 
 .admin-main button.primary,
 .modal-dialog button.primary {
-  border-color: var(--border-btn-lit);
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-color: #3a3448;
+  background: #1f1b2b;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20);
+}
+
+.admin-main button.primary::before,
+.modal-dialog button.primary::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  z-index: -1;
+  pointer-events: none;
   background:
-    radial-gradient(120% 140% at 92% 105%, #33d9ae 0%, #7e62c8 42%, #373046 86%),
-    #373046;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    radial-gradient(88% 130% at var(--mx, 50%) var(--my, 50%), rgba(57, 216, 176, 0.86) 0%, rgba(126, 98, 200, 0.72) 42%, rgba(31, 27, 43, 0.98) 84%);
+  opacity: var(--lit-op, 0.44);
+  transition-property: opacity;
+  transition-duration: 240ms;
+}
+
+.admin-main button.primary:hover::before,
+.modal-dialog button.primary:hover::before {
+  opacity: 1;
 }
 
 .admin-main button.primary:hover,
 .modal-dialog button.primary:hover {
-  border-color: #5b5362;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.34),
-    inset -10px -10px 22px rgba(51, 217, 174, 0.34);
+  border-color: rgba(114, 224, 198, 0.45);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34);
 }
 
 .admin-main button.danger,
@@ -442,6 +461,7 @@ a.btn-link:hover {
   padding: 28px 16px;
   z-index: 100;
   overflow-y: auto;
+  animation: adminFadeIn 160ms var(--ease-out) both;
 }
 
 .modal-dialog {
@@ -452,6 +472,23 @@ a.btn-link:hover {
   border-radius: 20px;
   padding: 20px;
   box-shadow: 0 28px 72px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  animation: adminModalIn 210ms var(--ease-out) both;
+}
+
+@keyframes adminFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes adminModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .modal-header {
@@ -462,7 +499,7 @@ a.btn-link:hover {
 
 .modal-title {
   margin: 0;
-  font-size: 17px;
+  font-size: 20px;
   font-weight: 600;
   color: var(--ink-heading);
 }
@@ -1095,4 +1132,124 @@ input[type="color"] {
 .recap-metric-sub {
   font-size: 11.5px;
   color: var(--ink-legal);
+}
+
+/* ================= ADMIN MOBILE ADAPTATION ================= */
+@media (max-width: 760px) {
+  .admin-main {
+    padding-bottom: max(36px, env(safe-area-inset-bottom));
+  }
+  .toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .toolbar-tabs {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+  .toolbar-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .toolbar-tabs button {
+    flex-shrink: 0;
+  }
+  .toolbar > .row:last-child button {
+    width: 100%;
+  }
+  .admin-main input:not([type="checkbox"]):not([type="color"]),
+  .admin-main select,
+  .modal-dialog input:not([type="checkbox"]):not([type="color"]),
+  .modal-dialog select {
+    font-size: 16px;
+    height: 40px;
+  }
+  .admin-main button,
+  .modal-dialog button {
+    min-height: 38px;
+  }
+  .admin-main button.sm,
+  .modal-dialog button.sm {
+    min-height: 34px;
+    height: 34px;
+    padding: 0 11px;
+  }
+  .users-grid {
+    grid-template-columns: 1fr;
+  }
+  .users-head > .row:last-child {
+    width: 100%;
+  }
+  #usersFilterInput,
+  #usersSortSelect,
+  #accountsFilterInput,
+  #accountsSortSelect {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  #btnUsersFilter,
+  #btnAccountsFilter {
+    width: 100%;
+  }
+  .modal-backdrop {
+    padding: 10px 8px max(12px, env(safe-area-inset-bottom));
+  }
+  .modal-dialog {
+    padding: 16px 14px;
+    border-radius: 16px;
+  }
+  .ban-banner,
+  .verify-banner {
+    flex-wrap: wrap;
+  }
+  #modalBanReasonInput,
+  #modalBanDur,
+  #modalBadgeCustom,
+  #modalVerifyNoteInput,
+  #accEditDisplayName {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  #btnModalBan {
+    width: 100%;
+    min-height: 44px;
+    margin-top: 4px;
+  }
+  .admin-toast {
+    left: 14px;
+    right: 14px;
+    max-width: none;
+    bottom: max(14px, env(safe-area-inset-bottom));
+    text-align: center;
+  }
+}
+
+@media (max-width: 560px) {
+  .brand-pill {
+    display: none;
+  }
+  .card,
+  .col-pane {
+    padding: 14px 12px;
+    border-radius: 16px;
+  }
+  .user-row-card,
+  .account-linked-chip {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .user-row-actions,
+  .account-linked-actions {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .manual-admin-actions,
+  .manual-admin-reject-row {
+    grid-template-columns: 1fr;
+  }
 }

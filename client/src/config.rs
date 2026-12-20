@@ -36,6 +36,28 @@ fn default_false() -> bool {
     false
 }
 
+fn default_bg_opacity() -> f32 {
+    0.72
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatEra {
+    #[default]
+    Standard,
+    Retro,
+    Modern,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayTheme {
+    #[default]
+    Obsidian,
+    Glass,
+    Midnight,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -70,6 +92,32 @@ pub struct AppConfig {
     pub chat_font_scale: f32,
     /// 0.0 = Auto-scale based on game window height; 0.70..=1.40 = manual UI scale.
     pub ui_scale: f32,
+    /// Visual theme preset for chat & modular settings window.
+    #[serde(default)]
+    pub overlay_theme: OverlayTheme,
+    /// Visual chat era (Standard modern overlay vs classic corner-flush Retro Roblox chat).
+    #[serde(default)]
+    pub chat_era: ChatEra,
+    /// Active background opacity (0.25..=0.95, default 0.72).
+    #[serde(default = "default_bg_opacity")]
+    pub bg_opacity: f32,
+    /// User-customized window offset & size deltas (in logical pt relative to default layout).
+    #[serde(default)]
+    pub chat_offset_x: f32,
+    #[serde(default)]
+    pub chat_offset_y: f32,
+    #[serde(default)]
+    pub chat_width_delta: f32,
+    #[serde(default)]
+    pub chat_height_delta: f32,
+    #[serde(default)]
+    pub pill_offset_x: f32,
+    #[serde(default)]
+    pub pill_offset_y: f32,
+    #[serde(default)]
+    pub dms_section_collapsed: bool,
+    #[serde(default)]
+    pub groups_section_collapsed: bool,
 }
 
 impl Default for AppConfig {
@@ -91,6 +139,17 @@ impl Default for AppConfig {
             language: AppLanguage::Auto,
             chat_font_scale: 1.0,
             ui_scale: 0.0,
+            overlay_theme: OverlayTheme::Obsidian,
+            chat_era: ChatEra::Standard,
+            bg_opacity: 0.72,
+            chat_offset_x: 0.0,
+            chat_offset_y: 0.0,
+            chat_width_delta: 0.0,
+            chat_height_delta: 0.0,
+            pill_offset_x: 0.0,
+            pill_offset_y: 0.0,
+            dms_section_collapsed: false,
+            groups_section_collapsed: false,
         }
     }
 }

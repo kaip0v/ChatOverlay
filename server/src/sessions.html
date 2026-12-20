@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>ChatOverlay — Сессии и веб-чат</title>
   <link rel="icon" href="/favicon.ico?v=0.1.8-app" sizes="any" />
   <link rel="icon" href="/logo.svg?v=0.1.8-app" type="image/svg+xml" />
@@ -73,7 +73,7 @@
 
     <main id="sessionsBody" class="workspace-main hidden">
       <div class="container">
-        <div class="sessions-layout">
+        <div id="sessionsLayout" class="sessions-layout">
           <aside class="surface-card sidebar-pane" aria-label="Список комнат">
             <div class="sidebar-head">
               <div class="sidebar-title-row">
@@ -104,6 +104,12 @@
 
             <div id="chatWorkspace" class="chat-workspace hidden">
               <header class="chat-header">
+                <button id="btnMobileBackRooms" type="button" class="btn-mobile-back" aria-label="К списку серверов">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="15 18 9 12 15 6"/>
+                  </svg>
+                  <span data-i18n="sessions.back">Серверы</span>
+                </button>
                 <div class="chat-header-info">
                   <div class="chat-room-title-row">
                     <h2 id="chatRoomTitle" class="chat-room-title">—</h2>

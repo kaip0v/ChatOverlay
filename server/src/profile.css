@@ -105,8 +105,8 @@
 }
 
 .cabinet-title {
-  font-size: 26px;
-  line-height: 32px;
+  font-size: 28px;
+  line-height: 34px;
   font-weight: 600;
   color: var(--ink-heading);
 }
@@ -505,6 +505,7 @@
   align-items: center;
   justify-content: center;
   padding: 16px;
+  animation: cabFadeIn 160ms var(--ease-out) both;
 }
 
 .cab-modal-dialog {
@@ -520,6 +521,23 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+  animation: cabModalIn 200ms var(--ease-out) both;
+}
+
+@keyframes cabFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes cabModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .cab-modal-head {
@@ -638,22 +656,33 @@
 @media (max-width: 580px) {
   .cabinet-main {
     padding-top: 16px;
-    padding-bottom: 32px;
+    padding-bottom: max(32px, env(safe-area-inset-bottom));
   }
   .auth-card,
   .cab-card,
   .ticket-card {
     padding: 18px 14px;
-    border-radius: 15px;
+    border-radius: 16px;
   }
   .cabinet-title {
     font-size: 22px;
     line-height: 28px;
   }
+  .cabinet-head-actions {
+    width: 100%;
+  }
+  .cabinet-head-actions .btn-primary-lit {
+    width: 100%;
+    height: 42px;
+  }
   .account-strip {
     flex-direction: column;
     align-items: flex-start;
     padding: 12px 14px;
+  }
+  .account-strip-right {
+    width: 100%;
+    justify-content: space-between;
   }
   .profile-item {
     flex-direction: column;
@@ -662,5 +691,44 @@
   .profile-item-actions {
     width: 100%;
     justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .profile-item-actions button,
+  .code-gen-row .btn-primary-lit {
+    min-height: 40px;
+  }
+  .code-gen-row .btn-primary-lit {
+    width: 100%;
+  }
+  .bio-start-form {
+    flex-direction: column;
+  }
+  .field-input {
+    font-size: 16px;
+    height: 42px;
+  }
+  .cab-modal-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+  .cab-modal-dialog {
+    max-width: none;
+    max-height: 88dvh;
+    border-radius: 20px 20px 0 0;
+    padding: 18px 16px max(18px, env(safe-area-inset-bottom));
+  }
+  .cab-modal-close {
+    width: 38px;
+    height: 38px;
+  }
+  .cab-modal-footer button {
+    min-height: 40px;
+    flex: 1 1 auto;
+  }
+  .toast-notice {
+    left: 14px;
+    right: 14px;
+    bottom: max(14px, env(safe-area-inset-bottom));
+    text-align: center;
   }
 }

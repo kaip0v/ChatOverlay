@@ -1,5 +1,5 @@
 use crate::protocol::{
-    MessageKind, MAX_BUILD_CODE_LEN, MAX_MESSAGE_LEN, MIN_BUILD_CODE_LEN,
+    MessageKind, MAX_BUILD_CODE_LEN, MAX_GROUP_TITLE_LEN, MAX_MESSAGE_LEN, MIN_BUILD_CODE_LEN,
 };
 
 fn is_emoji_codepoint(ch: char) -> bool {
@@ -472,7 +472,19 @@ pub fn validate_room_id(room_id: &str) -> bool {
     if let Some(rest) = room_id.strip_prefix("chan:") {
         return !rest.is_empty() && !rest.contains(':');
     }
+    if let Some(rest) = room_id.strip_prefix("group:") {
+        return !rest.is_empty() && !rest.contains(':');
+    }
     false
+}
+
+pub fn sanitize_group_title(raw: &str) -> Option<String> {
+    let cleaned = sanitize_custom_tag(raw, MAX_GROUP_TITLE_LEN)?;
+    if cleaned.chars().count() < 2 {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 /// Converts text typed in EN QWERTY layout into RU ЙЦУКЕН layout for sent messages
@@ -744,6 +756,16 @@ mod tests {
         assert!(!validate_room_id("inst:1:2:3"));
         assert!(!validate_room_id("dm:u1"));
         assert!(validate_room_id("dm:u1:u2"));
+        assert!(validate_room_id("group:abc123def"));
+        assert!(!validate_room_id("group:"));
+        assert!(!validate_room_id("group:bad space"));
+
+        assert_eq!(sanitize_group_title("  Сквад   #1  ").unwrap(), "Сквад #1");
+        assert!(sanitize_group_title("a").is_none());
+        assert_eq!(
+            sanitize_group_title(&"Ж".repeat(40)).unwrap().chars().count(),
+            MAX_GROUP_TITLE_LEN
+        );
 
         assert!(validate_build_code("a".repeat(64).as_str()).is_some());
         assert!(validate_build_code("5").is_none());

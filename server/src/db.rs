@@ -2,14 +2,15 @@ use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::state::OnlinePresenceSets;
 use chatoverlay_shared::{
-    sanitize_custom_tag, sanitize_display_name, validate_badge_id, validate_nick_color,
-    validate_username, AdminAnnouncementRequest, AdminAnnouncementView, AdminCustomTagsRequest,
-    AdminDeviceRecord, AdminPlayerDiagnosticView, AdminReportView,
+    sanitize_custom_tag, sanitize_display_name, sanitize_group_title, validate_badge_id,
+    validate_nick_color, validate_username, AdminAnnouncementRequest, AdminAnnouncementView,
+    AdminCustomTagsRequest, AdminDeviceRecord, AdminPlayerDiagnosticView, AdminReportView,
     AdminSecurityAlertView, AdminUserDetailView, AdminUserLookupItem, AdminUsersPage,
     AdminWebAccountDetail, AdminWebAccountItem, AdminWebAccountLinkedProfile,
     AdminWebAccountManualRequest, AdminWebAccountsPage, AdminWebCabinetInfo,
-    AdminWebCabinetProfile, AnnouncementKind, ChatMessage, MessageKind, ReportContextLine,
-    UserSummary,
+    AdminWebCabinetProfile, AnnouncementKind, ChatMessage, DmThreadSummary, GroupInviteInfo,
+    GroupMemberInfo, GroupSummary, MessageKind, ReportContextLine, UserSummary,
+    MAX_GROUP_MEMBERS, MAX_GROUPS_PER_USER,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -1210,6 +1211,22 @@ pub async fn authorize_room_access(
         if user_id != a && user_id != b {
             return Err(AppError::Forbidden(
                 "Not a participant of this DM".to_string(),
+            ));
+        }
+        return Ok(None);
+    }
+
+    if let Some(group_id) = room_id.strip_prefix("group:") {
+        let member = sqlx::query(
+            "SELECT 1 FROM group_members WHERE group_id = ?1 AND user_id = ?2 AND status = 'accepted'",
+        )
+        .bind(group_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?;
+        if member.is_none() {
+            return Err(AppError::Forbidden(
+                "Вы не являетесь участником этой группы".to_string(),
             ));
         }
         return Ok(None);
@@ -5493,6 +5510,696 @@ pub async fn admin_create_or_link_roblox_account(
     Ok((user_id, clean_web_id.map(str::to_string)))
 }
 
+async fn load_group_summary_inner(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    group_id: &str,
+    online_ids: &HashSet<String>,
+) -> Result<Option<GroupSummary>, AppError> {
+    let Some(grow) = sqlx::query(
+        "SELECT id, title, owner_user_id, last_message_at FROM group_chats WHERE id = ?1",
+    )
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let id: String = grow.try_get("id")?;
+    let title: String = grow.try_get("title")?;
+    let owner_user_id: String = grow.try_get("owner_user_id")?;
+    let last_message_at: i64 = grow.try_get("last_message_at")?;
+
+    let mrows = sqlx::query(
+        "SELECT user_id, joined_at FROM group_members WHERE group_id = ?1 AND status = 'accepted' ORDER BY joined_at ASC",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await?;
+
+    let member_ids: Vec<String> = mrows
+        .iter()
+        .filter_map(|r| r.try_get::<String, _>("user_id").ok())
+        .collect();
+    let summaries = fetch_public_user_summaries(pool, config, &member_ids, None).await?;
+    let summary_map: HashMap<String, UserSummary> =
+        summaries.into_iter().map(|u| (u.id.clone(), u)).collect();
+
+    let mut members = Vec::with_capacity(mrows.len());
+    let mut online_count = 0_u32;
+    for r in mrows {
+        let uid: String = r.try_get("user_id")?;
+        let joined_at: i64 = r.try_get("joined_at")?;
+        let Some(user) = summary_map.get(&uid).cloned() else {
+            continue;
+        };
+        let is_online = online_ids.contains(&uid);
+        if is_online {
+            online_count += 1;
+        }
+        members.push(GroupMemberInfo {
+            is_owner: uid == owner_user_id,
+            is_online,
+            joined_at,
+            user,
+        });
+    }
+    members.sort_by(|a, b| {
+        b.is_online
+            .cmp(&a.is_online)
+            .then_with(|| b.is_owner.cmp(&a.is_owner))
+            .then_with(|| {
+                a.user
+                    .display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.user.display_name.to_ascii_lowercase())
+            })
+    });
+
+    Ok(Some(GroupSummary {
+        room_id: format!("group:{id}"),
+        id,
+        title,
+        owner_user_id,
+        members,
+        online_count,
+        last_message_at,
+    }))
+}
+
+pub async fn get_group_summary_for_member(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    group_id: &str,
+    requester_user_id: &str,
+    online_ids: &HashSet<String>,
+) -> Result<GroupSummary, AppError> {
+    let accepted = sqlx::query(
+        "SELECT 1 FROM group_members WHERE group_id = ?1 AND user_id = ?2 AND status = 'accepted'",
+    )
+    .bind(group_id)
+    .bind(requester_user_id)
+    .fetch_optional(pool)
+    .await?;
+    if accepted.is_none() {
+        return Err(AppError::Forbidden(
+            "Вы не являетесь участником этой группы".to_string(),
+        ));
+    }
+    load_group_summary_inner(pool, config, group_id, online_ids)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Группа не найдена".to_string()))
+}
+
+pub async fn create_group_chat(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    owner_user_id: &str,
+    raw_title: &str,
+    invite_queries: &[String],
+    online_ids: &HashSet<String>,
+) -> Result<(GroupSummary, Vec<(String, GroupInviteInfo)>), AppError> {
+    let title = sanitize_group_title(raw_title).ok_or_else(|| {
+        AppError::BadRequest("Название группы должно быть от 2 до 24 символов".to_string())
+    })?;
+
+    let mut seen_targets = HashSet::new();
+    seen_targets.insert(owner_user_id.to_string());
+
+    let inviter = fetch_user_summary(pool, config, owner_user_id, None)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("User not found".to_string()))?;
+
+    let mut resolved_targets = Vec::new();
+    for q in invite_queries.iter().take(MAX_GROUP_MEMBERS.saturating_sub(1)) {
+        if let Ok(Some(target)) = resolve_dm_target_user(pool, config, q, owner_user_id).await {
+            if seen_targets.insert(target.id.clone()) {
+                resolved_targets.push(target);
+            }
+        }
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let group_id = Uuid::new_v4().simple().to_string();
+
+    let mut tx = pool.begin().await?;
+    let existing_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_members WHERE user_id = ?1 AND status = 'accepted'",
+    )
+    .bind(owner_user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if existing_count >= MAX_GROUPS_PER_USER as i64 {
+        return Err(AppError::BadRequest(format!(
+            "Можно состоять максимум в {MAX_GROUPS_PER_USER} группах"
+        )));
+    }
+
+    sqlx::query(
+        "INSERT INTO group_chats (id, title, owner_user_id, created_at, last_message_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+    )
+    .bind(&group_id)
+    .bind(&title)
+    .bind(owner_user_id)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO group_members (group_id, user_id, status, invited_by, joined_at) VALUES (?1, ?2, 'accepted', ?2, ?3)",
+    )
+    .bind(&group_id)
+    .bind(owner_user_id)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
+
+    let mut pending_invites = Vec::new();
+    for target in resolved_targets {
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO group_members (group_id, user_id, status, invited_by, joined_at) VALUES (?1, ?2, 'pending', ?3, ?4)",
+        )
+        .bind(&group_id)
+        .bind(&target.id)
+        .bind(owner_user_id)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await;
+
+        pending_invites.push((
+            target.id.clone(),
+            GroupInviteInfo {
+                invite_id: format!("{group_id}:{}", target.id),
+                group_id: group_id.clone(),
+                group_title: title.clone(),
+                inviter: inviter.clone(),
+                member_count: 1,
+                created_at: now_ms,
+            },
+        ));
+    }
+    tx.commit().await?;
+
+    let summary = load_group_summary_inner(pool, config, &group_id, online_ids)
+        .await?
+        .ok_or_else(|| AppError::Internal("Failed to load created group".to_string()))?;
+    Ok((summary, pending_invites))
+}
+
+pub async fn invite_user_to_group(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    group_id: &str,
+    inviter_user_id: &str,
+    raw_query: &str,
+) -> Result<(String, String, GroupInviteInfo), AppError> {
+    let accepted = sqlx::query(
+        "SELECT 1 FROM group_members WHERE group_id = ?1 AND user_id = ?2 AND status = 'accepted'",
+    )
+    .bind(group_id)
+    .bind(inviter_user_id)
+    .fetch_optional(pool)
+    .await?;
+    if accepted.is_none() {
+        return Err(AppError::Forbidden(
+            "Только участники группы могут отправлять приглашения".to_string(),
+        ));
+    }
+
+    let Some(grow) = sqlx::query("SELECT title FROM group_chats WHERE id = ?1")
+        .bind(group_id)
+        .fetch_optional(pool)
+        .await?
+    else {
+        return Err(AppError::NotFound("Группа не найдена".to_string()));
+    };
+    let group_title: String = grow.try_get("title")?;
+
+    let member_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_members WHERE group_id = ?1 AND status = 'accepted'",
+    )
+    .bind(group_id)
+    .fetch_one(pool)
+    .await?;
+    if member_count >= MAX_GROUP_MEMBERS as i64 {
+        return Err(AppError::BadRequest(format!(
+            "В группе уже максимум участников ({MAX_GROUP_MEMBERS})"
+        )));
+    }
+
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_members WHERE group_id = ?1 AND status = 'pending'",
+    )
+    .bind(group_id)
+    .fetch_one(pool)
+    .await?;
+    if pending_count >= 20 {
+        return Err(AppError::BadRequest(
+            "Слишком много ожидающих приглашений в этой группе".to_string(),
+        ));
+    }
+
+    let Some(target) = resolve_dm_target_user(pool, config, raw_query, inviter_user_id).await? else {
+        return Err(AppError::NotFound(
+            "Игрок не найден или заблокирован".to_string(),
+        ));
+    };
+
+    if let Some(existing_status) = sqlx::query_scalar::<_, String>(
+        "SELECT status FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+    )
+    .bind(group_id)
+    .bind(&target.id)
+    .fetch_optional(pool)
+    .await?
+    {
+        if existing_status == "accepted" {
+            return Err(AppError::BadRequest(
+                "Этот игрок уже состоит в группе".to_string(),
+            ));
+        }
+        return Err(AppError::BadRequest(
+            "Приглашение этому игроку уже отправлено".to_string(),
+        ));
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        "INSERT INTO group_members (group_id, user_id, status, invited_by, joined_at) VALUES (?1, ?2, 'pending', ?3, ?4)",
+    )
+    .bind(group_id)
+    .bind(&target.id)
+    .bind(inviter_user_id)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+
+    let inviter = fetch_user_summary(pool, config, inviter_user_id, None)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("Inviter not found".to_string()))?;
+
+    let shown_name = target
+        .custom_nick
+        .clone()
+        .or_else(|| Some(target.display_name.clone()))
+        .unwrap_or_else(|| target.username.clone());
+
+    Ok((
+        target.id.clone(),
+        shown_name,
+        GroupInviteInfo {
+            invite_id: format!("{group_id}:{}", target.id),
+            group_id: group_id.to_string(),
+            group_title,
+            inviter,
+            member_count: member_count.max(1) as u32,
+            created_at: now_ms,
+        },
+    ))
+}
+
+pub async fn respond_group_invite(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    group_id: &str,
+    user_id: &str,
+    accept: bool,
+    online_ids: &HashSet<String>,
+) -> Result<Option<GroupSummary>, AppError> {
+    let mut tx = pool.begin().await?;
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(st) = status else {
+        return Err(AppError::NotFound("Приглашение не найдено".to_string()));
+    };
+    if st != "pending" {
+        return Err(AppError::BadRequest(
+            "Вы уже ответили на это приглашение".to_string(),
+        ));
+    }
+
+    if !accept {
+        sqlx::query("DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2")
+            .bind(group_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(None);
+    }
+
+    let member_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_members WHERE group_id = ?1 AND status = 'accepted'",
+    )
+    .bind(group_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if member_count >= MAX_GROUP_MEMBERS as i64 {
+        let _ = sqlx::query("DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2")
+            .bind(group_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await;
+        let _ = tx.commit().await;
+        return Err(AppError::BadRequest(format!(
+            "Группа уже заполнена (максимум {MAX_GROUP_MEMBERS} участников)"
+        )));
+    }
+
+    let user_groups: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_members WHERE user_id = ?1 AND status = 'accepted'",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if user_groups >= MAX_GROUPS_PER_USER as i64 {
+        return Err(AppError::BadRequest(format!(
+            "Достигнут лимит групп ({MAX_GROUPS_PER_USER})"
+        )));
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        "UPDATE group_members SET status = 'accepted', joined_at = ?3 WHERE group_id = ?1 AND user_id = ?2",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let summary = load_group_summary_inner(pool, config, group_id, online_ids).await?;
+    Ok(summary)
+}
+
+pub async fn leave_group_chat(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    group_id: &str,
+    user_id: &str,
+    online_ids: &HashSet<String>,
+) -> Result<Option<GroupSummary>, AppError> {
+    let mut tx = pool.begin().await?;
+    let del = sqlx::query(
+        "DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2 AND status = 'accepted'",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    if del.rows_affected() == 0 {
+        return Err(AppError::NotFound("Вы не состоите в этой группе".to_string()));
+    }
+
+    let next_owner: Option<String> = sqlx::query_scalar(
+        "SELECT user_id FROM group_members WHERE group_id = ?1 AND status = 'accepted' ORDER BY joined_at ASC LIMIT 1",
+    )
+    .bind(group_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(new_owner_id) = next_owner else {
+        sqlx::query("DELETE FROM group_chats WHERE id = ?1")
+            .bind(group_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(None);
+    };
+
+    sqlx::query(
+        "UPDATE group_chats SET owner_user_id = ?2 WHERE id = ?1 AND owner_user_id = ?3",
+    )
+    .bind(group_id)
+    .bind(&new_owner_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    load_group_summary_inner(pool, config, group_id, online_ids).await
+}
+
+pub async fn delete_group_chat(
+    pool: &SqlitePool,
+    group_id: &str,
+    requester_user_id: &str,
+) -> Result<Vec<String>, AppError> {
+    let Some(owner_id) = sqlx::query_scalar::<_, String>(
+        "SELECT owner_user_id FROM group_chats WHERE id = ?1",
+    )
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Err(AppError::NotFound("Группа не найдена".to_string()));
+    };
+
+    if owner_id != requester_user_id {
+        return Err(AppError::Forbidden(
+            "Удалить группу может только её создатель".to_string(),
+        ));
+    }
+
+    let member_rows = sqlx::query("SELECT user_id FROM group_members WHERE group_id = ?1")
+        .bind(group_id)
+        .fetch_all(pool)
+        .await?;
+    let affected: Vec<String> = member_rows
+        .into_iter()
+        .filter_map(|r| r.try_get::<String, _>("user_id").ok())
+        .collect();
+
+    sqlx::query("DELETE FROM group_chats WHERE id = ?1")
+        .bind(group_id)
+        .execute(pool)
+        .await?;
+
+    Ok(affected)
+}
+
+pub async fn touch_group_last_message(
+    pool: &SqlitePool,
+    group_id: &str,
+    ts_ms: i64,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE group_chats SET last_message_at = MAX(last_message_at, ?2) WHERE id = ?1",
+    )
+    .bind(group_id)
+    .bind(ts_ms)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_user_accepted_group_ids(
+    pool: &SqlitePool,
+    user_id: &str,
+) -> Result<Vec<String>, AppError> {
+    let rows = sqlx::query(
+        "SELECT group_id FROM group_members WHERE user_id = ?1 AND status = 'accepted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.try_get::<String, _>("group_id").ok())
+        .collect())
+}
+
+pub async fn hide_dm_thread_for_user(
+    pool: &SqlitePool,
+    user_id: &str,
+    room_id: &str,
+    now_ms: i64,
+) -> Result<(), AppError> {
+    sqlx::query(
+        r#"
+        INSERT INTO dm_hidden_threads (user_id, room_id, hidden_at)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT(user_id, room_id) DO UPDATE SET hidden_at = excluded.hidden_at
+        "#,
+    )
+    .bind(user_id)
+    .bind(room_id)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn unhide_dm_thread_all(
+    pool: &SqlitePool,
+    room_id: &str,
+) -> Result<(), AppError> {
+    sqlx::query("DELETE FROM dm_hidden_threads WHERE room_id = ?1")
+        .bind(room_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn list_user_chat_lists(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    user_id: &str,
+    version_tag: &str,
+    online_ids: &HashSet<String>,
+    retention_ms: i64,
+) -> Result<(Vec<GroupSummary>, Vec<GroupInviteInfo>, Vec<DmThreadSummary>), AppError> {
+    // 1. Accepted groups (frozen even if >7d quiet)
+    let group_rows = sqlx::query(
+        r#"
+        SELECT gc.id
+        FROM group_members gm
+        INNER JOIN group_chats gc ON gc.id = gm.group_id
+        WHERE gm.user_id = ?1 AND gm.status = 'accepted'
+        ORDER BY gc.last_message_at DESC, gm.joined_at DESC
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut groups = Vec::with_capacity(group_rows.len());
+    for r in group_rows {
+        let gid: String = r.try_get("id")?;
+        if let Some(summary) = load_group_summary_inner(pool, config, &gid, online_ids).await? {
+            groups.push(summary);
+        }
+    }
+
+    // 2. Pending group invites
+    let invite_rows = sqlx::query(
+        r#"
+        SELECT gm.group_id, gm.invited_by, gm.joined_at, gc.title,
+               (SELECT COUNT(*) FROM group_members m2 WHERE m2.group_id = gm.group_id AND m2.status = 'accepted') AS member_cnt
+        FROM group_members gm
+        INNER JOIN group_chats gc ON gc.id = gm.group_id
+        WHERE gm.user_id = ?1 AND gm.status = 'pending'
+        ORDER BY gm.joined_at DESC
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut inviter_ids: Vec<String> = invite_rows
+        .iter()
+        .filter_map(|r| r.try_get::<Option<String>, _>("invited_by").ok().flatten())
+        .collect();
+    inviter_ids.sort();
+    inviter_ids.dedup();
+    let inviter_summaries = fetch_public_user_summaries(pool, config, &inviter_ids, None).await?;
+    let inviter_map: HashMap<String, UserSummary> = inviter_summaries
+        .into_iter()
+        .map(|u| (u.id.clone(), u))
+        .collect();
+
+    let mut invites = Vec::with_capacity(invite_rows.len());
+    for r in invite_rows {
+        let gid: String = r.try_get("group_id")?;
+        let invited_by: Option<String> = r.try_get("invited_by")?;
+        let created_at: i64 = r.try_get("joined_at")?;
+        let group_title: String = r.try_get("title")?;
+        let member_cnt: i64 = r.try_get("member_cnt")?;
+        let Some(inviter) = invited_by.as_deref().and_then(|id| inviter_map.get(id)).cloned() else {
+            continue;
+        };
+        invites.push(GroupInviteInfo {
+            invite_id: format!("{gid}:{user_id}"),
+            group_id: gid,
+            group_title,
+            inviter,
+            member_count: member_cnt.max(1) as u32,
+            created_at,
+        });
+    }
+
+    // 3. Active DMs with at least 1 message in last 7 days and not hidden after that message
+    let cutoff = chrono::Utc::now().timestamp_millis().saturating_sub(retention_ms);
+    let prefix_pat = format!("dm:{user_id}:%");
+    let suffix_pat = format!("dm:%:{user_id}");
+    let dm_rows = sqlx::query(
+        r#"
+        SELECT m.room_id, MAX(m.created_at) AS last_ts
+        FROM messages m
+        LEFT JOIN dm_hidden_threads h ON h.user_id = ?1 AND h.room_id = m.room_id
+        WHERE m.version_tag = ?2
+          AND m.created_at >= ?3
+          AND (m.room_id LIKE ?4 OR m.room_id LIKE ?5)
+          AND (h.hidden_at IS NULL OR m.created_at > h.hidden_at)
+        GROUP BY m.room_id
+        ORDER BY last_ts DESC
+        LIMIT 30
+        "#,
+    )
+    .bind(user_id)
+    .bind(version_tag)
+    .bind(cutoff)
+    .bind(&prefix_pat)
+    .bind(&suffix_pat)
+    .fetch_all(pool)
+    .await?;
+
+    let mut dm_pairs: Vec<(String, String, i64)> = Vec::new();
+    let mut peer_ids: Vec<String> = Vec::new();
+    for r in dm_rows {
+        let rid: String = r.try_get("room_id")?;
+        let last_ts: i64 = r.try_get("last_ts")?;
+        if let Some(rest) = rid.strip_prefix("dm:") {
+            let mut parts = rest.split(':');
+            if let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) {
+                let peer_id = if a == user_id { b } else if b == user_id { a } else { continue };
+                if peer_id == user_id {
+                    continue;
+                }
+                let peer_owned = peer_id.to_string();
+                peer_ids.push(peer_owned.clone());
+                dm_pairs.push((rid, peer_owned, last_ts));
+            }
+        }
+    }
+    peer_ids.sort();
+    peer_ids.dedup();
+    let peer_summaries = fetch_public_user_summaries(pool, config, &peer_ids, None).await?;
+    let peer_map: HashMap<String, UserSummary> =
+        peer_summaries.into_iter().map(|u| (u.id.clone(), u)).collect();
+
+    let mut dms = Vec::with_capacity(dm_pairs.len());
+    for (rid, peer_id, last_ts) in dm_pairs {
+        let Some(peer) = peer_map.get(&peer_id).cloned() else {
+            continue;
+        };
+        let last_preview: Option<String> = sqlx::query_scalar(
+            "SELECT text FROM messages WHERE version_tag = ?1 AND room_id = ?2 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(version_tag)
+        .bind(&rid)
+        .fetch_optional(pool)
+        .await?;
+        dms.push(DmThreadSummary {
+            room_id: rid,
+            peer,
+            last_message_at: last_ts,
+            last_preview,
+            unread: 0,
+        });
+    }
+
+    Ok((groups, invites, dms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6564,5 +7271,232 @@ mod tests {
         assert_eq!(found.id, kas_uid);
         assert!(found.badges.is_empty());
         assert!(!found.can_hide_server);
+    }
+
+    #[tokio::test]
+    async fn group_chats_lifecycle_and_dm_hide_with_seven_day_expiry() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = test_config();
+        let now_base = chrono::Utc::now().timestamp_millis();
+
+        for (uid, uname, dname, ext_id) in [
+            ("u_owner", "owner_nick", "Owner", "1001"),
+            ("u_alice", "alice_nick", "Alice", "1002"),
+            ("u_bob", "bob_nick", "Bob", "1003"),
+        ] {
+            sqlx::query(
+                "INSERT INTO users (id, username, display_name, password_hash, log_external_user_id, log_external_username, created_at)
+                 VALUES (?1, ?2, ?3, '!auto', ?4, ?2, ?5)",
+            )
+            .bind(uid)
+            .bind(uname)
+            .bind(dname)
+            .bind(ext_id)
+            .bind(now_base)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let owner = fetch_user_summary(&pool, &cfg, "u_owner", None).await.unwrap().unwrap();
+        let peer_a = fetch_user_summary(&pool, &cfg, "u_alice", None).await.unwrap().unwrap();
+        let peer_b = fetch_user_summary(&pool, &cfg, "u_bob", None).await.unwrap().unwrap();
+
+        let mut online = HashSet::new();
+        online.insert(owner.id.clone());
+
+        // Create group inviting offline user `alice_nick` + nonexistent `nobody_xyz`
+        let (grp, sent_invites) = create_group_chat(
+            &pool,
+            &cfg,
+            &owner.id,
+            "My Squad",
+            &["alice_nick".to_string(), "nobody_xyz".to_string()],
+            &online,
+        )
+        .await
+        .unwrap();
+        assert_eq!(grp.title, "My Squad");
+        assert_eq!(grp.owner_user_id, owner.id);
+        assert_eq!(grp.members.len(), 1);
+        assert_eq!(sent_invites.len(), 1);
+        assert_eq!(sent_invites[0].0, peer_a.id);
+
+        // Offline invite appears in `alice_nick` chat lists sync
+        let (a_groups, a_invites, _) = list_user_chat_lists(
+            &pool,
+            &cfg,
+            &peer_a.id,
+            "inst",
+            &online,
+            7 * 24 * 60 * 60 * 1000,
+        )
+        .await
+        .unwrap();
+        assert!(a_groups.is_empty());
+        assert_eq!(a_invites.len(), 1);
+        assert_eq!(a_invites[0].group_id, grp.id);
+
+        // Alice accepts invite
+        online.insert(peer_a.id.clone());
+        let updated = respond_group_invite(&pool, &cfg, &grp.id, &peer_a.id, true, &online)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.members.len(), 2);
+
+        // Owner leaves -> ownership transfers cleanly to Alice
+        let after_leave = leave_group_chat(&pool, &cfg, &grp.id, &owner.id, &online)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_leave.owner_user_id, peer_a.id);
+        assert_eq!(after_leave.members.len(), 1);
+
+        // Non-owner cannot delete; new owner Alice can delete
+        assert!(matches!(
+            delete_group_chat(&pool, &grp.id, &owner.id).await,
+            Err(AppError::Forbidden(_))
+        ));
+        let deleted_members = delete_group_chat(&pool, &grp.id, &peer_a.id).await.unwrap();
+        assert_eq!(deleted_members, vec![peer_a.id.clone()]);
+
+        // Group stays frozen even if its last_message_at is older than 7 days
+        let (old_grp, _) = create_group_chat(&pool, &cfg, &owner.id, "Frozen", &[], &online)
+            .await
+            .unwrap();
+        let old_ts = chrono::Utc::now().timestamp_millis() - 10 * 24 * 60 * 60 * 1000;
+        sqlx::query("UPDATE group_chats SET last_message_at = ?2 WHERE id = ?1")
+            .bind(&old_grp.id)
+            .bind(old_ts)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (o_groups, _, _) = list_user_chat_lists(
+            &pool,
+            &cfg,
+            &owner.id,
+            "inst",
+            &online,
+            7 * 24 * 60 * 60 * 1000,
+        )
+        .await
+        .unwrap();
+        assert!(o_groups.iter().any(|g| g.id == old_grp.id));
+
+        // DM threads: 7-day filter + Discord-style hide + reappear on newer message
+        let dm_rid = chatoverlay_shared::dm_room_id(&owner.id, &peer_b.id);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        insert_chat_message(
+            &pool,
+            "inst",
+            &ChatMessage {
+                id: "m_recent".into(),
+                room_id: dm_rid.clone(),
+                author: owner.clone(),
+                text: "recent hi".into(),
+                kind: MessageKind::Normal,
+                created_at: now_ms - 1000,
+                from_web: false,
+            },
+        )
+        .await
+        .unwrap();
+        let (_, _, dms_before) = list_user_chat_lists(
+            &pool,
+            &cfg,
+            &owner.id,
+            "inst",
+            &online,
+            7 * 24 * 60 * 60 * 1000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dms_before.len(), 1);
+        assert_eq!(dms_before[0].room_id, dm_rid);
+
+        // Hide DM for owner at `now_ms`
+        hide_dm_thread_for_user(&pool, &owner.id, &dm_rid, now_ms).await.unwrap();
+        let (_, _, dms_hidden) = list_user_chat_lists(
+            &pool,
+            &cfg,
+            &owner.id,
+            "inst",
+            &online,
+            7 * 24 * 60 * 60 * 1000,
+        )
+        .await
+        .unwrap();
+        assert!(dms_hidden.is_empty(), "hidden DM should stay hidden until a newer message");
+
+        // Peer still sees DM!
+        let (_, _, peer_dms) = list_user_chat_lists(
+            &pool,
+            &cfg,
+            &peer_b.id,
+            "inst",
+            &online,
+            7 * 24 * 60 * 60 * 1000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(peer_dms.len(), 1);
+
+        // New message arrives -> unhide restores thread with history for both users
+        insert_chat_message(
+            &pool,
+            "inst",
+            &ChatMessage {
+                id: "m_wake".into(),
+                room_id: dm_rid.clone(),
+                author: peer_b.clone(),
+                text: "wake up".into(),
+                kind: MessageKind::Normal,
+                created_at: now_ms + 500,
+                from_web: false,
+            },
+        )
+        .await
+        .unwrap();
+        unhide_dm_thread_all(&pool, &dm_rid).await.unwrap();
+        let (_, _, dms_restored) = list_user_chat_lists(
+            &pool,
+            &cfg,
+            &owner.id,
+            "inst",
+            &online,
+            7 * 24 * 60 * 60 * 1000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dms_restored.len(), 1);
+
+        // Old DM >7d with zero recent messages is omitted from list
+        let stale_rid = chatoverlay_shared::dm_room_id(&peer_a.id, &peer_b.id);
+        insert_chat_message(
+            &pool,
+            "inst",
+            &ChatMessage {
+                id: "m_stale".into(),
+                room_id: stale_rid.clone(),
+                author: peer_a.clone(),
+                text: "stale".into(),
+                kind: MessageKind::Normal,
+                created_at: old_ts,
+                from_web: false,
+            },
+        )
+        .await
+        .unwrap();
+        let (_, _, stale_list) = list_user_chat_lists(
+            &pool,
+            &cfg,
+            &peer_a.id,
+            "inst",
+            &online,
+            7 * 24 * 60 * 60 * 1000,
+        )
+        .await
+        .unwrap();
+        assert!(!stale_list.iter().any(|d| d.room_id == stale_rid));
     }
 }

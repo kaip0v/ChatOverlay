@@ -548,9 +548,9 @@ impl AppState {
     }
 
     /// Checks whether periodic ads or admin notices should be injected after a message
-    /// in `scoped_key` (`raw_room` must not be a DM room).
+    /// in `scoped_key` (`raw_room` must not be a private DM or group room).
     pub async fn maybe_inject_room_announcement(&self, scoped_key: &str, raw_room: &str) {
-        if raw_room.starts_with("dm:") {
+        if raw_room.starts_with("dm:") || raw_room.starts_with("group:") {
             return;
         }
         let count = self.hub.increment_room_msg_counter(scoped_key).await;
@@ -699,6 +699,7 @@ pub struct OnlinePresenceSets {
 pub struct RoomHub {
     rooms: RwLock<HashMap<String, RoomChannel>>,
     online_users: RwLock<HashMap<String, Vec<(u64, String, mpsc::Sender<Arc<Vec<u8>>>)>>>,
+    conn_protocols: RwLock<HashMap<u64, u16>>,
     user_cache: RwLock<HashMap<String, UserSummary>>,
     /// Active authenticated website SSE connections: `web_account_id -> Vec<(sse_conn_id, linked_user_ids)>`.
     web_sse_accounts: RwLock<HashMap<String, Vec<(u64, Vec<String>)>>>,
@@ -712,6 +713,7 @@ impl RoomHub {
         Self {
             rooms: RwLock::new(HashMap::new()),
             online_users: RwLock::new(HashMap::new()),
+            conn_protocols: RwLock::new(HashMap::new()),
             user_cache: RwLock::new(HashMap::new()),
             web_sse_accounts: RwLock::new(HashMap::new()),
             web_chat_recent: RwLock::new(HashMap::new()),
@@ -803,7 +805,12 @@ impl RoomHub {
         became_online
     }
 
+    pub async fn set_conn_protocol(&self, conn_id: u64, proto: u16) {
+        self.conn_protocols.write().await.insert(conn_id, proto);
+    }
+
     pub async fn unregister_online_user(&self, user_id: &str, conn_id: u64) -> bool {
+        self.conn_protocols.write().await.remove(&conn_id);
         let became_offline = {
             let mut guard = self.online_users.write().await;
             let mut offline = false;
@@ -826,6 +833,23 @@ impl RoomHub {
     pub async fn online_user_ids(&self) -> HashSet<String> {
         let guard = self.online_users.read().await;
         guard.keys().cloned().collect()
+    }
+
+    pub async fn online_in_game_user_ids(&self) -> HashSet<String> {
+        let online_ids = self.online_user_ids().await;
+        let mut in_game = HashSet::new();
+        let rooms = self.rooms.read().await;
+        for (scoped_key, ch) in rooms.iter() {
+            let raw_room = scoped_key.split_once('|').map(|(_, r)| r).unwrap_or(scoped_key);
+            if raw_room.starts_with("inst:") {
+                for uid in ch.members.values() {
+                    if online_ids.contains(uid) {
+                        in_game.insert(uid.clone());
+                    }
+                }
+            }
+        }
+        in_game
     }
 
     pub async fn online_presence_full(&self) -> OnlinePresenceSets {
@@ -1068,6 +1092,34 @@ impl RoomHub {
         };
         for tx in senders {
             // Non-blocking fan-out: one stalled client socket must not hang admin HTTP requests.
+            let _ = tx.try_send(Arc::clone(&payload));
+        }
+    }
+
+    pub async fn notify_user_min_proto(
+        &self,
+        user_id: &str,
+        version_tag: &str,
+        min_proto: u16,
+        payload: Arc<Vec<u8>>,
+    ) {
+        let protos = self.conn_protocols.read().await;
+        let senders: Vec<mpsc::Sender<Arc<Vec<u8>>>> = {
+            let guard = self.online_users.read().await;
+            guard
+                .get(user_id)
+                .map(|v| {
+                    v.iter()
+                        .filter(|(cid, ver, _)| {
+                            ver == version_tag && protos.get(cid).copied().unwrap_or(0) >= min_proto
+                        })
+                        .map(|(_, _, tx)| tx.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        drop(protos);
+        for tx in senders {
             let _ = tx.try_send(Arc::clone(&payload));
         }
     }

@@ -612,6 +612,21 @@ mod platform {
             }
         }
 
+        pub fn cursor_logical_pos(&self, pixels_per_point: f32) -> Option<egui::Pos2> {
+            let hwnd = self.hwnd?;
+            let mut cursor = POINT { x: 0, y: 0 };
+            let mut win_rect = RECT::default();
+            if unsafe { GetCursorPos(&mut cursor).is_ok() }
+                && unsafe { GetWindowRect(hwnd, &mut win_rect).is_ok() }
+            {
+                let lx = (cursor.x - win_rect.left) as f32 / pixels_per_point.max(0.5);
+                let ly = (cursor.y - win_rect.top) as f32 / pixels_per_point.max(0.5);
+                Some(egui::pos2(lx, ly))
+            } else {
+                None
+            }
+        }
+
         pub fn update_hit_test(
             &mut self,
             click_rects: &[egui::Rect],
@@ -1288,6 +1303,9 @@ mod platform {
         pub fn return_focus_to_game(&mut self) {}
         pub fn force_topmost_refresh(&mut self) {}
         pub fn set_overlay_visible_and_anchor(&mut self, _: bool, _: Option<(i32, i32)>) {}
+        pub fn cursor_logical_pos(&self, _: f32) -> Option<egui::Pos2> {
+            None
+        }
         pub fn update_hit_test(&mut self, _: &[egui::Rect], _: &[egui::Rect], _: f32, _: bool) -> (bool, bool) {
             (false, false)
         }

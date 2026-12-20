@@ -15,18 +15,18 @@
 
 .hero-orb {
   position: absolute;
-  width: 118px;
-  height: 118px;
+  width: 480px;
+  height: 210px;
   border-radius: 50%;
   left: 50%;
-  top: 38px;
-  transform: translate(-158px, -38px) scale(1);
-  background: radial-gradient(circle at 46% 44%, #f4f9fc 0%, #39d8b0 36%, #8b5cf6 68%, rgba(3, 3, 7, 0) 100%);
-  box-shadow: 0 0 56px rgba(244, 249, 252, 0.28), 0 0 80px rgba(57, 216, 176, 0.25);
+  top: 48%;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(ellipse at 34% 52%, rgba(57, 216, 176, 0.28) 0%, rgba(139, 92, 246, 0.24) 48%, rgba(3, 3, 7, 0) 76%);
+  filter: blur(48px);
   pointer-events: none;
   z-index: 0;
-  opacity: 0.92;
-  animation: heroOrbSettle 900ms var(--ease-out) 100ms both;
+  opacity: 0.95;
+  animation: heroOrbSettle 900ms var(--ease-out) 80ms both;
 }
 
 .hero-title-clip {
@@ -139,9 +139,9 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
-  filter: blur(12px) saturate(1.1);
+  filter: blur(10px) saturate(1.24) brightness(1.06);
   transform: scale(1.06);
-  opacity: 0.86;
+  opacity: 0.92;
 }
 
 .preview-vignette {
@@ -150,8 +150,8 @@
   z-index: 1;
   pointer-events: none;
   background:
-    radial-gradient(ellipse 75% 65% at 50% 42%, rgba(11, 10, 16, 0.12) 0%, rgba(11, 10, 16, 0.68) 100%),
-    linear-gradient(to bottom, rgba(11, 10, 16, 0.16) 0%, rgba(11, 10, 16, 0.66) 100%);
+    radial-gradient(ellipse 75% 65% at 50% 42%, rgba(11, 10, 16, 0.04) 0%, rgba(11, 10, 16, 0.56) 100%),
+    linear-gradient(to bottom, rgba(11, 10, 16, 0.12) 0%, rgba(11, 10, 16, 0.58) 100%);
 }
 
 .preview-hint-pill {
@@ -321,8 +321,8 @@
 
 /* Warm amber highlight when mentioned (#FAA61A) */
 .real-msg-line.is-mentioned {
-  background: rgba(250, 166, 26, 0.17);
-  box-shadow: inset 3px 0 0 #faa61a;
+  background: rgba(250, 166, 26, 0.14);
+  border: 1px solid rgba(250, 166, 26, 0.36);
 }
 
 .real-msg-inline {
@@ -425,7 +425,7 @@
 }
 
 .real-input::placeholder {
-  color: rgba(241, 247, 251, 0.56);
+  color: rgba(241, 247, 251, 0.68);
 }
 
 .real-counter {
@@ -659,19 +659,24 @@
 .telemetry-card {
   border-radius: 20px;
   border-color: var(--border-pill);
-  padding: 36px 40px;
+  padding: 32px 36px;
   display: flex;
   align-items: stretch;
   gap: 48px;
+  background: linear-gradient(135deg, rgba(14, 20, 22, 0.92) 0%, rgba(14, 12, 21, 0.92) 100%);
+  box-shadow: inset 0 1px 0 rgba(57, 216, 176, 0.22);
 }
 
 .telemetry-main {
-  width: 180px;
+  width: 190px;
   flex-shrink: 0;
 }
 
 .telemetry-label {
-  font-size: 15px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
   line-height: 22px;
   color: var(--ink-body);
 }
@@ -680,15 +685,15 @@
   margin-top: 8px;
   display: flex;
   align-items: baseline;
-  gap: 6px;
+  gap: 7px;
 }
 
 .telemetry-big-num {
-  font-size: 28px;
-  line-height: 34px;
-  font-weight: 500;
-  letter-spacing: -0.7px;
-  color: var(--ink-telemetry);
+  font-size: 32px;
+  line-height: 36px;
+  font-weight: 600;
+  letter-spacing: -0.8px;
+  color: var(--accent-mint);
 }
 
 .telemetry-big-unit {
@@ -796,24 +801,42 @@
 
 .step-card {
   border-radius: 16px;
-  padding: 24px;
-  min-height: 158px;
+  padding: 22px 24px;
+  min-height: 142px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  transition-property: border-color, transform, opacity;
-  transition-duration: 450ms;
+  transition-property: border-color, background-color;
+  transition-duration: 200ms;
   transition-timing-function: var(--ease-out);
 }
 
-.step-card.is-active {
-  border-color: var(--border-step-active);
+.step-card.step-mint {
+  border-color: rgba(44, 156, 132, 0.42);
+  box-shadow: inset 0 1px 0 rgba(57, 216, 176, 0.20);
+}
+
+.step-card.step-blue {
+  border-color: rgba(76, 141, 255, 0.34);
+  box-shadow: inset 0 1px 0 rgba(76, 141, 255, 0.20);
+}
+
+.step-card.step-violet {
+  border-color: rgba(139, 92, 246, 0.36);
+  box-shadow: inset 0 1px 0 rgba(167, 139, 250, 0.22);
+}
+
+.step-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
 }
 
 .step-icon-tile {
-  width: 40px;
-  height: 40px;
-  border-radius: 8px;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
   background: #0d0b12;
   border: 1px solid var(--border-pill);
   color: var(--ink-muted);
@@ -823,23 +846,35 @@
   flex-shrink: 0;
 }
 
-.step-card.is-active .step-icon-tile {
-  background: var(--bg-step-active-tile);
-  border-color: rgba(44, 156, 132, 0.45);
+.step-card.step-mint .step-icon-tile {
+  background: rgba(57, 216, 176, 0.12);
+  border-color: rgba(44, 156, 132, 0.48);
   color: var(--accent-mint);
 }
 
+.step-card.step-blue .step-icon-tile {
+  background: rgba(76, 141, 255, 0.13);
+  border-color: rgba(76, 141, 255, 0.42);
+  color: #7eb0ff;
+}
+
+.step-card.step-violet .step-icon-tile {
+  background: rgba(139, 92, 246, 0.15);
+  border-color: rgba(139, 92, 246, 0.45);
+  color: #c4b5fd;
+}
+
 .step-title {
-  margin-top: 20px;
-  font-size: 20px;
-  line-height: 26px;
-  font-weight: 500;
-  letter-spacing: -0.4px;
+  margin-top: 0;
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 600;
+  letter-spacing: -0.35px;
   color: var(--ink-heading);
 }
 
 .step-desc {
-  margin-top: 8px;
+  margin-top: 12px;
   font-size: 14.5px;
   line-height: 21px;
   color: var(--ink-body);
@@ -910,8 +945,29 @@
 
 .privacy-card {
   border-radius: 20px;
-  border-color: var(--border-privacy);
+  border-color: rgba(76, 141, 255, 0.24);
   padding: 34px 38px;
+  background: linear-gradient(135deg, rgba(13, 14, 24, 0.92) 0%, rgba(13, 11, 18, 0.92) 100%);
+  box-shadow: inset 0 1px 0 rgba(126, 176, 255, 0.20);
+}
+
+.privacy-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.privacy-icon-tile {
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+  background: rgba(76, 141, 255, 0.13);
+  border: 1px solid rgba(76, 141, 255, 0.36);
+  color: #7eb0ff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .privacy-body {
@@ -959,24 +1015,16 @@
 
 .download-orb {
   position: absolute;
-  left: 180px;
-  top: 64px;
-  width: 156px;
-  height: 156px;
+  left: 50%;
+  top: 50%;
+  width: 560px;
+  height: 240px;
   border-radius: 50%;
-  background: radial-gradient(circle at 72% 72%, #39d8b0 0%, #8b5cf6 52%, rgba(13, 11, 18, 0) 100%);
-  filter: blur(8px);
-  opacity: 0.72;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(ellipse at 32% 52%, rgba(57, 216, 176, 0.24) 0%, rgba(139, 92, 246, 0.22) 52%, rgba(13, 11, 18, 0) 78%);
+  filter: blur(56px);
+  opacity: 0.92;
   pointer-events: none;
-  transform: translateY(24px);
-  transition-property: transform, opacity;
-  transition-duration: 800ms;
-  transition-timing-function: var(--ease-out);
-}
-
-.download-orb.is-visible {
-  transform: translateY(0);
-  opacity: 0.85;
 }
 
 .download-content {
@@ -996,7 +1044,6 @@
   margin-top: 24px;
 }
 
-/* ================= MOTION ================= */
 @keyframes titleUncover {
   from {
     transform: translateY(105%);
@@ -1010,12 +1057,12 @@
 
 @keyframes heroOrbSettle {
   from {
-    transform: translate(-158px, -38px) scale(0.92);
-    opacity: 0.45;
+    transform: translate(-50%, -50%) scale(0.92);
+    opacity: 0.5;
   }
   to {
-    transform: translate(-158px, -38px) scale(1);
-    opacity: 0.92;
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.95;
   }
 }
 
@@ -1033,7 +1080,7 @@
 @keyframes previewRise {
   from {
     opacity: 0;
-    transform: translateY(20px);
+    transform: translateY(16px);
   }
   to {
     opacity: 1;
@@ -1042,13 +1089,8 @@
 }
 
 .reveal-step {
-  opacity: 0;
-  transform: translateY(14px);
-}
-
-.reveal-step.is-visible {
   opacity: 1;
-  transform: translateY(0);
+  transform: none;
 }
 
 /* ================= RESPONSIVE ================= */
@@ -1082,58 +1124,115 @@
 
 @media (max-width: 640px) {
   .hero {
-    padding-top: 48px;
+    padding-top: 40px;
   }
   .hero-title {
     font-size: 40px;
-    line-height: 48px;
+    line-height: 46px;
     letter-spacing: -1.4px;
   }
+  .hero-subtitle {
+    font-size: 15px;
+    line-height: 22px;
+  }
   .hero-orb {
-    transform: translate(-112px, -30px) scale(0.85);
+    width: 300px;
+    height: 150px;
+  }
+  .hero-actions {
+    width: 100%;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .hero-actions .btn-primary-lit,
+  .hero-actions .btn-glass {
+    width: 100%;
+    max-width: 340px;
+    min-height: 44px;
   }
   .preview-frame {
     height: auto;
-    min-height: 460px;
+    min-height: 450px;
     padding: 16px 12px;
     flex-direction: column;
     gap: 14px;
+    border-radius: 18px;
+  }
+  .real-capsule {
+    height: 44px;
+    padding: 4px 7px;
+  }
+  .real-cap-btn {
+    width: 38px;
+    height: 36px;
+  }
+  .real-tab {
+    height: 30px;
+    padding: 0 11px;
+    font-size: 12.5px;
   }
   .real-chat-window {
-    min-height: 220px;
-    max-height: 260px;
+    height: auto;
+    min-height: 230px;
+    max-height: 270px;
+  }
+  .real-settings-window {
+    height: auto;
+    max-height: 340px;
+  }
+  .real-input-bar {
+    height: 44px;
+  }
+  .real-input {
+    font-size: 16px;
   }
   .mode-toggle-btn {
     position: static;
     transform: none;
-    align-self: center;
+    align-self: stretch;
+    justify-content: center;
+    flex-wrap: wrap;
+    min-height: 40px;
+    padding: 8px 12px;
+    text-align: center;
   }
   .mode-toggle-sub {
-    display: none;
+    display: inline;
+    font-size: 11.5px;
   }
   .telemetry-card {
     flex-direction: column;
-    gap: 24px;
+    gap: 20px;
+    padding: 22px 18px;
   }
   .telemetry-main {
     width: auto;
   }
   .section-heading {
-    font-size: 30px;
-    line-height: 36px;
+    font-size: 28px;
+    line-height: 34px;
     letter-spacing: -0.9px;
   }
+  .privacy-card {
+    padding: 24px 18px;
+  }
   .download-heading {
-    font-size: 38px;
-    line-height: 44px;
-    letter-spacing: -1.4px;
+    font-size: 36px;
+    line-height: 42px;
+    letter-spacing: -1.3px;
   }
   .download-stage {
-    padding: 56px 20px;
+    padding: 52px 18px;
+    border-radius: 18px;
+  }
+  .download-cta .btn-primary-lit {
+    width: 100%;
+    max-width: 320px;
+    min-height: 44px;
   }
   .download-orb {
-    left: 24px;
-    top: 28px;
+    width: 320px;
+    height: 180px;
   }
 }
 

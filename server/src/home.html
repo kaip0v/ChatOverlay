@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>ChatOverlay — Портативный чат-оверлей для Windows</title>
   <link rel="icon" href="/favicon.ico?v=0.1.8-app" sizes="any" />
   <link rel="icon" href="/logo.svg?v=0.1.8-app" type="image/svg+xml" />
@@ -200,7 +200,7 @@
       <section class="telemetry-section" aria-label="Статистика онлайна">
         <div class="surface-card telemetry-card">
           <div class="telemetry-main">
-            <div class="telemetry-label" data-i18n="home.telem_label">Сейчас онлайн</div>
+            <div class="telemetry-label"><span class="status-dot" aria-hidden="true"></span><span data-i18n="home.telem_label">Сейчас онлайн</span></div>
             <div class="telemetry-big-row">
               <span class="telemetry-big-num tabular" id="liveInGameCount">0</span>
               <span class="telemetry-big-unit" data-i18n="home.telem_unit">в игре</span>
@@ -235,39 +235,45 @@
         <h2 class="section-heading" data-i18n="home.steps_heading">Как начать за 3 шага</h2>
 
         <div class="steps-grid">
-          <article class="surface-card step-card is-active reveal-step">
-            <div class="step-icon-tile" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                <polyline points="7 10 12 15 17 10"/>
-                <line x1="12" y1="15" x2="12" y2="3"/>
-              </svg>
+          <article class="surface-card step-card step-mint is-active reveal-step">
+            <div class="step-head">
+              <div class="step-icon-tile" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="7 10 12 15 17 10"/>
+                  <line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+              </div>
+              <h3 class="step-title" data-i18n="home.step1_t">Один файл без установки</h3>
             </div>
-            <h3 class="step-title" data-i18n="home.step1_t">Один файл без установки</h3>
             <p class="step-desc" data-i18n="home.step1_d">Работает без установщика и без WebView2 — достаточно скачать один файл для Windows 10/11 и сразу запустить.</p>
           </article>
 
-          <article class="surface-card step-card reveal-step">
-            <div class="step-icon-tile" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-              </svg>
+          <article class="surface-card step-card step-blue reveal-step">
+            <div class="step-head">
+              <div class="step-icon-tile" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                </svg>
+              </div>
+              <h3 class="step-title" data-i18n="home.step2_t">Без вмешательства в игру</h3>
             </div>
-            <h3 class="step-title" data-i18n="home.step2_t">Без вмешательства в игру</h3>
             <p class="step-desc" data-i18n="home.step2_d">Приложение не лезет в память процесса и автоматически подключает вас к чату именно вашего текущего сервера.</p>
           </article>
 
-          <article class="surface-card step-card reveal-step">
-            <div class="step-icon-tile" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2" y="6" width="20" height="12" rx="4"/>
-                <line x1="6" y1="12" x2="10" y2="12"/>
-                <line x1="8" y1="10" x2="8" y2="14"/>
-                <circle cx="15.5" cy="11" r="1"/>
-                <circle cx="17.5" cy="13" r="1"/>
-              </svg>
+          <article class="surface-card step-card step-violet reveal-step">
+            <div class="step-head">
+              <div class="step-icon-tile" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="2" y="6" width="20" height="12" rx="4"/>
+                  <line x1="6" y1="12" x2="10" y2="12"/>
+                  <line x1="8" y1="10" x2="8" y2="14"/>
+                  <circle cx="15.5" cy="11" r="1"/>
+                  <circle cx="17.5" cy="13" r="1"/>
+                </svg>
+              </div>
+              <h3 class="step-title" data-i18n="home.step3_t">Прозрачный режим поверх игры</h3>
             </div>
-            <h3 class="step-title" data-i18n="home.step3_t">Прозрачный режим поверх игры</h3>
             <p class="step-desc" data-i18n-html="home.step3_html">Когда вы не печатаете, фон чата затухает, а клики мыши проходят насквозь в игру. Нажмите <code>/</code> или кликните по строке ввода, чтобы написать.</p>
           </article>
         </div>
@@ -288,7 +294,15 @@
       <!-- PRIVACY -->
       <section class="privacy-section" id="privacy">
         <div class="surface-card privacy-card">
-          <h2 class="section-heading" data-i18n="home.priv_heading">Приватность и безопасность</h2>
+          <div class="privacy-head">
+            <div class="privacy-icon-tile" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+              </svg>
+            </div>
+            <h2 class="section-heading" data-i18n="home.priv_heading">Приватность и безопасность</h2>
+          </div>
           <div class="privacy-body">
             <p data-i18n="home.priv_p1">Мы не запрашиваем пароли или данные авторизации от аккаунта Roblox и не вмешиваемся в игровой клиент.</p>
             <p data-i18n="home.priv_p2">Для защиты от спама, блокировок и восстановления истории сообщений на сервере сохраняются только игровой профиль и обезличенные технические отпечатки, а переписка автоматически удаляется через 7 дней.</p>

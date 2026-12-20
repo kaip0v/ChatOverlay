@@ -3,11 +3,14 @@ use crate::auth::{
     normalize_hwid_hash, verify_access_token,
 };
 use crate::db::{
-    authorize_room_access, check_global_ban, create_report, fetch_public_user_summaries,
-    fetch_user_summary, fetch_user_summary_with_admin, insert_player_diagnostic,
+    authorize_room_access, check_global_ban, create_group_chat, create_report, delete_group_chat,
+    fetch_public_user_summaries, fetch_user_summary, fetch_user_summary_with_admin,
+    get_group_summary_for_member, hide_dm_thread_for_user, insert_player_diagnostic,
+    invite_user_to_group, leave_group_chat, list_user_accepted_group_ids, list_user_chat_lists,
     list_user_ids_for_web_account, load_recent_room_messages, record_telemetry_and_check_anomalies,
-    resolve_dm_target_user, sanitize_unverified_display_name, set_user_active_badge,
-    set_user_hide_verification, snapshot_report_context_from_db, touch_user_last_seen,
+    resolve_dm_target_user, respond_group_invite, sanitize_unverified_display_name,
+    set_user_active_badge, set_user_hide_verification, snapshot_report_context_from_db,
+    touch_group_last_message, touch_user_last_seen, unhide_dm_thread_all,
     update_auto_display_name, PlayerDiagnosticInput, TelemetryInput,
 };
 use crate::state::{
@@ -32,6 +35,8 @@ use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 const MAX_ROOMS_PER_CONN: usize = 32;
+const RETENTION_7D_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const GROUP_PROTOCOL_MIN: u16 = 8;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -62,6 +67,7 @@ struct ConnIdentity {
     external_user_id: Option<String>,
     hwid_hash: Option<String>,
     version_tag: String,
+    protocol_version: u16,
 }
 
 pub fn validate_client_build_code(
@@ -271,11 +277,12 @@ async fn handle_socket(
                                 });
                             }
                         }
-                        if state
+                        state.hub.set_conn_protocol(conn_id, protocol_version).await;
+                        let became_online = state
                             .hub
                             .register_online_user(&uid, conn_id, version_tag.clone(), out_tx.clone())
-                            .await
-                        {
+                            .await;
+                        if became_online {
                             state.emit_admin_event(AdminLiveEvent::PresenceChanged {
                                 user_id: uid.clone(),
                                 is_online: true,
@@ -302,18 +309,22 @@ async fn handle_socket(
                             username: user.username.clone(),
                             external_user_id: user.external_user_id.clone().or(effective_ext),
                             hwid_hash: norm_hwid,
-                            version_tag,
+                            version_tag: version_tag.clone(),
+                            protocol_version,
                         });
                         let _ = send_packet(
                             &out_tx,
                             &ServerPacket::Welcome {
                                 protocol_version: PROTOCOL_VERSION,
-                                user,
+                                user: user.clone(),
                                 is_admin,
                                 server_time: chrono::Utc::now().timestamp_millis(),
                             },
                         )
                         .await;
+                        if protocol_version >= GROUP_PROTOCOL_MIN {
+                            send_chat_lists_sync(&state, &out_tx, &user.id, &version_tag).await;
+                        }
                         if let Some(manifest) = state.latest_manifest.read().await.clone() {
                             let should_notify = match (
                                 client_version.as_deref().and_then(|v| semver::Version::parse(v.trim()).ok()),
@@ -559,7 +570,9 @@ async fn handle_socket(
                     // Only DMs restore history from SQLite when re-opening after everyone disconnected.
                     // Game servers stay pure RAM while active and start fresh once everyone leaves
                     // (7-day DB logs remain stored strictly for moderation/report archives).
-                    let initial_history = if room_id.starts_with("dm:") && !state.hub.has_room(&hub_key).await {
+                    let initial_history = if (room_id.starts_with("dm:") || room_id.starts_with("group:"))
+                        && !state.hub.has_room(&hub_key).await
+                    {
                         load_recent_room_messages(
                             &state.pool,
                             &state.config,
@@ -735,6 +748,7 @@ async fn handle_socket(
                                 user_id: id.user_id.clone(),
                                 is_online: true,
                             });
+                            notify_user_groups_presence_change(&state, &id.user_id, &id.version_tag).await;
                         }
                         state.emit_admin_event(AdminLiveEvent::RoomsChanged);
                     }
@@ -747,6 +761,12 @@ async fn handle_socket(
                         handle_ws_room_unsubscribe(&state, &hub_key, &room_id, conn_id, true).await;
                     } else {
                         state.hub.cleanup_empty(&hub_key).await;
+                    }
+                }
+                if room_id.starts_with("inst:") {
+                    if let Some(ref id) = identity {
+                        notify_user_groups_presence_change(&state, &id.user_id, &id.version_tag)
+                            .await;
                     }
                 }
                 let _ = send_packet(&out_tx, &ServerPacket::Unsubscribed { room_id }).await;
@@ -895,9 +915,10 @@ async fn handle_socket(
                         .await;
                 }
 
-                // If this is a DM room (`dm:user_a:user_b`), also push `DmIncoming` directly
-                // to the recipient's active WS sessions on the same client version!
+                // If this is a DM room (`dm:user_a:user_b`), unhide for participants (Discord-style)
+                // and push `DmIncoming` directly to recipient's active WS sessions.
                 if let Some(rest) = room_id.strip_prefix("dm:") {
+                    let _ = unhide_dm_thread_all(&state.pool, &room_id).await;
                     let mut parts = rest.split(':');
                     if let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) {
                         let recipient = if a == id.user_id { b } else { a };
@@ -918,6 +939,8 @@ async fn handle_socket(
                             }
                         }
                     }
+                } else if let Some(group_id) = room_id.strip_prefix("group:") {
+                    let _ = touch_group_last_message(&state.pool, group_id, now_ms).await;
                 }
 
                 state.emit_admin_event(AdminLiveEvent::RoomMessage {
@@ -1011,6 +1034,17 @@ async fn handle_socket(
                 if !validate_room_id(&room_id) || !room_tasks.contains_key(&room_id) {
                     continue;
                 }
+                if (room_id.starts_with("group:") || room_id.starts_with("dm:"))
+                    && authorize_room_access(&state.pool, &id.user_id, &room_id)
+                        .await
+                        .is_err()
+                {
+                    if let Some((hub_key, handle)) = room_tasks.remove(&room_id) {
+                        handle.abort();
+                        handle_ws_room_unsubscribe(&state, &hub_key, &room_id, id.conn_id, false).await;
+                    }
+                    continue;
+                }
                 if state
                     .typing_limiter
                     .check(&format!("typ:{}", id.user_id))
@@ -1102,16 +1136,276 @@ async fn handle_socket(
                 )
                 .await;
             }
+            ClientPacket::SyncChatLists => {
+                let Some(ref id) = identity else {
+                    continue;
+                };
+                if state
+                    .typing_limiter
+                    .check(&format!("grp_sync:{}", id.user_id))
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                if id.protocol_version >= GROUP_PROTOCOL_MIN {
+                    send_chat_lists_sync(&state, &out_tx, &id.user_id, &id.version_tag).await;
+                }
+            }
+            ClientPacket::CreateGroup {
+                title,
+                invite_queries,
+            } => {
+                let Some(ref id) = identity else {
+                    continue;
+                };
+                if state
+                    .auth_limiter
+                    .check(&format!("grp_create:{}", id.user_id))
+                    .await
+                    .is_err()
+                {
+                    let _ = send_error(&out_tx, "rate_limited", "Подождите перед созданием новой группы").await;
+                    continue;
+                }
+                let online_ids = state.hub.online_in_game_user_ids().await;
+                match create_group_chat(
+                    &state.pool,
+                    &state.config,
+                    &id.user_id,
+                    &title,
+                    &invite_queries,
+                    &online_ids,
+                )
+                .await
+                {
+                    Ok((group, invites)) => {
+                        let _ = send_packet(
+                            &out_tx,
+                            &ServerPacket::GroupUpdated {
+                                group: group.clone(),
+                            },
+                        )
+                        .await;
+                        for (target_uid, invite) in invites {
+                            if let Ok(bytes) = encode_server_packet(&ServerPacket::GroupInviteReceived {
+                                invite,
+                            }) {
+                                state
+                                    .hub
+                                    .notify_user_min_proto(
+                                        &target_uid,
+                                        &id.version_tag,
+                                        GROUP_PROTOCOL_MIN,
+                                        Arc::new(bytes),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = send_error(&out_tx, "group_error", &e.to_string()).await;
+                    }
+                }
+            }
+            ClientPacket::InviteToGroup { group_id, query } => {
+                let Some(ref id) = identity else {
+                    continue;
+                };
+                if state
+                    .typing_limiter
+                    .check(&format!("grp_inv:{}", id.user_id))
+                    .await
+                    .is_err()
+                {
+                    let _ = send_error(&out_tx, "rate_limited", "Слишком частые приглашения").await;
+                    continue;
+                }
+                match invite_user_to_group(&state.pool, &state.config, &group_id, &id.user_id, &query)
+                    .await
+                {
+                    Ok((target_uid, target_name, invite)) => {
+                        let _ = send_packet(
+                            &out_tx,
+                            &ServerPacket::GroupInviteSent {
+                                group_id,
+                                target_name,
+                            },
+                        )
+                        .await;
+                        if let Ok(bytes) = encode_server_packet(&ServerPacket::GroupInviteReceived {
+                            invite,
+                        }) {
+                            state
+                                .hub
+                                .notify_user_min_proto(
+                                    &target_uid,
+                                    &id.version_tag,
+                                    GROUP_PROTOCOL_MIN,
+                                    Arc::new(bytes),
+                                )
+                                .await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = send_error(&out_tx, "group_invite_error", &e.to_string()).await;
+                    }
+                }
+            }
+            ClientPacket::RespondGroupInvite { group_id, accept } => {
+                let Some(ref id) = identity else {
+                    continue;
+                };
+                let online_ids = state.hub.online_in_game_user_ids().await;
+                match respond_group_invite(
+                    &state.pool,
+                    &state.config,
+                    &group_id,
+                    &id.user_id,
+                    accept,
+                    &online_ids,
+                )
+                .await
+                {
+                    Ok(opt_group) => {
+                        let _ = send_packet(
+                            &out_tx,
+                            &ServerPacket::GroupInviteResolved {
+                                group_id: group_id.clone(),
+                                accepted: accept,
+                            },
+                        )
+                        .await;
+                        if let Some(group) = opt_group {
+                            broadcast_group_update_to_members(&state, &group, &id.version_tag).await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = send_error(&out_tx, "group_error", &e.to_string()).await;
+                    }
+                }
+            }
+            ClientPacket::LeaveGroup { group_id } => {
+                let Some(ref id) = identity else {
+                    continue;
+                };
+                let online_ids = state.hub.online_in_game_user_ids().await;
+                match leave_group_chat(&state.pool, &state.config, &group_id, &id.user_id, &online_ids)
+                    .await
+                {
+                    Ok(opt_group) => {
+                        let room_id = format!("group:{group_id}");
+                        if let Some((hub_key, handle)) = room_tasks.remove(&room_id) {
+                            handle.abort();
+                            handle_ws_room_unsubscribe(&state, &hub_key, &room_id, id.conn_id, false).await;
+                        }
+                        let _ = send_packet(
+                            &out_tx,
+                            &ServerPacket::GroupRemoved {
+                                group_id: group_id.clone(),
+                                reason: None,
+                            },
+                        )
+                        .await;
+                        if let Some(group) = opt_group {
+                            broadcast_group_update_to_members(&state, &group, &id.version_tag).await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = send_error(&out_tx, "group_error", &e.to_string()).await;
+                    }
+                }
+            }
+            ClientPacket::DeleteGroup { group_id } => {
+                let Some(ref id) = identity else {
+                    continue;
+                };
+                match delete_group_chat(&state.pool, &group_id, &id.user_id).await {
+                    Ok(affected_uids) => {
+                        let room_id = format!("group:{group_id}");
+                        if let Some((hub_key, handle)) = room_tasks.remove(&room_id) {
+                            handle.abort();
+                            handle_ws_room_unsubscribe(&state, &hub_key, &room_id, id.conn_id, false).await;
+                        }
+                        if let Ok(bytes) = encode_server_packet(&ServerPacket::GroupRemoved {
+                            group_id,
+                            reason: Some("Группа удалена создателем".to_string()),
+                        }) {
+                            let arc = Arc::new(bytes);
+                            for uid in affected_uids {
+                                state
+                                    .hub
+                                    .notify_user_min_proto(
+                                        &uid,
+                                        &id.version_tag,
+                                        GROUP_PROTOCOL_MIN,
+                                        Arc::clone(&arc),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = send_error(&out_tx, "group_error", &e.to_string()).await;
+                    }
+                }
+            }
+            ClientPacket::GetGroupDetails { group_id } => {
+                let Some(ref id) = identity else {
+                    continue;
+                };
+                if state
+                    .typing_limiter
+                    .check(&format!("grp_det:{}", id.user_id))
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let online_ids = state.hub.online_in_game_user_ids().await;
+                if let Ok(group) = get_group_summary_for_member(
+                    &state.pool,
+                    &state.config,
+                    &group_id,
+                    &id.user_id,
+                    &online_ids,
+                )
+                .await
+                {
+                    let _ = send_packet(&out_tx, &ServerPacket::GroupUpdated { group }).await;
+                }
+            }
+            ClientPacket::HideDmThread { room_id } => {
+                let Some(ref id) = identity else {
+                    continue;
+                };
+                if authorize_room_access(&state.pool, &id.user_id, &room_id)
+                    .await
+                    .is_err()
+                    || !room_id.starts_with("dm:")
+                {
+                    continue;
+                }
+                if let Some((hub_key, handle)) = room_tasks.remove(&room_id) {
+                    handle.abort();
+                    handle_ws_room_unsubscribe(&state, &hub_key, &room_id, id.conn_id, false).await;
+                }
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let _ = hide_dm_thread_for_user(&state.pool, &id.user_id, &room_id, now_ms).await;
+                let _ = send_packet(&out_tx, &ServerPacket::DmThreadHidden { room_id }).await;
+            }
         }
     }
 
     let conn_id_opt = identity.as_ref().map(|i| i.conn_id);
+    let mut disconnected_user: Option<(String, String)> = None;
     if let Some(ref id) = identity {
         if state.hub.unregister_online_user(&id.user_id, id.conn_id).await {
             state.emit_admin_event(AdminLiveEvent::PresenceChanged {
                 user_id: id.user_id.clone(),
                 is_online: false,
             });
+            disconnected_user = Some((id.user_id.clone(), id.version_tag.clone()));
         }
         touch_user_last_seen(&state.pool, &id.user_id).await;
     }
@@ -1123,6 +1417,9 @@ async fn handle_socket(
         } else {
             state.hub.cleanup_empty(&hub_key).await;
         }
+    }
+    if let Some((uid, vtag)) = disconnected_user {
+        notify_user_groups_presence_change(&state, &uid, &vtag).await;
     }
     if had_rooms {
         state.emit_admin_event(AdminLiveEvent::RoomsChanged);
@@ -1156,9 +1453,12 @@ async fn handle_ws_room_unsubscribe(
             }
             if room_id.starts_with("inst:") && emit_rooms_changed {
                 state.emit_admin_event(AdminLiveEvent::PresenceChanged {
-                    user_id: uid,
+                    user_id: uid.clone(),
                     is_online: true,
                 });
+                let raw_vtag = hub_key.split_once('|').map(|(v, _)| v).unwrap_or("ver:inst");
+                let vtag = raw_vtag.strip_prefix("ver:").unwrap_or(raw_vtag);
+                notify_user_groups_presence_change(state, &uid, vtag).await;
             }
         } else if let Some(uid) = transitioned_to_web_uid {
             if let Ok(Some(mut web_user)) =
@@ -1301,5 +1601,75 @@ pub async fn broadcast_user_profile_refresh(state: &AppState, user_id: &str) {
             .hub
             .update_user_and_broadcast(&public_user, Arc::new(update_bytes))
             .await;
+    }
+}
+
+async fn send_chat_lists_sync(
+    state: &AppState,
+    tx: &mpsc::Sender<Arc<Vec<u8>>>,
+    user_id: &str,
+    version_tag: &str,
+) {
+    let online_ids = state.hub.online_in_game_user_ids().await;
+    if let Ok((groups, invites, dms)) = list_user_chat_lists(
+        &state.pool,
+        &state.config,
+        user_id,
+        version_tag,
+        &online_ids,
+        RETENTION_7D_MS,
+    )
+    .await
+    {
+        let _ = send_packet(
+            tx,
+            &ServerPacket::ChatListsSync {
+                groups,
+                invites,
+                dms,
+            },
+        )
+        .await;
+    }
+}
+
+async fn broadcast_group_update_to_members(
+    state: &AppState,
+    group: &chatoverlay_shared::GroupSummary,
+    version_tag: &str,
+) {
+    let Ok(bytes) = encode_server_packet(&ServerPacket::GroupUpdated {
+        group: group.clone(),
+    }) else {
+        return;
+    };
+    let arc = Arc::new(bytes);
+    for m in &group.members {
+        state
+            .hub
+            .notify_user_min_proto(&m.user.id, version_tag, GROUP_PROTOCOL_MIN, Arc::clone(&arc))
+            .await;
+    }
+}
+
+async fn notify_user_groups_presence_change(
+    state: &AppState,
+    user_id: &str,
+    version_tag: &str,
+) {
+    let Ok(group_ids) = list_user_accepted_group_ids(&state.pool, user_id).await else {
+        return;
+    };
+    if group_ids.is_empty() {
+        return;
+    }
+    let online_ids = state.hub.online_in_game_user_ids().await;
+    for gid in group_ids {
+        if let Ok(group) =
+            get_group_summary_for_member(&state.pool, &state.config, &gid, user_id, &online_ids)
+                .await
+        {
+            broadcast_group_update_to_members(state, &group, version_tag).await;
+        }
     }
 }

@@ -8,8 +8,9 @@ use crate::updater::{
 };
 use chatoverlay_shared::{
     decode_server_packet, encode_client_packet, AdminBanRequest, AdminReportView, ApiErrorResponse,
-    AuthResponse, AutoAuthRequest, ChatAnnouncement, ChatMessage, ClientPacket, RefreshRequest,
-    ServerPacket, UpdateManifest, UserSummary, PROTOCOL_VERSION,
+    AuthResponse, AutoAuthRequest, ChatAnnouncement, ChatMessage, ClientPacket, DmThreadSummary,
+    GroupInviteInfo, GroupSummary, RefreshRequest, ServerPacket, UpdateManifest, UserSummary,
+    PROTOCOL_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::sync::mpsc as std_mpsc;
@@ -85,6 +86,31 @@ pub enum NetCommand {
     },
     LookupDmTarget {
         query: String,
+    },
+    SyncChatLists,
+    CreateGroup {
+        title: String,
+        invite_queries: Vec<String>,
+    },
+    InviteToGroup {
+        group_id: String,
+        query: String,
+    },
+    RespondGroupInvite {
+        group_id: String,
+        accept: bool,
+    },
+    LeaveGroup {
+        group_id: String,
+    },
+    DeleteGroup {
+        group_id: String,
+    },
+    GetGroupDetails {
+        group_id: String,
+    },
+    HideDmThread {
+        room_id: String,
     },
 }
 
@@ -181,6 +207,32 @@ pub enum NetEvent {
     },
     WebLinkCodeRedeemed {
         roblox_username: String,
+    },
+    ChatListsSync {
+        groups: Vec<GroupSummary>,
+        invites: Vec<GroupInviteInfo>,
+        dms: Vec<DmThreadSummary>,
+    },
+    GroupUpdated {
+        group: GroupSummary,
+    },
+    GroupRemoved {
+        group_id: String,
+        reason: Option<String>,
+    },
+    GroupInviteReceived {
+        invite: GroupInviteInfo,
+    },
+    GroupInviteResolved {
+        group_id: String,
+        accepted: bool,
+    },
+    GroupInviteSent {
+        group_id: String,
+        target_name: String,
+    },
+    DmThreadHidden {
+        room_id: String,
     },
 }
 
@@ -515,6 +567,27 @@ async fn network_loop(
                                                 }
                                                 ServerPacket::RemoveAnnouncement { announcement_id } => {
                                                     emit(&evt_tx, &ctx, NetEvent::RemoveAnnouncement { announcement_id });
+                                                }
+                                                ServerPacket::ChatListsSync { groups, invites, dms } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::ChatListsSync { groups, invites, dms });
+                                                }
+                                                ServerPacket::GroupUpdated { group } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::GroupUpdated { group });
+                                                }
+                                                ServerPacket::GroupRemoved { group_id, reason } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::GroupRemoved { group_id, reason });
+                                                }
+                                                ServerPacket::GroupInviteReceived { invite } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::GroupInviteReceived { invite });
+                                                }
+                                                ServerPacket::GroupInviteResolved { group_id, accepted } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::GroupInviteResolved { group_id, accepted });
+                                                }
+                                                ServerPacket::GroupInviteSent { group_id, target_name } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::GroupInviteSent { group_id, target_name });
+                                                }
+                                                ServerPacket::DmThreadHidden { room_id } => {
+                                                    emit(&evt_tx, &ctx, NetEvent::DmThreadHidden { room_id });
                                                 }
                                                 ServerPacket::Error { code, message } => {
                                                     if code == "unauthorized" {
@@ -1020,6 +1093,78 @@ async fn handle_cmd(
         NetCommand::LookupDmTarget { query } => {
             if st.access_token.is_some() {
                 if let Ok(bytes) = encode_client_packet(&ClientPacket::LookupDmTarget { query }) {
+                    let _ = ws_out_tx.send(bytes);
+                }
+            }
+        }
+        NetCommand::SyncChatLists => {
+            if st.access_token.is_some() {
+                if let Ok(bytes) = encode_client_packet(&ClientPacket::SyncChatLists) {
+                    let _ = ws_out_tx.send(bytes);
+                }
+            }
+        }
+        NetCommand::CreateGroup {
+            title,
+            invite_queries,
+        } => {
+            if st.access_token.is_some() {
+                if let Ok(bytes) = encode_client_packet(&ClientPacket::CreateGroup {
+                    title,
+                    invite_queries,
+                }) {
+                    let _ = ws_out_tx.send(bytes);
+                }
+            }
+        }
+        NetCommand::InviteToGroup { group_id, query } => {
+            if st.access_token.is_some() {
+                if let Ok(bytes) =
+                    encode_client_packet(&ClientPacket::InviteToGroup { group_id, query })
+                {
+                    let _ = ws_out_tx.send(bytes);
+                }
+            }
+        }
+        NetCommand::RespondGroupInvite { group_id, accept } => {
+            if st.access_token.is_some() {
+                if let Ok(bytes) =
+                    encode_client_packet(&ClientPacket::RespondGroupInvite { group_id, accept })
+                {
+                    let _ = ws_out_tx.send(bytes);
+                }
+            }
+        }
+        NetCommand::LeaveGroup { group_id } => {
+            if st.access_token.is_some() {
+                let room_id = format!("group:{group_id}");
+                st.subscribed_rooms.retain(|r| r != &room_id);
+                if let Ok(bytes) = encode_client_packet(&ClientPacket::LeaveGroup { group_id }) {
+                    let _ = ws_out_tx.send(bytes);
+                }
+            }
+        }
+        NetCommand::DeleteGroup { group_id } => {
+            if st.access_token.is_some() {
+                let room_id = format!("group:{group_id}");
+                st.subscribed_rooms.retain(|r| r != &room_id);
+                if let Ok(bytes) = encode_client_packet(&ClientPacket::DeleteGroup { group_id }) {
+                    let _ = ws_out_tx.send(bytes);
+                }
+            }
+        }
+        NetCommand::GetGroupDetails { group_id } => {
+            if st.access_token.is_some() {
+                if let Ok(bytes) = encode_client_packet(&ClientPacket::GetGroupDetails { group_id })
+                {
+                    let _ = ws_out_tx.send(bytes);
+                }
+            }
+        }
+        NetCommand::HideDmThread { room_id } => {
+            if st.access_token.is_some() {
+                st.subscribed_rooms.retain(|r| r != &room_id);
+                if let Ok(bytes) = encode_client_packet(&ClientPacket::HideDmThread { room_id }) {
                     let _ = ws_out_tx.send(bytes);
                 }
             }

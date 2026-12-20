@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 pub const MIN_PROTOCOL_VERSION: u16 = 5;
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
+pub const MAX_GROUP_TITLE_LEN: usize = 24;
+pub const MAX_GROUP_MEMBERS: usize = 20;
+pub const MAX_GROUPS_PER_USER: usize = 10;
 pub const MIN_BUILD_CODE_LEN: usize = 32;
 pub const MAX_BUILD_CODE_LEN: usize = 128;
 /// Fallback 64-char build code embedded when compiling directly from open-source
@@ -31,6 +34,47 @@ pub enum RoomKind {
     World,
     CustomChannel,
     DirectMessage,
+    Group,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMemberInfo {
+    pub user: UserSummary,
+    pub is_owner: bool,
+    pub is_online: bool,
+    pub joined_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSummary {
+    pub id: String,
+    pub room_id: String,
+    pub title: String,
+    pub owner_user_id: String,
+    pub members: Vec<GroupMemberInfo>,
+    pub online_count: u32,
+    pub last_message_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupInviteInfo {
+    pub invite_id: String,
+    pub group_id: String,
+    pub group_title: String,
+    pub inviter: UserSummary,
+    pub member_count: u32,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmThreadSummary {
+    pub room_id: String,
+    pub peer: UserSummary,
+    pub last_message_at: i64,
+    #[serde(default)]
+    pub last_preview: Option<String>,
+    #[serde(default)]
+    pub unread: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +208,32 @@ pub enum ClientPacket {
     LookupDmTarget {
         query: String,
     },
+    SyncChatLists,
+    CreateGroup {
+        title: String,
+        #[serde(default)]
+        invite_queries: Vec<String>,
+    },
+    InviteToGroup {
+        group_id: String,
+        query: String,
+    },
+    RespondGroupInvite {
+        group_id: String,
+        accept: bool,
+    },
+    LeaveGroup {
+        group_id: String,
+    },
+    DeleteGroup {
+        group_id: String,
+    },
+    GetGroupDetails {
+        group_id: String,
+    },
+    HideDmThread {
+        room_id: String,
+    },
 }
 
 /// Packets sent from Server -> Client over WSS (encoded as MessagePack).
@@ -265,6 +335,33 @@ pub enum ServerPacket {
     },
     Pong {
         ts: i64,
+    },
+    ChatListsSync {
+        groups: Vec<GroupSummary>,
+        invites: Vec<GroupInviteInfo>,
+        dms: Vec<DmThreadSummary>,
+    },
+    GroupUpdated {
+        group: GroupSummary,
+    },
+    GroupRemoved {
+        group_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    GroupInviteReceived {
+        invite: GroupInviteInfo,
+    },
+    GroupInviteResolved {
+        group_id: String,
+        accepted: bool,
+    },
+    GroupInviteSent {
+        group_id: String,
+        target_name: String,
+    },
+    DmThreadHidden {
+        room_id: String,
     },
 }
 
@@ -758,6 +855,8 @@ pub fn parse_room_kind(room_id: &str) -> Option<RoomKind> {
         Some(RoomKind::CustomChannel)
     } else if room_id.starts_with("dm:") {
         Some(RoomKind::DirectMessage)
+    } else if room_id.starts_with("group:") {
+        Some(RoomKind::Group)
     } else {
         None
     }
@@ -1001,5 +1100,6 @@ mod tests {
             decode_server_packet(&encode_server_packet(&typ_pkt).unwrap()).unwrap(),
             typ_pkt
         );
+        assert_eq!(parse_room_kind("group:abc123"), Some(RoomKind::Group));
     }
 }

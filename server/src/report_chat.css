@@ -274,3 +274,15 @@ body {
   border: 1px solid #2b2a30;
   border-radius: 16px;
 }
+
+@media (max-width: 640px) {
+  .tg-topbar {
+    padding: 10px 12px;
+  }
+  .tg-row {
+    max-width: 96%;
+  }
+  .tg-btn {
+    min-height: 36px;
+  }
+}

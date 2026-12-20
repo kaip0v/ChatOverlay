@@ -268,39 +268,8 @@
 
   function initPreviewReveals() {
     const prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const stepCards = document.querySelectorAll('.reveal-step');
-    const downloadOrb = el('downloadOrb');
     const previewFrame = el('previewFrame');
     const previewBgWrap = el('previewBgWrap');
-
-    if (!prefersReduced && 'IntersectionObserver' in window) {
-      const stepObserver = new IntersectionObserver((entries, obs) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            stepCards.forEach((card, i) => {
-              setTimeout(() => card.classList.add('is-visible'), i * 90);
-            });
-            obs.disconnect();
-          }
-        });
-      }, { threshold: 0.2 });
-      if (stepCards.length) stepObserver.observe(stepCards[0]);
-
-      if (downloadOrb) {
-        const orbObserver = new IntersectionObserver((entries, obs) => {
-          entries.forEach((entry) => {
-            if (entry.isIntersecting) {
-              downloadOrb.classList.add('is-visible');
-              obs.disconnect();
-            }
-          });
-        }, { threshold: 0.2 });
-        orbObserver.observe(downloadOrb);
-      }
-    } else {
-      stepCards.forEach((c) => c.classList.add('is-visible'));
-      if (downloadOrb) downloadOrb.classList.add('is-visible');
-    }
 
     if (!prefersReduced && previewFrame && previewBgWrap) {
       let ticking = false;
