@@ -19,6 +19,48 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
+#[derive(serde::Deserialize)]
+struct RobloxUserLookup {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "displayName")]
+    display_name: Option<String>,
+}
+
+async fn resolve_roblox_names_fallback(
+    http: &reqwest::Client,
+    user_id: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let clean = user_id.trim();
+    if clean.is_empty() || clean.len() > 32 || !clean.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let url = format!("https://users.roblox.com/v1/users/{clean}");
+    let resp = http
+        .get(url)
+        .timeout(Duration::from_millis(2500))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed: RobloxUserLookup = resp.json().await.ok()?;
+    let name = parsed
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let display = parsed
+        .display_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if name.is_some() || display.is_some() {
+        Some((name, display))
+    } else {
+        None
+    }
+}
+
 fn client_build_code() -> String {
     embedded_build_code()
 }
@@ -835,6 +877,23 @@ async fn handle_cmd(
             if display_name.is_some() {
                 st.game_display_name = display_name.clone();
             }
+            if st.game_username.is_none() && st.game_display_name.is_none() {
+                if let Some(uid) = st.game_user_id.clone() {
+                    if let Some((uname, dname)) = resolve_roblox_names_fallback(http, &uid).await {
+                        if st.game_username.is_none() {
+                            st.game_username = uname;
+                        }
+                        if st.game_display_name.is_none() {
+                            st.game_display_name = dname;
+                        }
+                    }
+                }
+            }
+            tracing::info!(
+                game_user_id = ?st.game_user_id,
+                has_username = st.game_username.is_some(),
+                "Sending AutoAuth request"
+            );
             let res = http
                 .post(format!("{api_base}/api/auth/auto"))
                 .header("X-ChatOverlay-Build", client_build_code())
@@ -1252,12 +1311,14 @@ async fn handle_auth_response(
         Ok(resp) => {
             let status = resp.status().as_u16();
             let msg = parse_http_error(resp).await;
+            tracing::warn!(status, error = %msg, "Auth request rejected by server");
             if status == 401 || status == 403 {
                 clear_session_credentials_for(st.game_user_id.as_deref());
             }
             emit(evt_tx, ctx, NetEvent::Error(msg));
         }
         Err(err) => {
+            tracing::warn!(error = %err, "Auth request transport failure");
             emit(evt_tx, ctx, NetEvent::ServerReachable(false));
             emit(evt_tx, ctx, NetEvent::Error(format!("Нет связи с сервером: {err}")));
         }

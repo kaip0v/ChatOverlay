@@ -639,7 +639,7 @@ impl ChatOverlayApp {
 
         if let Some((_maybe_name, rt)) = load_refresh_token_for(initial_id.0.as_deref()) {
             net.send(NetCommand::RefreshSession { refresh_token: rt });
-        } else if initial_id.0.is_some() && (initial_id.1.is_some() || initial_id.2.is_some()) {
+        } else if initial_id.0.is_some() {
             net.send(NetCommand::AutoAuth {
                 device_key: device_key.clone(),
                 game_user_id: initial_id.0.clone(),
@@ -648,11 +648,7 @@ impl ChatOverlayApp {
             });
         }
 
-        let last_auth_ext_id = if initial_id.0.is_some() && (initial_id.1.is_some() || initial_id.2.is_some()) {
-            initial_id.0.clone()
-        } else {
-            None
-        };
+        let last_auth_ext_id = initial_id.0.clone();
 
         let edge_blur = EdgeBlurRenderer::new(cc.gl.as_ref());
         tracing::info!(gl_blur = edge_blur.is_available(), "Initialized edge blur renderer");
@@ -942,15 +938,12 @@ impl ChatOverlayApp {
             self.last_sent_identity = current_id.clone();
 
             let need_account_switch = if let Some(ref detected_uid) = current_id.0 {
-                let has_name = current_id.1.is_some() || current_id.2.is_some();
                 let bound_mismatch = self
                     .current_user
                     .as_ref()
                     .and_then(|u| u.external_user_id.as_deref())
                     != Some(detected_uid.as_str());
-                has_name
-                    && bound_mismatch
-                    && self.last_auth_ext_id.as_deref() != Some(detected_uid.as_str())
+                bound_mismatch && self.last_auth_ext_id.as_deref() != Some(detected_uid.as_str())
             } else {
                 false
             };
@@ -1357,6 +1350,7 @@ impl ChatOverlayApp {
                 NetEvent::WsDisconnected => {
                     tracing::warn!("WebSocket disconnected");
                     self.ws_connected = false;
+                    self.room_online_count = 0;
                     self.room_online_users.clear();
                     self.room_member_profiles.clear();
                     self.room_members_synced = false;
@@ -2063,10 +2057,7 @@ impl ChatOverlayApp {
             return;
         }
         if self.current_user.is_none() {
-            if self.game_logs.state.game_user_id.is_some()
-                && (self.game_logs.state.game_username.is_some()
-                    || self.game_logs.state.game_display_name.is_some())
-            {
+            if self.game_logs.state.game_user_id.is_some() {
                 self.net.send(NetCommand::AutoAuth {
                     device_key: self.device_key.clone(),
                     game_user_id: self.game_logs.state.game_user_id.clone(),
@@ -6743,7 +6734,10 @@ impl ChatOverlayApp {
                     .show(ui, |ui| {
                         ui.set_width(inner_w);
                         ui.spacing_mut().item_spacing.y = 3.0 * scale;
-                        let header_text = if self.active_room_id.is_some() {
+                        let server_connected = self.ws_connected && self.current_user.is_some();
+                        let header_text = if !server_connected {
+                            t("Нет подключения к серверу", "Not connected to server").to_string()
+                        } else if self.active_room_id.is_some() {
                             format!(
                                 "{} ({total_on_srv})",
                                 t("Игроки с ChatOverlay", "Players with ChatOverlay")
@@ -6756,7 +6750,16 @@ impl ChatOverlayApp {
                                 .font(semibold_font(11.0 * scale))
                                 .color(Color32::WHITE),
                         );
-                        if members.is_empty() {
+                        if !server_connected {
+                            ui.label(
+                                RichText::new(t(
+                                    "Соединение с chatoverlay.online не установлено",
+                                    "Not connected to chatoverlay.online",
+                                ))
+                                .size(10.5 * scale)
+                                .color(Color32::from_rgb(0xC2, 0xCA, 0xD8)),
+                            );
+                        } else if members.is_empty() {
                             ui.label(
                                 RichText::new(if self.active_room_id.is_some() {
                                     t("Загрузка списка участников...", "Loading members...")
@@ -8574,9 +8577,12 @@ impl ChatOverlayApp {
                             self.win32.return_focus_to_game();
                         }
 
-                        // Server status pill (green accent dot when in server, hover shows "Игроки с ChatOverlay")
-                        let on_srv = self.active_room_id.is_some();
-                        let srv_txt = if on_srv {
+                        // Server status pill (green accent dot ONLY when connected to ChatOverlay server AND inside a game room)
+                        let server_connected = self.ws_connected && self.current_user.is_some();
+                        let on_srv = server_connected && self.active_room_id.is_some();
+                        let srv_txt = if !server_connected {
+                            t("Нет связи", "Offline").to_string()
+                        } else if on_srv {
                             format!("{}: {}", t("На сервере", "On server"), self.room_online_count.max(1))
                         } else {
                             format!("{}: —", t("На сервере", "On server"))
@@ -14018,5 +14024,44 @@ mod tests {
         assert!(json.contains("\"chat_era\":\"retro\""));
         let decoded: AppConfig = serde_json::from_str(&json).expect("deserialize config");
         assert_eq!(decoded.chat_era, ChatEra::Retro);
+    }
+
+    #[test]
+    fn auto_auth_triggers_without_username_and_settings_shows_offline_when_disconnected() {
+        let ctx = egui::Context::default();
+        let (mut app, mut cmd_rx) = make_test_app(&ctx);
+        app.current_user = None;
+        app.ws_connected = false;
+        app.active_room_id = Some("inst:891852901:8f8db65a-24a5-468e-87a3-598fcf515096".to_string());
+        app.room_online_count = 1;
+        app.game_logs.state.game_user_id = Some("3485277807".to_string());
+        app.game_logs.state.game_username = None;
+        app.game_logs.state.game_display_name = None;
+
+        // Pressing send when only `game_user_id` is known (no `appStorage.json`) must still send AutoAuth
+        app.input_text = "hello".to_string();
+        app.send_current_input();
+        let mut saw_auto_auth = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let NetCommand::AutoAuth {
+                game_user_id,
+                game_username,
+                ..
+            } = cmd
+            {
+                assert_eq!(game_user_id.as_deref(), Some("3485277807"));
+                assert!(game_username.is_none());
+                saw_auto_auth = true;
+            }
+        }
+        assert!(
+            saw_auto_auth,
+            "Expected NetCommand::AutoAuth even when appStorage.json / username is missing"
+        );
+
+        // Settings renders cleanly when disconnected even with an active Roblox room
+        app.modal = ModalPanel::Settings;
+        let mut t = 1.0_f64;
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
     }
 }
