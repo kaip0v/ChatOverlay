@@ -9,38 +9,11 @@ mod hwid;
 mod i18n;
 mod logger;
 mod net;
-mod tray;
+mod platform;
 mod ui;
 mod updater;
-mod win32;
 
 use ui::ChatOverlayApp;
-
-#[cfg(windows)]
-fn show_fatal_startup_dialog(message: &str) {
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-
-    let title: Vec<u16> = i18n::t("ChatOverlay — ошибка запуска", "ChatOverlay — Startup Error")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let body: Vec<u16> = message
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(body.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONERROR,
-        );
-    }
-}
-
-#[cfg(not(windows))]
-fn show_fatal_startup_dialog(_message: &str) {}
 
 fn main() -> eframe::Result<()> {
     let _log_path = logger::init_logging();
@@ -79,7 +52,7 @@ fn main() -> eframe::Result<()> {
             "Не удалось запустить окно ChatOverlay.\n\nПричина: {err}\n\nЛог сохранён в:\n{}",
             log_path.display()
         );
-        show_fatal_startup_dialog(&msg);
+        platform::show_fatal_startup_dialog(&msg);
     }
     res
 }

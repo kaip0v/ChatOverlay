@@ -18,31 +18,8 @@ pub enum Lang {
 
 static ACTIVE_LANG: AtomicU8 = AtomicU8::new(0); // 0 = Ru, 1 = En
 
-#[cfg(windows)]
 pub fn detect_system_lang() -> Lang {
-    use windows::Win32::Globalization::GetUserDefaultUILanguage;
-
-    // Primary language IDs for Russian & CIS locales default to Russian; all others default to English.
-    let lang_id = unsafe { GetUserDefaultUILanguage() };
-    let primary = lang_id & 0x03FF;
-    match primary {
-        0x19 | 0x22 | 0x23 | 0x3F => Lang::Ru,
-        _ => Lang::En,
-    }
-}
-
-#[cfg(not(windows))]
-pub fn detect_system_lang() -> Lang {
-    if let Ok(val) = std::env::var("LANG") {
-        let lower = val.to_ascii_lowercase();
-        if lower.starts_with("ru") || lower.starts_with("uk") || lower.starts_with("be") || lower.starts_with("kk") {
-            return Lang::Ru;
-        }
-        if lower.starts_with("en") {
-            return Lang::En;
-        }
-    }
-    Lang::Ru
+    crate::platform::detect_system_lang()
 }
 
 pub fn resolve_lang(pref: AppLanguage) -> Lang {

@@ -746,6 +746,8 @@ dependencies = [
  "base64 0.22.1",
  "chatoverlay-shared",
  "chrono",
+ "core-foundation",
+ "core-graphics",
  "directories",
  "eframe",
  "egui",
@@ -754,6 +756,9 @@ dependencies = [
  "glow",
  "hex",
  "keyring",
+ "libc",
+ "objc2 0.5.3",
+ "raw-window-handle",
  "reqwest",
  "ring",
  "rmp-serde",
@@ -767,6 +772,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows 0.59.0",
+ "x11-dl",
 ]
 
 [[package]]

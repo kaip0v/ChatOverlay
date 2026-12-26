@@ -1,0 +1,292 @@
+name: Build Multi-OS Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish artifacts to GitHub Releases"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-installers-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build ChatOverlay.exe
+        env:
+          CHATOVERLAY_API_BASE: ${{ secrets.CHATOVERLAY_API_BASE || vars.CHATOVERLAY_API_BASE || 'https://chatoverlay.online' }}
+          CHATOVERLAY_WS_URL: ${{ secrets.CHATOVERLAY_WS_URL || vars.CHATOVERLAY_WS_URL || 'wss://chatoverlay.online/ws' }}
+          CHATOVERLAY_DISCORD_APP_ID: ${{ secrets.CHATOVERLAY_DISCORD_APP_ID || vars.CHATOVERLAY_DISCORD_APP_ID || '' }}
+          CHATOVERLAY_BUILD_CODE: ${{ secrets.CHATOVERLAY_BUILD_CODE }}
+          CHATOVERLAY_RELEASE_SIGNING_KEY: ${{ secrets.CHATOVERLAY_RELEASE_SIGNING_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CHATOVERLAY_BUILD_CODE)) {
+            Write-Host "::warning::CHATOVERLAY_BUILD_CODE secret is not set; building with open-source fallback build code"
+          }
+          cargo build --release -p chatoverlay-client --bin ChatOverlay
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item target/release/ChatOverlay.exe dist-win/ChatOverlay.exe -Force
+          $hash = (Get-FileHash dist-win/ChatOverlay.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content dist-win/ChatOverlay.exe.sha256 "$hash  ChatOverlay.exe" -Encoding ASCII
+          if (-not [string]::IsNullOrWhiteSpace($env:CHATOVERLAY_RELEASE_SIGNING_KEY)) {
+            $ver = ((Get-Content Cargo.toml -Raw) -split "`n" | Where-Object { $_ -match '^version\s*=' } | Select-Object -First 1) -replace '.*"([^"]+)".*', '$1'
+            $api = $env:CHATOVERLAY_API_BASE.TrimEnd('/')
+            cargo run --release -p chatoverlay-client --bin release-signer -- `
+              --sign dist-win/ChatOverlay.exe `
+              --version $ver `
+              --url "$api/releases/ChatOverlay.exe" `
+              --mirror "https://github.com/kaip0v/ChatOverlay/releases/download/v$ver/ChatOverlay.exe" `
+              --out dist-win/latest.json
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChatOverlay-windows-x64
+          path: dist-win/
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (Universal arm64 + x64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust (Universal macOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Run shared & client unit tests
+        run: |
+          cargo test -p chatoverlay-shared
+          cargo test -p chatoverlay-client --bin ChatOverlay
+
+      - name: Build Universal macOS binary
+        env:
+          CHATOVERLAY_API_BASE: ${{ secrets.CHATOVERLAY_API_BASE || vars.CHATOVERLAY_API_BASE || 'https://chatoverlay.online' }}
+          CHATOVERLAY_WS_URL: ${{ secrets.CHATOVERLAY_WS_URL || vars.CHATOVERLAY_WS_URL || 'wss://chatoverlay.online/ws' }}
+          CHATOVERLAY_DISCORD_APP_ID: ${{ secrets.CHATOVERLAY_DISCORD_APP_ID || vars.CHATOVERLAY_DISCORD_APP_ID || '' }}
+          CHATOVERLAY_BUILD_CODE: ${{ secrets.CHATOVERLAY_BUILD_CODE }}
+        run: |
+          if [ -z "${CHATOVERLAY_BUILD_CODE:-}" ]; then
+            echo "::warning::CHATOVERLAY_BUILD_CODE secret is not set; building with open-source fallback build code"
+          fi
+          cargo build --release --target aarch64-apple-darwin -p chatoverlay-client --bin ChatOverlay
+          if [ -z "${CHATOVERLAY_BUILD_CODE:-}" ]; then
+            echo "::warning::CHATOVERLAY_BUILD_CODE secret is not set; building with open-source fallback build code"
+          fi
+          cargo build --release --target x86_64-apple-darwin -p chatoverlay-client --bin ChatOverlay
+          mkdir -p dist-macos/staging
+          lipo -create \
+            target/aarch64-apple-darwin/release/ChatOverlay \
+            target/x86_64-apple-darwin/release/ChatOverlay \
+            -output dist-macos/staging/ChatOverlay
+          chmod +x dist-macos/staging/ChatOverlay
+
+      - name: Package .app and .dmg
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          APP_DIR="dist-macos/dmg-root/ChatOverlay.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp dist-macos/staging/ChatOverlay "$APP_DIR/Contents/MacOS/ChatOverlay"
+          sed "s/__VERSION__/${VERSION}/g" packaging/macos/Info.plist > "$APP_DIR/Contents/Info.plist"
+
+          ICONSET="dist-macos/AppIcon.iconset"
+          mkdir -p "$ICONSET"
+          cp assets/logo/app-icon-16.png "$ICONSET/icon_16x16.png"
+          cp assets/logo/app-icon-32.png "$ICONSET/icon_16x16@2x.png"
+          cp assets/logo/app-icon-32.png "$ICONSET/icon_32x32.png"
+          cp assets/logo/app-icon-64.png "$ICONSET/icon_32x32@2x.png"
+          sips -z 128 128 assets/logo/app-icon-512.png --out "$ICONSET/icon_128x128.png" >/dev/null
+          sips -z 256 256 assets/logo/app-icon-512.png --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+          cp assets/logo/app-icon-256.png "$ICONSET/icon_256x256.png"
+          cp assets/logo/app-icon-512.png "$ICONSET/icon_256x256@2x.png"
+          cp assets/logo/app-icon-512.png "$ICONSET/icon_512x512.png"
+          iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+
+          # Ad-hoc signature is required on Apple Silicon so macOS does not SIGKILL the Mach-O binary
+          codesign --force --deep --sign - "$APP_DIR"
+
+          ln -s /Applications dist-macos/dmg-root/Applications
+          cp packaging/macos/README-macOS.txt dist-macos/dmg-root/README-macOS.txt
+
+          hdiutil create -volname "ChatOverlay" \
+            -srcfolder dist-macos/dmg-root \
+            -ov -format UDZO \
+            dist-macos/ChatOverlay-macos-universal-beta.dmg
+
+          tar -C dist-macos/dmg-root -czf dist-macos/ChatOverlay-macos-universal-beta.app.tar.gz ChatOverlay.app README-macOS.txt
+          rm -rf dist-macos/staging dist-macos/dmg-root "$ICONSET"
+          (cd dist-macos && shasum -a 256 ChatOverlay-macos-universal-beta.dmg ChatOverlay-macos-universal-beta.app.tar.gz > ChatOverlay-macos-beta.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChatOverlay-macos-universal-beta
+          path: dist-macos/
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (x86_64 AppImage + tar.gz)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux X11/GL/D-Bus dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libx11-dev libxi-dev libxext-dev libxfixes-dev libxrandr-dev libxcursor-dev \
+            libgl1-mesa-dev libdbus-1-dev libwayland-dev libxkbcommon-dev \
+            file desktop-file-utils
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Run shared & client unit tests
+        run: |
+          cargo test -p chatoverlay-shared
+          cargo test -p chatoverlay-client --bin ChatOverlay
+
+      - name: Build Linux release binary
+        env:
+          CHATOVERLAY_API_BASE: ${{ secrets.CHATOVERLAY_API_BASE || vars.CHATOVERLAY_API_BASE || 'https://chatoverlay.online' }}
+          CHATOVERLAY_WS_URL: ${{ secrets.CHATOVERLAY_WS_URL || vars.CHATOVERLAY_WS_URL || 'wss://chatoverlay.online/ws' }}
+          CHATOVERLAY_DISCORD_APP_ID: ${{ secrets.CHATOVERLAY_DISCORD_APP_ID || vars.CHATOVERLAY_DISCORD_APP_ID || '' }}
+          CHATOVERLAY_BUILD_CODE: ${{ secrets.CHATOVERLAY_BUILD_CODE }}
+        run: |
+          cargo build --release --target x86_64-unknown-linux-gnu -p chatoverlay-client --bin ChatOverlay
+
+      - name: Package AppImage and portable tar.gz
+        run: |
+          mkdir -p dist-linux/AppDir/usr/bin dist-linux/tar-root
+          cp target/x86_64-unknown-linux-gnu/release/ChatOverlay dist-linux/AppDir/usr/bin/ChatOverlay
+          chmod 0755 dist-linux/AppDir/usr/bin/ChatOverlay
+
+          tr -d '\r' < packaging/linux/AppRun > dist-linux/AppDir/AppRun
+          chmod 0755 dist-linux/AppDir/AppRun
+          tr -d '\r' < packaging/linux/chatoverlay.desktop > dist-linux/AppDir/chatoverlay.desktop
+          cp assets/logo/app-icon-256.png dist-linux/AppDir/chatoverlay.png
+
+          cp target/x86_64-unknown-linux-gnu/release/ChatOverlay dist-linux/tar-root/ChatOverlay
+          chmod 0755 dist-linux/tar-root/ChatOverlay
+          tr -d '\r' < packaging/linux/chatoverlay.desktop > dist-linux/tar-root/chatoverlay.desktop
+          tr -d '\r' < packaging/linux/README-Linux.txt > dist-linux/tar-root/README-Linux.txt
+          cp assets/logo/app-icon-256.png dist-linux/tar-root/chatoverlay.png
+          cat > dist-linux/tar-root/run-x11.sh << 'EOF'
+          #!/usr/bin/env sh
+          set -eu
+          HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          if [ -n "${DISPLAY:-}" ] && [ -z "${WINIT_UNIX_BACKEND:-}" ]; then
+            export WINIT_UNIX_BACKEND=x11
+          fi
+          exec "$HERE/ChatOverlay" "$@"
+          EOF
+          chmod 0755 dist-linux/tar-root/run-x11.sh
+          tar -C dist-linux/tar-root -czf dist-linux/ChatOverlay-linux-x86_64-beta.tar.gz .
+
+          curl -fsSL -o dist-linux/appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
+          echo "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  dist-linux/appimagetool-x86_64.AppImage" | sha256sum -c -
+          chmod +x dist-linux/appimagetool-x86_64.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./dist-linux/appimagetool-x86_64.AppImage \
+            dist-linux/AppDir dist-linux/ChatOverlay-linux-x86_64-beta.AppImage
+          chmod 0755 dist-linux/ChatOverlay-linux-x86_64-beta.AppImage
+
+          rm -rf dist-linux/AppDir dist-linux/tar-root dist-linux/appimagetool-x86_64.AppImage
+          (cd dist-linux && sha256sum ChatOverlay-linux-x86_64-beta.AppImage ChatOverlay-linux-x86_64-beta.tar.gz > ChatOverlay-linux-beta.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChatOverlay-linux-x86_64-beta
+          path: dist-linux/
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+            TAG="v${VERSION}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          cat > beta-notes.md << 'EOF'
+          ### Экспериментальные Beta-сборки (macOS / Linux)
+          - **macOS 12+ (Apple Silicon M1–M4 и Intel, Beta):** `ChatOverlay-macos-universal-beta.dmg` / `ChatOverlay-macos-universal-beta.app.tar.gz`
+          - **Linux (x86_64, Beta):** `ChatOverlay-linux-x86_64-beta.AppImage` / `ChatOverlay-linux-x86_64-beta.tar.gz`
+
+          > Инструкции по первому запуску находятся внутри архивов (`README-macOS.txt` / `README-Linux.txt`). Если возникнут ошибки — пишите в [GitHub Issues](https://github.com/kaip0v/ChatOverlay/issues) или в [поддержку в Telegram](https://t.me/getoverlay?direct).
+          EOF
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            # Existing release (e.g. v0.1.15): attach macOS/Linux beta assets without overwriting signed Windows EXE/latest.json
+            gh release upload "$REL_TAG" --clobber \
+              release-artifacts/ChatOverlay-macos-universal-beta/* \
+              release-artifacts/ChatOverlay-linux-x86_64-beta/*
+            CUR_BODY="$(gh release view "$REL_TAG" --json body --jq '.body')"
+            if ! printf '%s' "$CUR_BODY" | grep -q "ChatOverlay-macos-universal-beta"; then
+              printf '%s\n\n%s\n' "$CUR_BODY" "$(cat beta-notes.md)" > updated-notes.md
+              gh release edit "$REL_TAG" --notes-file updated-notes.md
+            fi
+          else
+            {
+              echo "### Сборки в этом релизе"
+              echo "- **Windows 10/11 (x64, основная):** \`ChatOverlay.exe\`"
+              echo ""
+              cat beta-notes.md
+            } > release-notes.md
+            gh release create "$REL_TAG" \
+              --title "ChatOverlay ${REL_TAG}" \
+              --notes-file release-notes.md \
+              release-artifacts/ChatOverlay-windows-x64/* \
+              release-artifacts/ChatOverlay-macos-universal-beta/* \
+              release-artifacts/ChatOverlay-linux-x86_64-beta/*
+          fi

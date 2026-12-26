@@ -3,6 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -244,10 +245,13 @@ struct ServerRpcPlaceResp {
     icon_url: Option<String>,
 }
 
-/// Transport abstraction supporting native Windows Named Pipes (`\\.\pipe\discord-ipc-N`)
-/// as well as loopback WebSocket RPC bridges (`127.0.0.1:6463..6472`, e.g., arRPC / browser Discord in RF).
+/// Transport abstraction supporting native Windows Named Pipes (`\\.\pipe\discord-ipc-N`),
+/// Unix domain sockets on macOS/Linux (`discord-ipc-N`), as well as loopback WebSocket RPC bridges.
 enum RpcTransport {
+    #[cfg(windows)]
     Pipe(File),
+    #[cfg(unix)]
+    UnixPipe(std::os::unix::net::UnixStream),
     LoopbackWs(
         Box<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>,
     ),
@@ -255,24 +259,55 @@ enum RpcTransport {
 
 impl RpcTransport {
     fn connect(app_id: &str, rt: &tokio::runtime::Runtime) -> Result<Self, String> {
-        // 1) Standard Windows Discord Desktop / Vesktop / PTB / Canary named pipes
-        for slot in 0..=9 {
-            let path = format!(r"\\.\pipe\discord-ipc-{slot}");
-            if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) {
+        let paths = crate::platform::discord_ipc_socket_paths();
+
+        #[cfg(windows)]
+        for path in &paths {
+            if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) {
                 let handshake = json!({
                     "v": 1,
                     "client_id": app_id
                 });
-                write_pipe_frame(&mut file, 0, &handshake.to_string())?;
-                let (op, reply) = read_pipe_frame(&mut file)?;
-                if op == 1 {
-                    let parsed: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
-                    if parsed["evt"].as_str() == Some("READY") {
-                        tracing::info!(slot, "Connected to Discord Rich Presence IPC pipe");
-                        return Ok(Self::Pipe(file));
+                if write_pipe_frame(&mut file, 0, &handshake.to_string()).is_err() {
+                    continue;
+                }
+                if let Ok((op, reply)) = read_pipe_frame(&mut file) {
+                    if op == 1 {
+                        let parsed: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
+                        if parsed["evt"].as_str() == Some("READY") {
+                            tracing::info!(path = %path.display(), "Connected to Discord Rich Presence IPC pipe");
+                            return Ok(Self::Pipe(file));
+                        }
+                        if let Some(msg) = parsed["data"]["message"].as_str() {
+                            return Err(format!("Discord IPC handshake rejected: {msg}"));
+                        }
                     }
-                    if let Some(msg) = parsed["data"]["message"].as_str() {
-                        return Err(format!("Discord IPC handshake rejected: {msg}"));
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        for path in &paths {
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let handshake = json!({
+                    "v": 1,
+                    "client_id": app_id
+                });
+                if write_pipe_frame(&mut stream, 0, &handshake.to_string()).is_err() {
+                    continue;
+                }
+                if let Ok((op, reply)) = read_pipe_frame(&mut stream) {
+                    if op == 1 {
+                        let parsed: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
+                        if parsed["evt"].as_str() == Some("READY") {
+                            tracing::info!(path = %path.display(), "Connected to Discord Rich Presence Unix socket");
+                            return Ok(Self::UnixPipe(stream));
+                        }
+                        if let Some(msg) = parsed["data"]["message"].as_str() {
+                            return Err(format!("Discord IPC handshake rejected: {msg}"));
+                        }
                     }
                 }
             }
@@ -328,11 +363,21 @@ impl RpcTransport {
 
     fn send_json(&mut self, json_str: &str, rt: &tokio::runtime::Runtime) -> Result<(), String> {
         match self {
+            #[cfg(windows)]
             Self::Pipe(file) => {
                 write_pipe_frame(file, 1, json_str)?;
                 let (op, reply) = read_pipe_frame(file)?;
                 if op == 2 {
                     return Err(format!("Discord closed IPC pipe: {reply}"));
+                }
+                Ok(())
+            }
+            #[cfg(unix)]
+            Self::UnixPipe(stream) => {
+                write_pipe_frame(stream, 1, json_str)?;
+                let (op, reply) = read_pipe_frame(stream)?;
+                if op == 2 {
+                    return Err(format!("Discord closed IPC socket: {reply}"));
                 }
                 Ok(())
             }
@@ -349,8 +394,13 @@ impl RpcTransport {
     fn close(mut self, rt: &tokio::runtime::Runtime) {
         let _ = self.set_activity(None, rt);
         match self {
+            #[cfg(windows)]
             Self::Pipe(mut file) => {
                 let _ = write_pipe_frame(&mut file, 2, "{}");
+            }
+            #[cfg(unix)]
+            Self::UnixPipe(mut stream) => {
+                let _ = write_pipe_frame(&mut stream, 2, "{}");
             }
             Self::LoopbackWs(mut ws) => {
                 let _ = rt.block_on(ws.close(None));
@@ -359,20 +409,22 @@ impl RpcTransport {
     }
 }
 
-fn write_pipe_frame(file: &mut File, opcode: u32, payload: &str) -> Result<(), String> {
+fn write_pipe_frame<W: Write>(stream: &mut W, opcode: u32, payload: &str) -> Result<(), String> {
     let bytes = payload.as_bytes();
     let len = u32::try_from(bytes.len()).map_err(|_| "RPC payload too large".to_string())?;
     let mut frame = Vec::with_capacity(8 + bytes.len());
     frame.extend_from_slice(&opcode.to_le_bytes());
     frame.extend_from_slice(&len.to_le_bytes());
     frame.extend_from_slice(bytes);
-    file.write_all(&frame)
+    stream
+        .write_all(&frame)
         .map_err(|e| format!("Pipe write failed: {e}"))
 }
 
-fn read_pipe_frame(file: &mut File) -> Result<(u32, String), String> {
+fn read_pipe_frame<R: Read>(stream: &mut R) -> Result<(u32, String), String> {
     let mut header = [0u8; 8];
-    file.read_exact(&mut header)
+    stream
+        .read_exact(&mut header)
         .map_err(|e| format!("Pipe header read failed: {e}"))?;
     let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
     let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
@@ -380,7 +432,8 @@ fn read_pipe_frame(file: &mut File) -> Result<(u32, String), String> {
         return Err("RPC response frame too large".to_string());
     }
     let mut body = vec![0u8; len];
-    file.read_exact(&mut body)
+    stream
+        .read_exact(&mut body)
         .map_err(|e| format!("Pipe body read failed: {e}"))?;
     Ok((opcode, String::from_utf8_lossy(&body).into_owned()))
 }
@@ -721,5 +774,65 @@ mod tests {
         assert!(validate_https_icon_url(Some("https://tr.rbxcdn.com/a.png")).is_some());
         assert!(validate_https_icon_url(Some("http://insecure.example/a.png")).is_none());
         assert!(validate_https_icon_url(Some("javascript:alert(1)")).is_none());
+    }
+
+    #[test]
+    fn pipe_frame_roundtrip_and_oversized_rejection() {
+        let mut buf = Vec::new();
+        write_pipe_frame(&mut buf, 1, r#"{"cmd":"SET_ACTIVITY"}"#).unwrap();
+        let mut cursor = std::io::Cursor::new(buf);
+        let (op, body) = read_pipe_frame(&mut cursor).unwrap();
+        assert_eq!(op, 1);
+        assert_eq!(body, r#"{"cmd":"SET_ACTIVITY"}"#);
+
+        // Reject > 1 MiB response frames before allocating
+        let mut bad_header = Vec::new();
+        bad_header.extend_from_slice(&1u32.to_le_bytes());
+        bad_header.extend_from_slice(&(2u32 * 1024 * 1024).to_le_bytes());
+        let mut bad_cursor = std::io::Cursor::new(bad_header);
+        assert!(read_pipe_frame(&mut bad_cursor).is_err());
+    }
+
+    #[test]
+    fn clamp_rpc_text_and_fallback_icon_handle_edge_cases() {
+        assert_eq!(clamp_rpc_text("a", 120), "Roblox");
+        assert_eq!(clamp_rpc_text("  \n\t ", 120), "Roblox");
+        assert_eq!(clamp_rpc_text("Привет\nМир", 8), "Прив");
+        assert_eq!(
+            fallback_roblox_icon_url("https://chatoverlay.online/"),
+            "https://chatoverlay.online/roblox-icon.png"
+        );
+        assert_eq!(
+            fallback_roblox_icon_url("http://127.0.0.1:8080"),
+            ROBLOX_FALLBACK_ICON_DEFAULT
+        );
+
+        let mut rpc = DiscordRpcHandle::mock();
+        let snap = RpcSnapshot {
+            enabled: true,
+            roblox_running: true,
+            ..RpcSnapshot::default()
+        };
+        rpc.update_state(snap.clone());
+        rpc.update_state(snap);
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn discord_ipc_socket_paths_matches_target_platform() {
+        let paths = crate::platform::discord_ipc_socket_paths();
+        #[cfg(windows)]
+        {
+            assert_eq!(paths.len(), 10);
+            assert!(paths
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p == std::path::Path::new(&format!(r"\\.\pipe\discord-ipc-{i}"))));
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            assert!(paths.len() >= 10);
+            assert!(paths.iter().any(|p| p.ends_with("discord-ipc-0")));
+        }
     }
 }

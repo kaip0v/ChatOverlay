@@ -41,7 +41,46 @@ pub fn log_file_path() -> PathBuf {
             }
         }
     }
+    #[cfg(unix)]
+    {
+        if let Some(dirs) = directories::ProjectDirs::from("online", "ChatOverlay", "ChatOverlay") {
+            use std::os::unix::fs::PermissionsExt;
+            let cache_dir = dirs.cache_dir();
+            let _ = std::fs::create_dir_all(cache_dir);
+            let _ = std::fs::set_permissions(cache_dir, std::fs::Permissions::from_mode(0o700));
+            return cache_dir.join("ChatOverlay.log");
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home.join(".ChatOverlay.log");
+        }
+    }
     std::env::temp_dir().join("ChatOverlay.log")
+}
+
+fn write_log_file_safely(path: &PathBuf, content: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(path)
+        {
+            let _ = f.write_all(content.as_bytes());
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(path, content);
+    }
 }
 
 /// Flushes the in-memory ring buffer to `%TEMP%\ChatOverlay.log` on demand
@@ -78,7 +117,7 @@ pub fn export_log_for_viewing() -> PathBuf {
             }
         }
     }
-    let _ = std::fs::write(&path, content);
+    write_log_file_safely(&path, &content);
     path
 }
 
@@ -205,7 +244,7 @@ mod tests {
         assert_eq!(buf_len, MAX_RAM_LOG_LINES);
 
         let exported = export_log_for_viewing();
-        assert_eq!(exported, std::env::temp_dir().join("ChatOverlay.log"));
+        assert_eq!(exported, log_file_path());
         let txt = std::fs::read_to_string(&exported).unwrap();
         assert!(txt.contains(&format!("line-{}", MAX_RAM_LOG_LINES + 24)));
     }
