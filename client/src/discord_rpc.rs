@@ -403,7 +403,7 @@ impl RpcTransport {
                 let _ = write_pipe_frame(&mut stream, 2, "{}");
             }
             Self::LoopbackWs(mut ws) => {
-                let _ = rt.block_on(ws.close(None));
+                let _ = rt.block_on(tokio_tungstenite::WebSocketStream::close(&mut ws, None));
             }
         }
     }
