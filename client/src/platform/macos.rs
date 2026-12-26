@@ -1000,7 +1000,10 @@ impl TrayHandle {
                 let menu: *mut AnyObject = msg_send![menu, init];
                 let target_ptr: *const ChatOverlayTrayTarget = Retained::as_ptr(tgt);
 
-                let add_item = |title_ru: &str, title_en: &str, action_sel: objc2::runtime::Sel| {
+                let add_item =
+                    |title_ru: &'static str,
+                     title_en: &'static str,
+                     action_sel: objc2::runtime::Sel| {
                     let title = nsstring(crate::i18n::t(title_ru, title_en));
                     let key_eq = nsstring("");
                     let mi: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
