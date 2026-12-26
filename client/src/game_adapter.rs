@@ -25,12 +25,13 @@ impl GameSessionState {
     }
 }
 
-/// Read-only watcher for Roblox local text logs (`%LOCALAPPDATA%\Roblox\logs\*.log`)
-/// and public cached profile metadata in `%LOCALAPPDATA%\Roblox\LocalStorage\appStorage.json`.
+/// Read-only watcher for Roblox / Sober local text logs and public cached profile metadata (`appStorage.json`).
 /// Performs zero memory reading, zero DLL injection, and never reads auth cookies/tokens.
 pub struct GameLogAdapter {
     logs_dir: Option<PathBuf>,
     app_storage_path: Option<PathBuf>,
+    extra_log_dirs: Vec<PathBuf>,
+    extra_app_storage_paths: Vec<PathBuf>,
     current_file: Option<PathBuf>,
     offset: u64,
     partial_line: String,
@@ -46,16 +47,12 @@ pub struct GameLogAdapter {
 
 impl GameLogAdapter {
     pub fn new() -> Self {
-        let roblox_dir = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|p| p.join("Roblox"));
-        let logs_dir = roblox_dir.as_ref().map(|p| p.join("logs"));
-        let app_storage_path = roblox_dir
-            .as_ref()
-            .map(|p| p.join("LocalStorage").join("appStorage.json"));
+        let paths = crate::platform::discover_roblox_paths();
+        let logs_dir = paths.logs_dir;
+        let app_storage_path = paths.app_storage_path;
 
         tracing::info!(
-            logs_dir = ?logs_dir.as_deref().map(redact_windows_user_path),
+            logs_dir = ?logs_dir.as_deref().map(redact_user_path),
             logs_dir_exists = logs_dir.as_ref().is_some_and(|p| p.is_dir()),
             app_storage_exists = app_storage_path.as_ref().is_some_and(|p| p.is_file()),
             "GameLogAdapter initialized"
@@ -64,6 +61,8 @@ impl GameLogAdapter {
         let mut adapter = Self {
             logs_dir,
             app_storage_path,
+            extra_log_dirs: paths.extra_log_dirs,
+            extra_app_storage_paths: paths.extra_app_storage_paths,
             current_file: None,
             offset: 0,
             partial_line: String::new(),
@@ -85,6 +84,8 @@ impl GameLogAdapter {
         Self {
             logs_dir: None,
             app_storage_path: None,
+            extra_log_dirs: Vec::new(),
+            extra_app_storage_paths: Vec::new(),
             current_file: None,
             offset: 0,
             partial_line: String::new(),
@@ -100,6 +101,11 @@ impl GameLogAdapter {
     }
 
     pub fn refresh_app_storage(&mut self, force: bool) -> bool {
+        if !self.app_storage_path.as_ref().is_some_and(|p| p.is_file()) {
+            if let Some(found) = self.extra_app_storage_paths.iter().find(|p| p.is_file()).cloned() {
+                self.app_storage_path = Some(found);
+            }
+        }
         let Some(ref path) = self.app_storage_path else {
             return false;
         };
@@ -173,13 +179,18 @@ impl GameLogAdapter {
     pub fn poll(&mut self) -> bool {
         let mut changed = self.refresh_app_storage(false);
 
+        if !self.logs_dir.as_ref().is_some_and(|d| d.is_dir()) {
+            if let Some(found) = self.extra_log_dirs.iter().find(|d| d.is_dir()).cloned() {
+                self.logs_dir = Some(found);
+            }
+        }
         let Some(ref dir) = self.logs_dir else {
             return changed;
         };
         if !dir.is_dir() {
             if !self.logged_missing_dir {
                 self.logged_missing_dir = true;
-                tracing::warn!(logs_dir = %redact_windows_user_path(dir), "Roblox logs directory not found");
+                tracing::warn!(logs_dir = %redact_user_path(dir), "Roblox logs directory not found");
             }
             return changed;
         }
@@ -188,18 +199,18 @@ impl GameLogAdapter {
         let Some((latest, _, file_len)) = latest_player_log_info(dir) else {
             if !self.logged_no_logs {
                 self.logged_no_logs = true;
-                tracing::info!(logs_dir = %redact_windows_user_path(dir), "No Roblox player .log files found in logs directory");
+                tracing::info!(logs_dir = %redact_user_path(dir), "No Roblox player .log files found in logs directory");
             }
             return changed;
         };
         self.logged_no_logs = false;
 
         if self.current_file.as_ref() != Some(&latest) {
-            let prev = self.current_file.as_deref().map(redact_windows_user_path);
+            let prev = self.current_file.as_deref().map(redact_user_path);
             let prev_room = self.state.current_room_id();
             tracing::info!(
                 prev_file = ?prev,
-                new_file = %redact_windows_user_path(&latest),
+                new_file = %redact_user_path(&latest),
                 size_bytes = file_len,
                 cleared_room = ?prev_room,
                 "GameLogAdapter attached to Roblox log file"
@@ -224,7 +235,7 @@ impl GameLogAdapter {
             Err(err) => {
                 if self.logged_open_err_for.as_ref() != Some(&latest) {
                     self.logged_open_err_for = Some(latest.clone());
-                    tracing::warn!(file = %redact_windows_user_path(&latest), error = %err, "Failed to open Roblox log file");
+                    tracing::warn!(file = %redact_user_path(&latest), error = %err, "Failed to open Roblox log file");
                 }
                 return changed;
             }
@@ -234,7 +245,7 @@ impl GameLogAdapter {
         };
         if meta.len() < self.offset {
             tracing::info!(
-                file = %redact_windows_user_path(&latest),
+                file = %redact_user_path(&latest),
                 prev_offset = self.offset,
                 new_len = meta.len(),
                 "Roblox log file truncated; resetting read offset"
@@ -368,15 +379,7 @@ impl GameLogAdapter {
                         || line.contains("leaveUGCGameInternal")
                         || line.contains("Players.");
                     if interesting {
-                        let mut clean = line.to_string();
-                        if let Some(idx) = clean.find("browserid=") {
-                            clean.truncate(idx);
-                            clean.push_str("browserid=[redacted]");
-                        }
-                        if clean.len() > 220 {
-                            clean.truncate(220);
-                        }
-                        picked.push(clean);
+                        picked.push(sanitize_roblox_log_line(line));
                         if picked.len() >= 18 {
                             break;
                         }
@@ -427,19 +430,8 @@ fn summarize_log_trigger(line: &str) -> &'static str {
     }
 }
 
-fn redact_windows_user_path(path: &Path) -> String {
-    let raw = path.display().to_string();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").and_then(|v| v.into_string().ok()) {
-        if let Some(rest) = raw.strip_prefix(&local) {
-            return format!("%LOCALAPPDATA%{rest}");
-        }
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE").and_then(|v| v.into_string().ok()) {
-        if let Some(rest) = raw.strip_prefix(&profile) {
-            return format!("%USERPROFILE%{rest}");
-        }
-    }
-    raw
+fn redact_user_path(path: &Path) -> String {
+    crate::platform::redact_user_path(path)
 }
 
 fn read_tail_lossy(path: &Path, max_bytes: usize) -> Option<String> {
@@ -479,6 +471,12 @@ fn sanitize_roblox_log_line(line: &str) -> String {
         clean.truncate(idx);
         clean.push_str("[redacted]");
     }
+    if let Some(at_idx) = clean.find("Joining game ") {
+        if let Some(rel_ip) = clean[at_idx..].find(" at ") {
+            clean.truncate(at_idx + rel_ip + 4);
+            clean.push_str("[redacted-ip]");
+        }
+    }
     if clean.chars().count() > 220 {
         clean = clean.chars().take(220).collect();
     }
@@ -487,34 +485,43 @@ fn sanitize_roblox_log_line(line: &str) -> String {
 
 pub fn build_on_demand_roblox_diagnostics() -> String {
     let mut out = String::new();
-    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let Some(base) = local_app_data else {
-        out.push_str("LOCALAPPDATA=<unset>\n");
+    let paths = crate::platform::discover_roblox_paths();
+    let resolved_logs = paths
+        .logs_dir
+        .filter(|d| d.is_dir())
+        .or_else(|| paths.extra_log_dirs.into_iter().find(|d| d.is_dir()));
+    let Some(logs_dir) = resolved_logs else {
+        out.push_str("roblox_logs_dir=<not-found>\n");
         return out;
     };
 
-    let roblox_dir = base.join("Roblox");
-    let logs_dir = roblox_dir.join("logs");
-    let app_storage = roblox_dir.join("LocalStorage").join("appStorage.json");
-    let bloxstrap_logs = base.join("Bloxstrap").join("Logs");
-    let fishstrap_logs = base.join("Fishstrap").join("Logs");
-
     out.push_str(&format!(
         "roblox_logs_dir={} (exists={})\n",
-        redact_windows_user_path(&logs_dir),
+        redact_user_path(&logs_dir),
         logs_dir.is_dir()
     ));
-    out.push_str(&format!(
-        "app_storage={} (exists={})\n",
-        redact_windows_user_path(&app_storage),
-        app_storage.is_file()
-    ));
-    if bloxstrap_logs.exists() || fishstrap_logs.exists() {
+    let resolved_storage = paths
+        .app_storage_path
+        .filter(|p| p.is_file())
+        .or_else(|| paths.extra_app_storage_paths.into_iter().find(|p| p.is_file()));
+    if let Some(ref app_storage) = resolved_storage {
         out.push_str(&format!(
-            "bootstrappers: bloxstrap_logs={} fishstrap_logs={}\n",
-            bloxstrap_logs.is_dir(),
-            fishstrap_logs.is_dir()
+            "app_storage={} (exists={})\n",
+            redact_user_path(app_storage),
+            app_storage.is_file()
         ));
+    }
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let bloxstrap_logs = base.join("Bloxstrap").join("Logs");
+        let fishstrap_logs = base.join("Fishstrap").join("Logs");
+        if bloxstrap_logs.exists() || fishstrap_logs.exists() {
+            out.push_str(&format!(
+                "bootstrappers: bloxstrap_logs={} fishstrap_logs={}\n",
+                bloxstrap_logs.is_dir(),
+                fishstrap_logs.is_dir()
+            ));
+        }
     }
 
     if let Ok(entries) = std::fs::read_dir(&logs_dir) {
@@ -873,6 +880,8 @@ mod tests {
         let mut adapter = GameLogAdapter {
             logs_dir: Some(logs),
             app_storage_path: Some(app_storage_path),
+            extra_log_dirs: Vec::new(),
+            extra_app_storage_paths: Vec::new(),
             current_file: None,
             offset: 0,
             partial_line: String::new(),
@@ -983,6 +992,8 @@ mod tests {
         let mut adapter = GameLogAdapter {
             logs_dir: Some(logs.clone()),
             app_storage_path: None,
+            extra_log_dirs: Vec::new(),
+            extra_app_storage_paths: Vec::new(),
             current_file: None,
             offset: 0,
             partial_line: String::new(),
@@ -1020,5 +1031,130 @@ mod tests {
         assert!(adapter.logged_waiting_for_join_for.is_none());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extra_log_dirs_and_extra_app_storage_fallback_work_when_primary_missing() {
+        let base = std::env::temp_dir().join(format!("co_ga_extra_fallback_{}", uuid::Uuid::new_v4()));
+        let missing_logs = base.join("missing_primary_logs");
+        let missing_extra_logs = base.join("missing_extra_logs");
+        let valid_extra_logs = base.join("valid_extra_logs");
+        let missing_storage = base.join("missing").join("appStorage.json");
+        let valid_storage = base.join("valid").join("appStorage.json");
+
+        std::fs::create_dir_all(&valid_extra_logs).unwrap();
+        std::fs::create_dir_all(valid_storage.parent().unwrap()).unwrap();
+        std::fs::write(
+            &valid_storage,
+            r#"{"UserId":"778899","Username":"extra_user","DisplayName":"ExtraUser"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            valid_extra_logs.join("0.752.0_Player_last.log"),
+            "2026-12-20T10:00:00Z [FLog::Output] ! Joining game 'extra-job' place 11223344 at 10.0.0.2\n",
+        )
+        .unwrap();
+
+        let mut adapter = GameLogAdapter {
+            logs_dir: Some(missing_logs),
+            app_storage_path: Some(missing_storage),
+            extra_log_dirs: vec![missing_extra_logs, valid_extra_logs.clone()],
+            extra_app_storage_paths: vec![valid_storage.clone()],
+            current_file: None,
+            offset: 0,
+            partial_line: String::new(),
+            last_app_storage_check: None,
+            app_storage_mtime: None,
+            app_storage_user_id: None,
+            logged_missing_dir: false,
+            logged_no_logs: false,
+            logged_open_err_for: None,
+            logged_waiting_for_join_for: None,
+            state: GameSessionState::default(),
+        };
+
+        assert!(adapter.poll());
+        assert_eq!(adapter.logs_dir.as_ref(), Some(&valid_extra_logs));
+        assert_eq!(adapter.app_storage_path.as_ref(), Some(&valid_storage));
+        assert_eq!(adapter.state.game_user_id.as_deref(), Some("778899"));
+        assert_eq!(adapter.state.game_username.as_deref(), Some("extra_user"));
+        assert_eq!(
+            adapter.state.current_room_id().as_deref(),
+            Some("inst:11223344:extra-job")
+        );
+
+        assert!(adapter.clear_room());
+        assert!(adapter.state.current_room_id().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extra_log_dirs_fallback_recovers_when_dir_created_later() {
+        let base = std::env::temp_dir().join(format!("co_ga_late_dir_{}", uuid::Uuid::new_v4()));
+        let missing_primary = base.join("primary_logs");
+        let delayed_extra = base.join("delayed_logs");
+
+        let mut adapter = GameLogAdapter {
+            logs_dir: Some(missing_primary),
+            app_storage_path: None,
+            extra_log_dirs: vec![delayed_extra.clone()],
+            extra_app_storage_paths: Vec::new(),
+            current_file: None,
+            offset: 0,
+            partial_line: String::new(),
+            last_app_storage_check: None,
+            app_storage_mtime: None,
+            app_storage_user_id: None,
+            logged_missing_dir: false,
+            logged_no_logs: false,
+            logged_open_err_for: None,
+            logged_waiting_for_join_for: None,
+            state: GameSessionState::default(),
+        };
+
+        assert!(!adapter.poll());
+        assert!(adapter.logged_missing_dir);
+
+        std::fs::create_dir_all(&delayed_extra).unwrap();
+        std::fs::write(
+            delayed_extra.join("0.752.0_Player_last.log"),
+            "2026-12-20T10:05:00Z [FLog::Output] ! Joining game 'late-dir-job' place 556677 at 10.0.0.3\n",
+        )
+        .unwrap();
+
+        assert!(adapter.poll());
+        assert!(!adapter.logged_missing_dir);
+        assert_eq!(adapter.logs_dir.as_ref(), Some(&delayed_extra));
+        assert_eq!(
+            adapter.state.current_room_id().as_deref(),
+            Some("inst:556677:late-dir-job")
+        );
+
+        let mut mock = GameLogAdapter::mock();
+        assert!(!mock.poll());
+        assert!(!mock.refresh_app_storage(true));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redact_user_path_redacts_env_dirs_when_present() {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let sample = PathBuf::from(local).join("Roblox").join("logs").join("p.log");
+            let redacted = redact_user_path(&sample);
+            assert!(
+                redacted.starts_with("%LOCALAPPDATA%"),
+                "expected %LOCALAPPDATA% prefix, got {redacted}"
+            );
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let sample = PathBuf::from(home).join(".var").join("app").join("p.log");
+            let redacted = redact_user_path(&sample);
+            assert!(
+                redacted.starts_with('~'),
+                "expected ~ prefix, got {redacted}"
+            );
+        }
     }
 }

@@ -42,6 +42,17 @@
 > Это нормально для новых программ без платной цифровой подписи Microsoft — система предупреждает о любом незнакомом `.exe` из интернета (особенно у оверлеев, которые отслеживают клавишу `/` для открытия чата).  
 > Если вы скачали файл с официального раздела **Releases**, нажмите **«Подробнее» → «Выполнить в любом случае»**. Весь код открыт в этом репозитории и доступен для проверки.
 
+### Бета-версии для macOS и Linux (Experimental / Beta)
+
+Сборки для **macOS** и **Linux** сейчас находятся в **тестовой (Beta) стадии** и публикуются в разделе [**Releases**](https://github.com/kaip0v/ChatOverlay/releases/latest) рядом с основной Windows-версией:
+
+* **macOS 12+ (Apple Silicon M1–M4 и Intel):** `ChatOverlay-macos-universal-beta.dmg` (или `.app.tar.gz`)  
+  *Без платной подписи Apple при первом запуске откройте приложение через **ПКМ (Control + клик) → Открыть** или выполните `xattr -cr /Applications/ChatOverlay.app`, а также выдайте разрешения **Универсальный доступ (Accessibility)** и **Мониторинг ввода (Input Monitoring)** в Системных настройках. Игру рекомендуется запускать в оконном или borderless-режиме.*
+* **Linux (x86_64):** `ChatOverlay-linux-x86_64-beta.AppImage` (или `.tar.gz`)  
+  *Сделайте файл исполняемым (`chmod +x ChatOverlay-linux-x86_64-beta.AppImage`) и запустите. Оверлей автоматически использует `X11 / XWayland` при наличии `DISPLAY` и ищет логи **Sober** (Flatpak / XDG). На чистом Wayland без XWayland позиционирование поверх окон игры ограничено.*
+
+Если при тестировании macOS или Linux-сборок вы нашли баг или что-то работает некорректно, пожалуйста, напишите в [**GitHub Issues**](https://github.com/kaip0v/ChatOverlay/issues) или в [**техническую поддержку в Telegram**](https://t.me/getoverlay?direct).
+
 ---
 
 ## Как это выглядит
@@ -105,9 +116,10 @@
 * **Корень workspace:** `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`
 * **Общий протокол и фильтрация (`shared/`):**
   * `shared/Cargo.toml`, `shared/src/lib.rs`, `shared/src/protocol.rs`, `shared/src/sanitize.rs`
-* **Клиент Windows (`client/` → `ChatOverlay.exe`):**
-  * Сборка и манифест: `client/Cargo.toml`, `client/build.rs`, `client/assets/app.rc`, `tools/build-release.ps1`
-  * Исходный код: `client/src/main.rs`, `client/src/ui.rs`, `client/src/net.rs`, `client/src/win32.rs`, `client/src/blur.rs`, `client/src/game_adapter.rs`, `client/src/discord_rpc.rs`, `client/src/i18n.rs`, `client/src/tray.rs`, `client/src/config.rs`, `client/src/emoji.rs`, `client/src/hwid.rs`, `client/src/logger.rs`, `client/src/updater.rs`, `client/src/bin/release_signer.rs`
+* **Клиент (`client/` → `ChatOverlay.exe`, экспериментальные сборки macOS/Linux через GitHub Actions):**
+  * Сборка и манифест: `client/Cargo.toml`, `client/build.rs`, `client/assets/app.rc`, `tools/build-release.ps1`, `.github/workflows/build-installers.yml`, `packaging/{macos,linux}/*`
+  * Универсальный код клиента: `client/src/{main,ui,net,blur,game_adapter,discord_rpc,i18n,config,emoji,hwid,logger,updater}.rs`, `client/src/bin/release_signer.rs`
+  * Платформенные адаптеры ОС: `client/src/platform/{mod,windows,macos,linux,stub}.rs`
   * Ресурсы: `client/assets/fonts/Montserrat-{Medium,SemiBold}.ttf`, `client/assets/fonts/SourceSans3-{Semibold,Bold}.ttf`, `client/assets/emojis/{twemoji_32.png,twemoji_map.tsv}`, `assets/logo/*`, `assets/badges/*`
 * **Сервер и веб-интерфейс (`server/` → `chatoverlay-server`):**
   * Манифест и конфиг: `server/Cargo.toml`, `server/.env.example`

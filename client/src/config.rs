@@ -128,7 +128,7 @@ impl Default for AppConfig {
             rp_mode: true,
             rp_color: "#C2A2DA".to_string(),
             only_when_game_active: true,
-            target_process_name: "RobloxPlayerBeta.exe".to_string(),
+            target_process_name: crate::platform::default_target_process_name().to_string(),
             bare_slash_hotkey: true,
             show_username: false,
             show_typing_indicator: false,
@@ -154,12 +154,32 @@ impl Default for AppConfig {
     }
 }
 
+fn is_safe_endpoint_override(raw: &str, allow_ws: bool) -> bool {
+    let trimmed = raw.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let is_loopback_http = low.starts_with("http://127.0.0.1:")
+        || low.starts_with("http://127.0.0.1/")
+        || low == "http://127.0.0.1"
+        || low.starts_with("http://localhost:")
+        || low.starts_with("http://localhost/")
+        || low == "http://localhost";
+    let is_loopback_ws = low.starts_with("ws://127.0.0.1:")
+        || low.starts_with("ws://127.0.0.1/")
+        || low.starts_with("ws://localhost:")
+        || low.starts_with("ws://localhost/");
+    if allow_ws {
+        low.starts_with("wss://") || is_loopback_ws
+    } else {
+        low.starts_with("https://") || is_loopback_http
+    }
+}
+
 impl AppConfig {
     pub fn effective_api_base(&self) -> String {
         self.api_base
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && is_safe_endpoint_override(s, false))
             .map(str::to_string)
             .unwrap_or_else(build_secrets::embedded_api_base)
     }
@@ -168,7 +188,7 @@ impl AppConfig {
         self.ws_url
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && is_safe_endpoint_override(s, true))
             .map(str::to_string)
             .unwrap_or_else(build_secrets::embedded_ws_url)
     }
@@ -180,6 +200,7 @@ impl AppConfig {
                 }
             }
         }
+        #[cfg(windows)]
         if let Some(appdata) = std::env::var_os("APPDATA") {
             let dir = PathBuf::from(appdata)
                 .join("ChatOverlay")
@@ -191,6 +212,11 @@ impl AppConfig {
         if let Some(dirs) = ProjectDirs::from("online", "ChatOverlay", "ChatOverlay") {
             let dir = dirs.config_dir();
             let _ = fs::create_dir_all(dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
             return dir.join("config.json");
         }
         PathBuf::from("config.json")
@@ -234,11 +260,16 @@ impl AppConfig {
 
     pub fn save(&self) {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+            #[cfg(unix)]
+            write_private_unix_file(&path, json.as_bytes());
+            #[cfg(not(unix))]
+            {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(path, json);
+            }
         }
     }
 }
@@ -250,39 +281,122 @@ fn refresh_key_for(ext_id: Option<&str>) -> String {
     }
 }
 
-pub fn save_session_credentials_for(ext_id: Option<&str>, username: &str, refresh_token: &str) {
-    let key = refresh_key_for(ext_id);
-    if let Ok(entry) = Entry::new(KEYRING_SERVICE, &key) {
-        let _ = entry.set_password(refresh_token);
+#[cfg(unix)]
+pub(crate) fn write_private_unix_file(path: &PathBuf, content: &[u8]) {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
-    if ext_id.is_none() {
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)
+    {
+        let _ = f.write_all(content);
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(unix)]
+fn unix_credentials_fallback_path() -> PathBuf {
+    AppConfig::config_path()
+        .parent()
+        .map(|p| p.join("credentials.json"))
+        .unwrap_or_else(|| PathBuf::from("credentials.json"))
+}
+
+#[cfg(unix)]
+fn load_unix_credentials_map() -> std::collections::BTreeMap<String, String> {
+    let path = unix_credentials_fallback_path();
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn save_unix_credentials_map(map: &std::collections::BTreeMap<String, String>) {
+    if let Ok(json) = serde_json::to_string(map) {
+        write_private_unix_file(&unix_credentials_fallback_path(), json.as_bytes());
+    }
+}
+
+pub fn save_session_credentials_for(ext_id: Option<&str>, username: &str, refresh_token: &str) {
+    let clean_ext = ext_id.map(str::trim).filter(|s| !s.is_empty());
+    let key = refresh_key_for(clean_ext);
+    let mut stored_in_keyring = false;
+    if let Ok(entry) = Entry::new(KEYRING_SERVICE, &key) {
+        if entry.set_password(refresh_token).is_ok() {
+            stored_in_keyring = true;
+        }
+    }
+    if clean_ext.is_none() {
         if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_USERNAME_KEY) {
             let _ = entry.set_password(username);
         }
     }
+    #[cfg(unix)]
+    if !stored_in_keyring {
+        let mut map = load_unix_credentials_map();
+        map.insert(key, refresh_token.to_string());
+        if clean_ext.is_none() && !username.is_empty() {
+            map.insert(KEYRING_USERNAME_KEY.to_string(), username.to_string());
+        }
+        save_unix_credentials_map(&map);
+    }
+    #[cfg(not(unix))]
+    let _ = stored_in_keyring;
 }
 
 pub fn load_refresh_token_for(ext_id: Option<&str>) -> Option<(Option<String>, String)> {
     let key = refresh_key_for(ext_id);
-    let token = Entry::new(KEYRING_SERVICE, &key)
+    if let Some(token) = Entry::new(KEYRING_SERVICE, &key)
         .ok()
         .and_then(|e| e.get_password().ok())
-        .filter(|s| !s.is_empty())?;
-    let username = if ext_id.is_none() {
-        Entry::new(KEYRING_SERVICE, KEYRING_USERNAME_KEY)
-            .ok()
-            .and_then(|e| e.get_password().ok())
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-    Some((username, token))
+        .filter(|s| !s.is_empty())
+    {
+        let username = if ext_id.is_none() {
+            Entry::new(KEYRING_SERVICE, KEYRING_USERNAME_KEY)
+                .ok()
+                .and_then(|e| e.get_password().ok())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        return Some((username, token));
+    }
+    #[cfg(unix)]
+    {
+        let map = load_unix_credentials_map();
+        if let Some(token) = map.get(&key).filter(|s| !s.is_empty()).cloned() {
+            let username = if ext_id.is_none() {
+                map.get(KEYRING_USERNAME_KEY).filter(|s| !s.is_empty()).cloned()
+            } else {
+                None
+            };
+            return Some((username, token));
+        }
+    }
+    None
 }
 
 pub fn clear_session_credentials_for(ext_id: Option<&str>) {
     let key = refresh_key_for(ext_id);
     if let Ok(entry) = Entry::new(KEYRING_SERVICE, &key) {
         let _ = entry.delete_credential();
+    }
+    #[cfg(unix)]
+    {
+        let mut map = load_unix_credentials_map();
+        if map.remove(&key).is_some() {
+            save_unix_credentials_map(&map);
+        }
     }
 }
 
@@ -314,76 +428,97 @@ pub fn load_or_create_device_key() -> String {
     if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_DEVICE_KEY) {
         let _ = entry.set_password(&generated);
     }
-    if let Some(parent) = fallback_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    #[cfg(unix)]
+    {
+        write_private_unix_file(&fallback_path, generated.as_bytes());
     }
-    let _ = fs::write(&fallback_path, &generated);
+    #[cfg(not(unix))]
+    {
+        if let Some(parent) = fallback_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&fallback_path, &generated);
+    }
     generated
 }
 
-#[cfg(windows)]
-pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_SZ,
-    };
-
-    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
-        .encode_utf16()
-        .collect();
-    let val_name: Vec<u16> = "ChatOverlay\0".encode_utf16().collect();
-
-    unsafe {
-        let mut hkey = HKEY::default();
-        let status = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_SET_VALUE,
-            &mut hkey,
-        );
-        if status.is_err() {
-            return Err(format!("RegOpenKeyExW failed: {:?}", status));
-        }
-
-        let res = if enabled {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("current_exe failed: {e}"))?;
-            let cmd = format!("\"{}\"", exe.display());
-            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
-            let byte_slice = std::slice::from_raw_parts(
-                wide.as_ptr() as *const u8,
-                wide.len() * std::mem::size_of::<u16>(),
-            );
-            let st = RegSetValueExW(
-                hkey,
-                PCWSTR(val_name.as_ptr()),
-                Some(0),
-                REG_SZ,
-                Some(byte_slice),
-            );
-            if st.is_err() {
-                Err(format!("RegSetValueExW failed: {:?}", st))
-            } else {
-                Ok(())
-            }
-        } else {
-            let st = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
-            if st.is_err() && st != ERROR_FILE_NOT_FOUND {
-                Err(format!("RegDeleteValueW failed: {:?}", st))
-            } else {
-                Ok(())
-            }
-        };
-
-        let _ = RegCloseKey(hkey);
-        res
-    }
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    crate::platform::set_autostart(enabled)
 }
 
-#[cfg(not(windows))]
-pub fn set_windows_autostart(_enabled: bool) -> Result<(), String> {
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_config_backwards_compatible_with_legacy_and_unknown_fields() {
+        let legacy_json = r##"{
+            "rp_mode": false,
+            "rp_color": "#ABCDEF",
+            "only_when_game_active": false,
+            "target_process_name": "RobloxPlayerBeta.exe",
+            "bare_slash_hotkey": false,
+            "show_username": true,
+            "autostart_windows": true,
+            "discord_rpc_enabled": false,
+            "unknown_future_setting": 42
+        }"##;
+
+        let parsed: AppConfig = serde_json::from_str(legacy_json).expect("legacy config must deserialize");
+        assert!(!parsed.rp_mode);
+        assert_eq!(parsed.rp_color, "#ABCDEF");
+        assert!(!parsed.only_when_game_active);
+        assert_eq!(parsed.target_process_name, "RobloxPlayerBeta.exe");
+        assert!(!parsed.bare_slash_hotkey);
+        assert!(parsed.show_username);
+        assert!(parsed.autostart_windows);
+        assert!(!parsed.discord_rpc_enabled);
+        // Legacy configs missing `discord_rpc_default_enabled_v2` deserialize it as false so migration triggers on load
+        assert!(!parsed.discord_rpc_default_enabled_v2);
+        // New layout/theme fields fall back to defaults
+        assert_eq!(parsed.overlay_theme, OverlayTheme::Obsidian);
+        assert_eq!(parsed.chat_era, ChatEra::Standard);
+        assert!((parsed.bg_opacity - 0.72).abs() < f32::EPSILON);
+        assert_eq!(parsed.language, AppLanguage::Auto);
+    }
+
+    #[test]
+    fn app_config_defaults_and_effective_endpoints() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.rp_mode);
+        assert!(cfg.only_when_game_active);
+        assert!(cfg.discord_rpc_enabled);
+        assert!(cfg.discord_rpc_default_enabled_v2);
+        assert!(!cfg.autostart_windows);
+        assert_eq!(
+            cfg.target_process_name,
+            crate::platform::default_target_process_name()
+        );
+
+        let default_api = cfg.effective_api_base();
+        let default_ws = cfg.effective_ws_url();
+        assert!(!default_api.is_empty());
+        assert!(!default_ws.is_empty());
+
+        cfg.api_base = Some("   ".to_string());
+        cfg.ws_url = Some("".to_string());
+        assert_eq!(cfg.effective_api_base(), default_api);
+        assert_eq!(cfg.effective_ws_url(), default_ws);
+
+        cfg.api_base = Some(" https://custom.example ".to_string());
+        cfg.ws_url = Some(" wss://custom.example/ws ".to_string());
+        assert_eq!(cfg.effective_api_base(), "https://custom.example");
+        assert_eq!(cfg.effective_ws_url(), "wss://custom.example/ws");
+    }
+
+    #[test]
+    fn refresh_key_and_config_path_are_well_formed() {
+        assert_eq!(refresh_key_for(None), "refresh_token");
+        assert_eq!(refresh_key_for(Some("")), "refresh_token");
+        assert_eq!(refresh_key_for(Some("  ")), "refresh_token");
+        assert_eq!(refresh_key_for(Some(" 847679495 ")), "refresh_token:847679495");
+
+        let cfg_path = AppConfig::config_path();
+        assert_eq!(cfg_path.file_name().and_then(|s| s.to_str()), Some("config.json"));
+    }
 }

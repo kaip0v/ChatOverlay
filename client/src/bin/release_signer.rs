@@ -143,6 +143,7 @@ fn main() {
             notes,
             published_at: Some(chrono::Utc::now().to_rfc3339()),
             size_bytes: Some(bin.len() as u64),
+            platforms: None,
         };
 
         let json = serde_json::to_string_pretty(&manifest).expect("serialize manifest");

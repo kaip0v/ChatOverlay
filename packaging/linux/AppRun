@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+set -eu
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [ -n "${DISPLAY:-}" ] && [ -z "${WINIT_UNIX_BACKEND:-}" ]; then
+  export WINIT_UNIX_BACKEND=x11
+fi
+exec "$HERE/usr/bin/ChatOverlay" "$@"

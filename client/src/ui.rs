@@ -1,17 +1,20 @@
 use crate::blur::{BlurEdge, EdgeBlurParams, EdgeBlurRenderer};
 use crate::config::{
-    load_or_create_device_key, load_refresh_token_for, set_windows_autostart, AppConfig, ChatEra,
+    load_or_create_device_key, load_refresh_token_for, set_autostart, AppConfig, ChatEra,
 };
 use crate::emoji::{active_emoji_query, EmojiRegistry, TextOrEmoji};
 use crate::game_adapter::{build_on_demand_roblox_diagnostics, GameLogAdapter};
 use crate::hwid::compute_hwid_hash;
 use crate::i18n::{apply_language_pref, current_lang, t, AppLanguage, Lang};
-use crate::logger::register_diagnostic_provider;
+use crate::logger::{export_log_for_viewing, register_diagnostic_provider};
 use crate::net::{NetCommand, NetEvent, NetHandle};
 use crate::discord_rpc::{DiscordRpcHandle, RpcSnapshot};
-use crate::tray::{TrayAction, TrayHandle};
+use crate::platform::{
+    list_roblox_processes, open_external_url_native, open_log_file_with_system_viewer,
+    platform_notice, redact_user_path, is_safe_external_url, OverlayPlatform, TargetWindowState,
+    TrayAction, TrayHandle,
+};
 use crate::updater::{CURRENT_VERSION, GITHUB_RELEASES_URL};
-use crate::win32::{list_roblox_processes, OverlayWin32, TargetWindowState};
 use chatoverlay_shared::{
     dm_room_id, parse_nick_color, procedural_nick_rgb, AdminBanRequest, AdminReportView,
     AnnouncementKind, ChatAnnouncement, ChatMessage, GroupInviteInfo, GroupSummary, MessageKind,
@@ -372,7 +375,7 @@ enum RowAction {
 
 pub struct ChatOverlayApp {
     config: AppConfig,
-    win32: OverlayWin32,
+    win32: OverlayPlatform,
     tray: TrayHandle,
     discord_rpc: DiscordRpcHandle,
     game_logs: GameLogAdapter,
@@ -582,16 +585,17 @@ impl ChatOverlayApp {
 
         let config = AppConfig::load();
         if config.autostart_windows {
-            let _ = set_windows_autostart(true);
+            let _ = set_autostart(true);
         }
         let hwid_hash = compute_hwid_hash();
         let device_key = load_or_create_device_key();
         let game_logs = GameLogAdapter::new();
-        let win32 = OverlayWin32::new(
+        let mut win32 = OverlayPlatform::new(
             cc.egui_ctx.clone(),
             config.target_process_name.clone(),
             config.only_when_game_active,
         );
+        win32.attach_creation_context(cc);
         let tray = TrayHandle::spawn(
             cc.egui_ctx.clone(),
             win32.own_hwnd_shared.clone(),
@@ -1233,10 +1237,15 @@ impl ChatOverlayApp {
         };
         if let Ok(json) = serde_json::to_string(&payload) {
             let path = session_cache_path();
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            crate::config::write_private_unix_file(&path, json.as_bytes());
+            #[cfg(not(unix))]
+            {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(path, json);
             }
-            let _ = std::fs::write(path, json);
         }
     }
 
@@ -1948,7 +1957,7 @@ impl ChatOverlayApp {
         }
     }
 
-    fn process_tray_actions(&mut self) {
+    fn process_tray_actions(&mut self, ctx: &egui::Context) {
         while let Some(action) = self.tray.try_recv() {
             tracing::info!(?action, "Tray action received");
             match action {
@@ -1969,6 +1978,17 @@ impl ChatOverlayApp {
                     self.pending_ui_scale = Some(self.config.ui_scale);
                     self.modal = ModalPanel::Settings;
                     self.win32.focus_overlay();
+                }
+                TrayAction::OpenLog => {
+                    let path = export_log_for_viewing();
+                    tracing::info!(path = %redact_user_path(&path), "Opening exported log from tray");
+                    open_log_file_with_system_viewer(&path);
+                }
+                TrayAction::Quit => {
+                    tracing::info!("Quit requested from tray");
+                    self.discord_rpc.shutdown();
+                    self.tray.cleanup_now();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
@@ -2546,7 +2566,7 @@ impl ChatOverlayApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        self.process_tray_actions();
+        self.process_tray_actions(ctx);
         self.process_net_events();
         self.sync_game_session();
         self.sync_typing_outbound();
@@ -9584,19 +9604,28 @@ impl ChatOverlayApp {
                                 ui,
                                 "set_autostart",
                                 &mut self.config.autostart_windows,
-                                t("Запускать вместе с Windows", "Launch with Windows"),
-                                Some(t("Автозапуск клиента при входе в систему", "Start ChatOverlay on Windows login")),
+                                t("Запускать вместе с системой", "Launch at login"),
+                                Some(t("Автозапуск клиента при входе в систему", "Start ChatOverlay when you log in")),
                                 scale,
                                 palette.accent,
                             ) {
-                                if let Err(err) = set_windows_autostart(self.config.autostart_windows) {
-                                    tracing::warn!(error = %err, "Failed to update Windows autostart");
+                                if let Err(err) = set_autostart(self.config.autostart_windows) {
+                                    tracing::warn!(error = %err, "Failed to update system autostart");
                                     self.push_toast(
-                                        t("Не удалось изменить автозапуск Windows", "Failed to update Windows autostart").to_string(),
+                                        t("Не удалось изменить автозапуск", "Failed to update autostart").to_string(),
                                         true,
                                     );
                                 }
                                 cfg_changed = true;
+                            }
+
+                            if let Some(notice) = platform_notice() {
+                                settings_divider(ui, scale);
+                                ui.label(
+                                    RichText::new(notice)
+                                        .size(10.0 * scale)
+                                        .color(Color32::from_rgb(0xFB, 0xBF, 0x24)),
+                                );
                             }
 
                             settings_divider(ui, scale);
@@ -11570,57 +11599,13 @@ fn suggest_mention_members(
     ranked.into_iter().take(limit).map(|(_, _, u)| u).collect()
 }
 
-fn is_safe_external_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let Some(rest) = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\')
-}
-
 fn open_external_url(url: &str) {
     let trimmed = url.trim();
     if !is_safe_external_url(trimmed) {
         tracing::warn!(url = %trimmed, "Blocked unsafe external URL launch");
         return;
     }
-    #[cfg(windows)]
-    {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::PCWSTR;
-
-        let wide_url: Vec<u16> = OsStr::new(trimmed)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            ShellExecuteW(
-                None,
-                windows::core::w!("open"),
-                PCWSTR(wide_url.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
-    }
+    open_external_url_native(trimmed);
 }
 
 fn shadowed_label(
@@ -12563,7 +12548,7 @@ mod tests {
         cfg.target_process_name.clear();
         let app = ChatOverlayApp {
             config: cfg,
-            win32: OverlayWin32::mock(),
+            win32: OverlayPlatform::mock(),
             tray: TrayHandle::mock(),
             discord_rpc: DiscordRpcHandle::mock(),
             game_logs: GameLogAdapter::mock(),

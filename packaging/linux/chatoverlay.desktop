@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ChatOverlay
+Comment=Game chat overlay for Roblox / Sober
+Exec=ChatOverlay
+Icon=chatoverlay
+Terminal=false
+Categories=Utility;InstantMessaging;Game;
+StartupNotify=false

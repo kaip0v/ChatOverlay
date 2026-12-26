@@ -15,6 +15,11 @@ pub const GITHUB_RELEASES_URL: &str = "https://github.com/kaip0v/ChatOverlay/rel
 const MAX_UPDATE_BINARY_BYTES: usize = 128 * 1024 * 1024;
 
 pub fn cleanup_old_update_artifacts() {
+    crate::platform::cleanup_old_update_artifacts();
+}
+
+#[cfg(any(windows, test))]
+pub fn cleanup_windows_update_artifacts() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -45,6 +50,24 @@ pub fn cleanup_old_update_artifacts() {
             }
         });
     }
+}
+
+#[allow(dead_code)]
+fn cleanup_unix_update_artifacts_at(exe: &Path) {
+    for ext in ["old", "new"] {
+        let p = exe.with_extension(ext);
+        if p.exists() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn cleanup_unix_update_artifacts() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    cleanup_unix_update_artifacts_at(&exe);
 }
 
 pub fn is_allowed_download_url(url: &str) -> bool {
@@ -103,6 +126,8 @@ pub fn verify_manifest_and_binary(
         return Err(crate::i18n::t("Некорректный размер файла обновления", "Invalid update file size").to_string());
     }
 
+    verify_target_binary_format(binary_bytes)?;
+
     let actual_sha = hex::encode(Sha256::digest(binary_bytes));
     let expected_sha = manifest.sha256.trim().to_ascii_lowercase();
     if expected_sha.len() != 64 || !constant_time_eq_bytes(actual_sha.as_bytes(), expected_sha.as_bytes())
@@ -140,7 +165,7 @@ pub async fn check_manifest_at_url(
         return Err(format!("Сервер обновлений вернул HTTP {}", resp.status()));
     }
 
-    let manifest: UpdateManifest = resp
+    let mut manifest: UpdateManifest = resp
         .json()
         .await
         .map_err(|e| format!("Ошибка чтения манифеста обновления: {e}"))?;
@@ -150,11 +175,110 @@ pub async fn check_manifest_at_url(
     let remote_ver = Version::parse(manifest.version.trim())
         .map_err(|e| format!("Некорректная версия манифеста: {e}"))?;
 
-    if remote_ver > current_ver {
-        Ok(Some(manifest))
-    } else {
-        Ok(None)
+    if remote_ver <= current_ver {
+        return Ok(None);
     }
+
+    resolve_platform_manifest(&mut manifest);
+    if !is_manifest_compatible_with_current_os(&manifest) {
+        return Ok(None);
+    }
+
+    Ok(Some(manifest))
+}
+
+fn current_platform_asset_key() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "windows-x64"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos-universal"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux-x64"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        "unknown"
+    }
+}
+
+fn resolve_platform_manifest(manifest: &mut UpdateManifest) {
+    if let Some(ref platforms) = manifest.platforms {
+        if let Some(asset) = platforms.get(current_platform_asset_key()) {
+            manifest.download_url = asset.download_url.clone();
+            manifest.mirror_url = asset.mirror_url.clone();
+            manifest.sha256 = asset.sha256.clone();
+            manifest.signature = asset.signature.clone();
+            manifest.size_bytes = asset.size_bytes;
+        }
+    }
+}
+
+fn is_manifest_compatible_with_current_os(manifest: &UpdateManifest) -> bool {
+    if let Some(ref platforms) = manifest.platforms {
+        if platforms.contains_key(current_platform_asset_key()) {
+            return true;
+        }
+    }
+    let lower_url = manifest.download_url.trim().to_ascii_lowercase();
+    #[cfg(target_os = "windows")]
+    {
+        !lower_url.ends_with(".dmg")
+            && !lower_url.ends_with(".appimage")
+            && !lower_url.ends_with(".tar.gz")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        !lower_url.ends_with(".exe")
+    }
+}
+
+fn verify_target_binary_format(bytes: &[u8]) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if bytes.len() < 2 || !bytes.starts_with(b"MZ") {
+            return Err(crate::i18n::t(
+                "Файл обновления не является исполняемым файлом Windows (.exe)",
+                "Update payload is not a valid Windows executable (.exe)",
+            )
+            .to_string());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let valid_macho = bytes.len() >= 4
+            && matches!(
+                [bytes[0], bytes[1], bytes[2], bytes[3]],
+                [0xFE, 0xED, 0xFA, 0xCF]
+                    | [0xCF, 0xFA, 0xED, 0xFE]
+                    | [0xFE, 0xED, 0xFA, 0xCE]
+                    | [0xCE, 0xFA, 0xED, 0xFE]
+                    | [0xCA, 0xFE, 0xBA, 0xBE]
+                    | [0xBE, 0xBA, 0xFE, 0xCA]
+            );
+        if !valid_macho {
+            return Err(crate::i18n::t(
+                "Файл обновления не является бинарником macOS (Mach-O)",
+                "Update payload is not a valid macOS Mach-O binary",
+            )
+            .to_string());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if bytes.len() < 4 || !bytes.starts_with(b"\x7fELF") {
+            return Err(crate::i18n::t(
+                "Файл обновления не является исполняемым файлом Linux (ELF)",
+                "Update payload is not a valid Linux ELF binary",
+            )
+            .to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Checks the primary server first; if the primary server does not respond (domain expired,
@@ -289,7 +413,8 @@ pub fn apply_windows_self_update_at(current_exe: &Path, new_bytes: &[u8]) -> Res
     Ok(current_exe.to_path_buf())
 }
 
-pub fn apply_self_update_and_relaunch(new_bytes: &[u8]) -> Result<(), String> {
+#[cfg(any(windows, test))]
+pub fn apply_windows_self_update_and_relaunch(new_bytes: &[u8]) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Не удалось определить путь к текущему EXE: {e}"))?;
     let target_exe = apply_windows_self_update_at(&current_exe, new_bytes)?;
@@ -298,6 +423,10 @@ pub fn apply_self_update_and_relaunch(new_bytes: &[u8]) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Обновление установлено, но перезапуск не удался: {e}"))?;
     Ok(())
+}
+
+pub fn apply_self_update_and_relaunch(new_bytes: &[u8]) -> Result<(), String> {
+    crate::platform::apply_self_update_and_relaunch(new_bytes)
 }
 
 #[cfg(test)]
@@ -327,6 +456,7 @@ mod tests {
             notes: Some("Release notes".to_string()),
             published_at: None,
             size_bytes: Some(binary.len() as u64),
+            platforms: None,
         };
         (manifest, binary, pubkey)
     }
@@ -413,5 +543,74 @@ mod tests {
         .await
         .expect("primary ok");
         assert!(res_primary_ok.is_none());
+    }
+
+    #[test]
+    fn cleanup_unix_update_artifacts_removes_old_and_new_only() {
+        let dir = std::env::temp_dir().join(format!("co_unix_upd_clean_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("ChatOverlay");
+        let old = exe.with_extension("old");
+        let new_f = exe.with_extension("new");
+        let unrelated = dir.join("keep.txt");
+
+        fs::write(&exe, b"bin").unwrap();
+        fs::write(&old, b"old-bin").unwrap();
+        fs::write(&new_f, b"new-bin").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        cleanup_unix_update_artifacts_at(&exe);
+
+        assert!(exe.exists());
+        assert!(!old.exists());
+        assert!(!new_f.exists());
+        assert!(unrelated.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_download_url_and_pubkey_mirror_validation() {
+        assert!(is_allowed_download_url("https://github.com/kaip0v/ChatOverlay/releases/latest"));
+        assert!(is_allowed_download_url("http://127.0.0.1:8080/update.bin"));
+        assert!(is_allowed_download_url("http://localhost/update.bin"));
+        assert!(!is_allowed_download_url("https://"));
+        assert!(!is_allowed_download_url("http://example.com/update.bin"));
+        assert!(!is_allowed_download_url("file:///tmp/update.bin"));
+
+        let (mut manifest, binary, pubkey) = signed_fixture();
+        assert!(verify_manifest_and_binary(&manifest, &binary, "0.1.0", &[0u8; 32]).is_err());
+        assert!(verify_manifest_and_binary(&manifest, &[], "0.1.0", &pubkey).is_err());
+
+        manifest.mirror_url = Some("http://insecure-mirror.example/ChatOverlay.exe".to_string());
+        assert!(verify_manifest_and_binary(&manifest, &binary, "0.1.0", &pubkey).is_err());
+    }
+
+    #[test]
+    fn cross_os_binary_magic_and_manifest_platform_resolution() {
+        assert!(verify_target_binary_format(b"\x7fELF-linux").is_err() == cfg!(target_os = "windows"));
+        if cfg!(target_os = "windows") {
+            assert!(verify_target_binary_format(b"MZ-pe-exe").is_ok());
+            assert!(verify_target_binary_format(b"\x7fELF-linux").is_err());
+            assert!(verify_target_binary_format(&[0xCF, 0xFA, 0xED, 0xFE, 0x00]).is_err());
+        }
+
+        let (mut m, _, _) = signed_fixture();
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            current_platform_asset_key().to_string(),
+            chatoverlay_shared::PlatformReleaseAsset {
+                download_url: "https://chatoverlay.online/releases/custom-asset.bin".to_string(),
+                mirror_url: None,
+                sha256: "abc".to_string(),
+                signature: "sig".to_string(),
+                size_bytes: Some(42),
+            },
+        );
+        m.platforms = Some(map);
+        resolve_platform_manifest(&mut m);
+        assert_eq!(m.download_url, "https://chatoverlay.online/releases/custom-asset.bin");
+        assert_eq!(m.size_bytes, Some(42));
+        assert!(is_manifest_compatible_with_current_os(&m));
     }
 }

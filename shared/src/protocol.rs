@@ -811,6 +811,17 @@ pub struct ApiErrorResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformReleaseAsset {
+    pub download_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_url: Option<String>,
+    pub sha256: String,
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateManifest {
     pub version: String,
     pub download_url: String,
@@ -826,6 +837,9 @@ pub struct UpdateManifest {
     pub published_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// Optional per-platform release map (`windows-x64`, `macos-universal`, `linux-x64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platforms: Option<std::collections::BTreeMap<String, PlatformReleaseAsset>>,
 }
 
 /// Canonical string signed with the release Ed25519 key:
