@@ -435,13 +435,27 @@ mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
+    fn fake_target_binary(label: &[u8]) -> Vec<u8> {
+        let mut binary = if cfg!(target_os = "windows") {
+            b"MZ".to_vec()
+        } else if cfg!(target_os = "linux") {
+            b"\x7fELF".to_vec()
+        } else if cfg!(target_os = "macos") {
+            vec![0xCF, 0xFA, 0xED, 0xFE]
+        } else {
+            Vec::new()
+        };
+        binary.extend_from_slice(label);
+        binary
+    }
+
     fn signed_fixture() -> (UpdateManifest, Vec<u8>, [u8; 32]) {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let pubkey: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
 
-        let binary = b"MZ-fake-chatoverlay-binary-v0.2.0".to_vec();
+        let binary = fake_target_binary(b"-fake-chatoverlay-binary-v0.2.0");
         let sha256 = hex::encode(Sha256::digest(&binary));
         let payload = update_signing_payload("0.2.0", &sha256);
         let sig = kp.sign(payload.as_bytes());
@@ -588,12 +602,18 @@ mod tests {
 
     #[test]
     fn cross_os_binary_magic_and_manifest_platform_resolution() {
-        assert!(verify_target_binary_format(b"\x7fELF-linux").is_err() == cfg!(target_os = "windows"));
-        if cfg!(target_os = "windows") {
-            assert!(verify_target_binary_format(b"MZ-pe-exe").is_ok());
-            assert!(verify_target_binary_format(b"\x7fELF-linux").is_err());
-            assert!(verify_target_binary_format(&[0xCF, 0xFA, 0xED, 0xFE, 0x00]).is_err());
-        }
+        assert_eq!(
+            verify_target_binary_format(b"MZ-pe-exe").is_ok(),
+            cfg!(target_os = "windows")
+        );
+        assert_eq!(
+            verify_target_binary_format(b"\x7fELF-linux").is_ok(),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            verify_target_binary_format(&[0xCF, 0xFA, 0xED, 0xFE, 0x00]).is_ok(),
+            cfg!(target_os = "macos")
+        );
 
         let (mut m, _, _) = signed_fixture();
         let mut map = std::collections::BTreeMap::new();
