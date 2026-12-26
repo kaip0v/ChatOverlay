@@ -14,7 +14,7 @@ use core_graphics::window::{
     kCGWindowListOptionIncludingWindow, kCGWindowListOptionOnScreenOnly,
 };
 use objc2::rc::{autoreleasepool, Allocated, Retained};
-use objc2::runtime::{AnyObject, NSObject};
+use objc2::runtime::{AnyObject, Bool, NSObject};
 use objc2::{
     class, declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass,
     Encode, Encoding,
@@ -976,8 +976,28 @@ impl TrayHandle {
 
             let btn: *mut AnyObject = msg_send![item, button];
             if !btn.is_null() {
-                let title = nsstring("💬");
-                let _: () = msg_send![btn, setTitle: title];
+                const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/logo/app-icon-32.png");
+                let mut set_img = false;
+                let data: *mut AnyObject = msg_send![
+                    class!(NSData),
+                    dataWithBytes: TRAY_ICON_PNG.as_ptr() as *const c_void
+                    length: TRAY_ICON_PNG.len()
+                ];
+                if !data.is_null() {
+                    let img: *mut AnyObject = msg_send![class!(NSImage), alloc];
+                    let img: *mut AnyObject = msg_send![img, initWithData: data];
+                    if !img.is_null() {
+                        let _: () = msg_send![img, setSize: MacSize { width: 18.0, height: 18.0 }];
+                        let _: () = msg_send![img, setTemplate: Bool::NO];
+                        let _: () = msg_send![btn, setImage: img];
+                        let _: () = msg_send![img, release];
+                        set_img = true;
+                    }
+                }
+                if !set_img {
+                    let title = nsstring("💬");
+                    let _: () = msg_send![btn, setTitle: title];
+                }
                 let tip = nsstring("ChatOverlay");
                 let _: () = msg_send![btn, setToolTip: tip];
             }
@@ -1272,12 +1292,24 @@ pub fn discover_roblox_paths() -> RobloxPaths {
         .join("Roblox")
         .join("LocalStorage")
         .join("appStorage.json");
+    let app_roblox_direct = lib
+        .join("Roblox")
+        .join("LocalStorage")
+        .join("appStorage.json");
     let app_container = lib
         .join("Containers")
         .join("com.roblox.RobloxPlayer")
         .join("Data")
         .join("Library")
         .join("Application Support")
+        .join("Roblox")
+        .join("LocalStorage")
+        .join("appStorage.json");
+    let app_container_roblox = lib
+        .join("Containers")
+        .join("com.roblox.RobloxPlayer")
+        .join("Data")
+        .join("Library")
         .join("Roblox")
         .join("LocalStorage")
         .join("appStorage.json");
@@ -1290,19 +1322,28 @@ pub fn discover_roblox_paths() -> RobloxPaths {
         Some(logs_primary.clone())
     };
 
-    let app_storage_path = if app_primary.is_file() {
-        Some(app_primary.clone())
-    } else if app_container.is_file() {
-        Some(app_container.clone())
-    } else {
-        Some(app_primary.clone())
-    };
+    let candidates = [
+        &app_primary,
+        &app_roblox_direct,
+        &app_container,
+        &app_container_roblox,
+    ];
+    let app_storage_path = candidates
+        .iter()
+        .find(|p| p.is_file())
+        .map(|p| (*p).clone())
+        .or_else(|| Some(app_primary.clone()));
 
     RobloxPaths {
         logs_dir,
         app_storage_path,
         extra_log_dirs: vec![logs_primary, logs_container],
-        extra_app_storage_paths: vec![app_primary, app_container],
+        extra_app_storage_paths: vec![
+            app_primary,
+            app_roblox_direct,
+            app_container,
+            app_container_roblox,
+        ],
     }
 }
 
