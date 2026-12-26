@@ -1,45 +1,36 @@
 # Руководство по адаптации ChatOverlay под macOS и Linux
 
-> Документ описывает архитектуру портирования клиента **ChatOverlay** на **macOS** и **Linux**, требования к сборке (CI/CD и локально), ограничения операционных систем, обновление схемы релизов и оптимальный UX скачивания на сайте `chatoverlay.online`.
+> Документ описывает архитектуру портирования клиента **ChatOverlay** на **macOS** и **Linux**, реальную схему сборки в CI/CD (`.github/workflows/build-installers.yml`), ограничения ОС, схему расширенного `latest.json` и будущий UX скачивания на сайте `chatoverlay.online`.
+>
+> **Текущий статус (Beta, `v0.1.15`):** платформенный слой `client/src/platform/` и сборка Beta-артефактов для **macOS** и **Linux** реализованы и опубликованы в GitHub Releases (`v0.1.15`). Основная Windows-сборка (`ChatOverlay.exe`), сервер на VPS и сайт `chatoverlay.online` при этом не менялись и сохраняют полную совместимость.
 
 ---
 
-## 1. Что уже готово и что нужно дописать
+## 1. Архитектура клиента после реорганизации
 
-Проект изначально спроектирован с чётким разделением на общую логику и системный слой:
+Клиент **ChatOverlay** разделён на общий кроссплатформенный код и изолированный слой платформенных адаптеров ОС (`client/src/platform/`):
 
-### Общий код (переписывать не нужно, ~85–90% клиента)
-* **`shared/`** — протокол WebSocket/MessagePack (`protocol.rs`), санитизация (`sanitize.rs`), структура манифеста обновлений (`UpdateManifest`).
-* **`server/`** — бэкенд, БД, веб-портал и админ-панель. Потребуется только расширить маршруты раздачи релизов и формат манифеста обновлений (раздел 5).
-* **`client/src/` (кроссплатформенные модули):**
-  * `ui.rs` — весь интерфейс чата, настроек, ретро/обычный стили, меню `⋯`, ЛС, группы, рендер ников/градиентов (`egui` / `eframe`).
+### Общий код (~85–90% клиента)
+* **`shared/`** — протокол WebSocket/MessagePack (`protocol.rs`), санитизация (`sanitize.rs`), структура манифеста обновлений (`UpdateManifest` + опциональная карта `platforms: BTreeMap<String, PlatformReleaseAsset>`).
+* **`server/`** — бэкенд, БД, веб-портал и админ-панель (для текущей Beta-версии изменений не требовалось; расширение маршрутов `/releases/{asset}` описано в разделе 5 для будущего выхода из Beta).
+* **`client/src/` (универсальные модули):**
+  * `ui.rs` — интерфейс чата, настроек, ретро/обычный стили, меню `⋯`, ЛС, группы, рендер ников/градиентов (`egui` / `eframe`).
   * `net.rs` — сетевой клиент (HTTPS + WSS/MessagePack).
-  * `emoji.rs`, `logger.rs`, `blur.rs` (GL-шейдеры `glow`), `config.rs` (кроме функции автозапуска).
-  * `client/build.rs` — уже отключает Windows-ресурсы (`app.rc`) при `CARGO_CFG_TARGET_OS != "windows"`.
+  * `emoji.rs`, `logger.rs`, `blur.rs` (GL-шейдеры `glow`), `main.rs`, `bin/release_signer.rs`.
+  * `client/build.rs` — автоматически отключает Windows-ресурсы (`app.rc`) при `CARGO_CFG_TARGET_OS != "windows"`.
 
-### Платформенно-зависимые модули в `client/src/`
+### Платформенно-зависимый слой (`client/src/platform/` и адаптеры)
 
-Сейчас они реализованы только под `#[cfg(windows)]` (во многих уже есть пустые заглушки `#[cfg(not(windows))]`):
+Прежние Windows-модули `win32.rs` и `tray.rs` заменены на единый слой [`client/src/platform/mod.rs`](client/src/platform/mod.rs) с четырьмя реализациями:
 
-| Модуль | Что делает на Windows | Что нужно для macOS | Что нужно для Linux |
-| :--- | :--- | :--- | :--- |
-| **`win32.rs`** | Прозрачное `HWND_TOPMOST` окно, по-элементный `WS_EX_TRANSPARENT`, `GetCursorPos`, горячая клавиша `/`, трекинг окна Roblox. | **Новый модуль `macos.rs`**: `NSWindow` (`NSFloatingWindowLevel` / `ScreenSaverWindowLevel`), `ignoresMouseEvents` (динамический hit-test), `CGWindowListCopyWindowInfo`, глобальный event tap / hotkey (`/`). | **Новый модуль `linux.rs`**: для **X11** — `XShapeCombineRectangles` для click-through, `_NET_WM_STATE_ABOVE`, трекинг окна через X11/EWMH, XInput2 для `/`. *(См. ограничения Wayland в разделе 2)*. |
-| **`game_adapter.rs`** | Читает `%LOCALAPPDATA%\Roblox\logs\*.log` и `appStorage.json`. | Искать логи в `~/Library/Logs/Roblox/` и данные в `~/Library/Application Support/Roblox/`. Сам парсер строк логов **общий**. | Нативного Roblox нет; искать логи **Sober** (Flatpak: `~/.var/app/org.vinegarhq.Sober/data/sober/roblox/logs/` и варианты пути) + поддержать ручной выбор папки в настройках. |
-| **`tray.rs`** | Win32 `Shell_NotifyIconW`. | `NSStatusBar` / крейт `tray-icon` (иконка в верхнем меню-баре). | StatusNotifierItem / `ksni` или крейт `tray-icon` (AppIndicator). |
-| **`hwid.rs`** | `MachineGuid` (реестр) + серийник тома `C:\`. | `IOPlatformUUID` (через `ioreg` или IOKit). | `/etc/machine-id` (с fallback на `/var/lib/dbus/machine-id`). |
-| **`discord_rpc.rs`** | `\\.\pipe\discord-ipc-0..9` + fallback `ws://127.0.0.1:6463..6472`. | Unix domain socket `$TMPDIR/discord-ipc-0..9` и `/tmp/discord-ipc-0..9` + уже готовый WS fallback. | Unix socket `$XDG_RUNTIME_DIR/discord-ipc-0..9` (и подпути Flatpak/Snap `app/com.discordapp.Discord/discord-ipc-N`) + WS fallback. |
-| **`ui.rs` (`open_external_url`)** | `ShellExecuteW`. | `Command::new("open").arg(url)` (сейчас под `not(windows)` стоит `xdg-open`, для macOS нужно разделить `target_os = "macos"` и `"linux"`). | `xdg-open` (уже написано в `#[cfg(not(windows))]`). |
-| **`i18n.rs`** | `GetUserDefaultUILanguage()`. | В macOS GUI-приложениях `LANG` часто пустой; читать `AppleLanguages` (`defaults read -g AppleLanguages` или `NSLocale`). | `LC_ALL` → `LC_MESSAGES` → `LANG` (уже частично есть). |
-| **`config.rs` (`autostart`)** | Реестр `HKCU\...\Run`. | `~/Library/LaunchAgents/online.chatoverlay.plist`. | `~/.config/autostart/chatoverlay.desktop`. |
-| **`config.rs` (`keyring`)** | Windows Credential Manager (`keyring = "3"`). | Включить фичу `apple-native` у `keyring` (macOS Keychain). | Включить `sync-secret-service` / `crypto-rust` (или использовать уже готовый файл `device_key` если D-Bus keyring недоступен). |
-| **`updater.rs`** | Подмена `.exe` через `.old` / `.new` и перезапуск. | Скачивание нового `.app`/архива, проверка SHA-256 + Ed25519, атомарная замена бандла `.app` (или открытие инструкции/установщика при правах `/Applications`). | Скачивание нового `AppImage`/бинарника, проверка SHA-256 + Ed25519, `chmod +x` и замена файла по аналогии с Windows. |
-
-### Рекомендуемый рефакторинг перед портированием
-Вынести интерфейс из `win32.rs` в единый платформенный модуль:
-* `client/src/platform/mod.rs` — общий типаж/структура `PlatformOverlay` и `TargetWindowState`;
-* `client/src/platform/windows.rs` — текущий `win32.rs` без изменения логики;
-* `client/src/platform/macos.rs` — реализация на AppKit/CoreGraphics;
-* `client/src/platform/linux.rs` — реализация на X11 (+ graceful fallback при Wayland).
+| Область | Windows (`platform/windows.rs`) | macOS (`platform/macos.rs`) | Linux (`platform/linux.rs`) | Stub (`platform/stub.rs`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Окно, клик-сквозь, трей** | Win32 (`WS_EX_LAYERED` / `TRANSPARENT`, DWM blur, `Shell_NotifyIconW`, hotkey `/`). | `NSWindow` (`ignoresMouseEvents`, Cocoa/AppKit), CoreGraphics watcher + `NSStatusBar` + меню. | X11/XWayland (`XFixes` click-through, EWMH `_NET_WM_STATE`, трекинг окна) + безопасный Wayland fallback. | Безопасная заглушка без паник для тестов и прочих целей. |
+| **`game_adapter.rs`** | `%LOCALAPPDATA%\Roblox\logs\*.log` и `appStorage.json`. | `~/Library/Logs/Roblox/` и `~/Library/Application Support/Roblox/` (общий парсер строк). | **Sober** (Flatpak `~/.var/app/org.vinegarhq.Sober/data/sober/roblox/logs/` и XDG-варианты). | — |
+| **`hwid.rs`** | `MachineGuid` (реестр) + серийник тома `C:\`. | `IOPlatformUUID` через `ioreg` / IOKit + SHA-256. | `/etc/machine-id` (fallback `/var/lib/dbus/machine-id`) + SHA-256. | Статичный fallback без дегенеративных ID. |
+| **`discord_rpc.rs`** | `\\.\pipe\discord-ipc-0..9` + loopback WS `127.0.0.1:6463..6472`. | Unix socket `$TMPDIR/discord-ipc-0..9` / `/tmp` + WS fallback. | Unix socket `$XDG_RUNTIME_DIR/discord-ipc-0..9` (включая Flatpak/Snap) + WS fallback. | — |
+| **`i18n.rs`, URL, `config.rs`** | `GetUserDefaultUILanguage()`, `ShellExecuteW`, Registry `Run`, DPAPI `keyring`. | `AppleLanguages` (`defaults`), `open` (с проверкой `http/https`), `~/Library/LaunchAgents/*.plist`, Keychain / fallback `0600`. | `LC_ALL`/`LANG`, `xdg-open`, `~/.config/autostart/chatoverlay.desktop`, Secret Service / fallback `0600`. | — |
+| **`updater.rs`** | Проверка MZ + SHA-256 + Ed25519, `.old` swap + перезапуск. | Проверка Mach-O + SHA-256 + Ed25519; защита `.app`-бандла при обновлении. | Проверка ELF + SHA-256 + Ed25519, `chmod 0755` + `.old`/`.new` swap. | — |
 
 ---
 
@@ -79,16 +70,15 @@
 
 Собирать нативные оверлей-приложения с привязкой к AppKit (macOS) и X11/GL (Linux) прямо с одной Windows-машины неудобно (а macOS-сборка без macOS SDK и линковщика Apple официально невозможна).
 
-**Оптимальная схема:** единый workflow `.github/workflows/release.yml` на **GitHub Actions**, который при создании тега `v*` параллельно собирает и подписывает все платформы из одной кодовой базы.
+**Реализованная схема:** workflow [`.github/workflows/build-installers.yml`](.github/workflows/build-installers.yml) на **GitHub Actions** (`workflow_dispatch` или при теге `v*`) параллельно гоняет тесты, собирает и упаковывает все три платформы из одной кодовой базы. Для уже существующего тега (например, `v0.1.15`) он аккуратно прикрепляет `-beta`-сборки macOS/Linux к релизу, не перезаписывая подписанный `ChatOverlay.exe` и `latest.json`; для нового тега `v*` создаёт полный релиз.
 
 ### Матрица сборок и зависимости
 
-| Платформа | Раннер CI | Целевой таргет Rust | Выходной артефакт | Системные пакеты / инструменты |
+| Платформа | Раннер CI | Целевой таргет Rust | Выходные артефакты (Beta) | Системные пакеты / инструменты |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows x64** | `windows-latest` | `x86_64-pc-windows-msvc` | `ChatOverlay.exe` | MSVC Build Tools, Windows SDK (`rc.exe`, уже используется в `tools/build-release.ps1`). |
-| **macOS ARM64** | `macos-14` / `macos-latest` | `aarch64-apple-darwin` | `ChatOverlay-macos-universal-beta.dmg` *(или `.tar.gz`)* | Xcode CLT, `lipo` (для склейки ARM64 + x64), `hdiutil`, `iconutil`, ad-hoc `codesign`. |
-| **macOS Intel** | `macos-13` или `macos-14` | `x86_64-apple-darwin` | *(склеивается в Universal)* | `rustup target add x86_64-apple-darwin aarch64-apple-darwin`. |
-| **Linux x64** | `ubuntu-22.04` | `x86_64-unknown-linux-gnu` | `ChatOverlay-linux-x86_64-beta.AppImage` + `.tar.gz` | `build-essential`, `pkg-config`, `libx11-dev`, `libxi-dev`, `libxext-dev`, `libxfixes-dev`, `libxrandr-dev`, `libxcursor-dev`, `libgl1-mesa-dev`, `libdbus-1-dev`, `libwayland-dev`, `libxkbcommon-dev`, `appimagetool`. |
+| **Windows x64** | `windows-latest` | `x86_64-pc-windows-msvc` | `ChatOverlay.exe` + `latest.json` | MSVC Build Tools, Windows SDK (`rc.exe`, локально через `tools/build-release.ps1`). |
+| **macOS Universal (ARM64 + Intel)** | `macos-15-intel` (`MACOSX_DEPLOYMENT_TARGET=12.0`) | `aarch64-apple-darwin` + `x86_64-apple-darwin` | `ChatOverlay-macos-universal-beta.dmg` + `.app.tar.gz` + `.sha256` | Xcode CLT, `lipo`, `sips`, `iconutil`, `hdiutil`, ad-hoc `codesign --sign -`. |
+| **Linux x64** | `ubuntu-22.04` | `x86_64-unknown-linux-gnu` | `ChatOverlay-linux-x86_64-beta.AppImage` + `.tar.gz` (с `run-x11.sh`) + `.sha256` | `build-essential`, `pkg-config`, `libx11-dev`, `libxi-dev`, `libxext-dev`, `libxfixes-dev`, `libxrandr-dev`, `libxcursor-dev`, `libgl1-mesa-dev`, `libdbus-1-dev`, `libwayland-dev`, `libxkbcommon-dev`, `appimagetool` v1.9.0 (проверяется по SHA-256). |
 
 ### Секреты сборки (CI / Environment Variables)
 `client/build.rs` уже считывает эти переменные окружения и вшивает их в бинарник при компиляции:
@@ -207,19 +197,19 @@ async function detectClientOs() {
 
 ---
 
-## 6. Пошаговая дорожная карта внедрения
+## 6. Дорожная карта внедрения (актуальный статус)
 
-1. **Этап 1 — Рефакторинг платформенного слоя (без изменения функциональности Windows):**
-   * Вынести интерфейс из `win32.rs` в `client/src/platform/mod.rs`.
-   * Разделить `open_external_url`, `detect_system_lang`, `set_autostart`, пути в `game_adapter.rs` и сокет в `discord_rpc.rs` по `target_os = "windows" / "macos" / "linux"`.
-2. **Этап 2 — Реализация под macOS (`macos.rs`):**
-   * Прозрачный `NSWindow` поверх окон + динамический `ignoresMouseEvents` (hit-testing).
-   * Трекинг окна Roblox (`CGWindowListCopyWindowInfo`), hotkey `/`, экран-подсказка Accessibility.
-   * Логи `~/Library/Logs/Roblox/`, локальный `IOPlatformUUID`, Unix-сокет Discord IPC.
-3. **Этап 3 — Реализация под Linux (`linux.rs`):**
-   * X11: прозрачное окно + `XShapeCombineRectangles` для click-through + EWMH трекинг окна + XInput2 hotkey `/`.
-   * Поддержка путей логов **Sober** (Flatpak) + понятное предупреждение при запуске под Wayland.
-4. **Этап 4 — CI/CD, сервер и сайт:**
-   * Добавить `.github/workflows/release.yml` для параллельной сборки Windows / macOS / Linux.
-   * Расширить `UpdateManifest` и `/releases/{asset}` на сервере.
-   * Обновить `home.html` / `home.js`: автоопределение ОС для главной кнопки + ссылка/модальное окно выбора платформы.
+1. **Этап 1 — Рефакторинг платформенного слоя `[выполнено]`:**
+   * Логика ОС вынесена из `win32.rs` / `tray.rs` в `client/src/platform/{mod,windows,macos,linux,stub}.rs`.
+   * Модули `open_external_url`, `i18n.rs`, `autostart`, `game_adapter.rs`, `discord_rpc.rs`, `hwid.rs`, `logger.rs` и `updater.rs` разделены по ОС с сохранением прежнего поведения Windows.
+2. **Этап 2 — Реализация под macOS (`macos.rs`) `[выполнено, в Beta-тесте]`:**
+   * Прозрачный `NSWindow` поверх окон + динамический `ignoresMouseEvents` и трей `NSStatusBar`.
+   * CoreGraphics трекинг окна Roblox и курсора, hotkey `/`, подсказка про Accessibility/Input Monitoring, логи `~/Library/Logs/Roblox/`, `IOPlatformUUID`, Unix-сокет Discord IPC.
+3. **Этап 3 — Реализация под Linux (`linux.rs`) `[выполнено, в Beta-тесте]`:**
+   * X11 / XWayland: прозрачное окно + `XFixes` click-through + EWMH трекинг окна + перехват `/` + `run-x11.sh` / `AppRun`.
+   * Поддержка путей логов **Sober** (Flatpak / XDG), `/etc/machine-id` и информативное уведомление при чистом Wayland.
+4. **Этап 4 — CI/CD, тестирование, сервер и сайт `[частично выполнено]`:**
+   * `[x]` Добавлен `.github/workflows/build-installers.yml` и файлы упаковки `packaging/{macos,linux}/*`; все 3 джобы собираются и проходят тесты; Beta-установщики опубликованы в GitHub Release `v0.1.15`.
+   * `[x]` В `shared/src/protocol.rs` и `client/src/updater.rs` добавлены `UpdateManifest.platforms` и проверка целевого формата бинарника.
+   * `[ ]` Живое Beta-тестирование на реальных машинах с macOS (Apple Silicon / Intel) и Linux (Sober / X11 / XWayland).
+   * `[ ]` После успешного Beta-теста: расширить маршруты `/releases/{asset}` на сервере, добавить автоопределение ОС и окно выбора платформ в `home.html` / `home.js` и выпустить общий релиз `v0.1.16` на всех платформах (включая обновлённый `ChatOverlay.exe` и `latest.json` на VPS).
