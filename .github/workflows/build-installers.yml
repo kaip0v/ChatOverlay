@@ -72,7 +72,9 @@ jobs:
 
   build-macos:
     name: macOS (Universal arm64 + x64)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v4
 
@@ -214,7 +216,7 @@ jobs:
 
           curl -fsSL -o dist-linux/appimagetool-x86_64.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
-          echo "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  dist-linux/appimagetool-x86_64.AppImage" | sha256sum -c -
+          echo "46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1  dist-linux/appimagetool-x86_64.AppImage" | sha256sum -c -
           chmod +x dist-linux/appimagetool-x86_64.AppImage
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./dist-linux/appimagetool-x86_64.AppImage \
             dist-linux/AppDir dist-linux/ChatOverlay-linux-x86_64-beta.AppImage
