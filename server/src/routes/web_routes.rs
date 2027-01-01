@@ -1062,7 +1062,85 @@ pub async fn web_overview_handler(
     State(state): State<AppState>,
 ) -> Result<Json<super::admin_routes::AdminOverviewResponse>, AppError> {
     let (total_online, in_game_online, active_rooms) = state.hub.presence_counts().await;
-    let latest_release = state.latest_manifest.read().await.clone();
+    let mut latest_release = state.latest_manifest.read().await.clone();
+    if let Some(ref mut rel) = latest_release {
+        if rel.size_bytes.is_none() {
+            let exe_path = state.config.releases_dir.join("ChatOverlay.exe");
+            if let Ok(meta) = tokio::fs::metadata(&exe_path).await {
+                rel.size_bytes = Some(meta.len());
+            }
+        }
+        let platforms = rel.platforms.get_or_insert_with(Default::default);
+        let ver = rel.version.trim().trim_start_matches('v').to_string();
+        if !platforms.contains_key("windows-x64") {
+            platforms.insert(
+                "windows-x64".to_string(),
+                chatoverlay_shared::PlatformReleaseAsset {
+                    download_url: "/releases/ChatOverlay.exe".to_string(),
+                    mirror_url: rel.mirror_url.clone().or_else(|| {
+                        Some(format!(
+                            "https://github.com/kaip0v/ChatOverlay/releases/download/v{ver}/ChatOverlay.exe"
+                        ))
+                    }),
+                    sha256: rel.sha256.clone(),
+                    signature: rel.signature.clone(),
+                    size_bytes: rel.size_bytes,
+                },
+            );
+        }
+        if !platforms.contains_key("macos-universal") {
+            let stable_dmg = state.config.releases_dir.join("ChatOverlay-macos-universal.dmg");
+            let beta_dmg = state.config.releases_dir.join("ChatOverlay-macos-universal-beta.dmg");
+            let (dmg_name, dmg_size) = if let Ok(meta) = tokio::fs::metadata(&stable_dmg).await {
+                ("ChatOverlay-macos-universal.dmg", Some(meta.len()))
+            } else if let Ok(meta) = tokio::fs::metadata(&beta_dmg).await {
+                ("ChatOverlay-macos-universal-beta.dmg", Some(meta.len()))
+            } else {
+                ("ChatOverlay-macos-universal.dmg", None)
+            };
+            platforms.insert(
+                "macos-universal".to_string(),
+                chatoverlay_shared::PlatformReleaseAsset {
+                    download_url: format!("/releases/{dmg_name}"),
+                    mirror_url: Some(format!(
+                        "https://github.com/kaip0v/ChatOverlay/releases/download/v{ver}/{dmg_name}"
+                    )),
+                    sha256: String::new(),
+                    signature: String::new(),
+                    size_bytes: dmg_size,
+                },
+            );
+        }
+        if !platforms.contains_key("macos-universal-targz") {
+            let stable_tgz = state
+                .config
+                .releases_dir
+                .join("ChatOverlay-macos-universal.app.tar.gz");
+            let beta_tgz = state
+                .config
+                .releases_dir
+                .join("ChatOverlay-macos-universal-beta.app.tar.gz");
+            let (tgz_name, tgz_size) = if let Ok(meta) = tokio::fs::metadata(&stable_tgz).await {
+                ("ChatOverlay-macos-universal.app.tar.gz", Some(meta.len()))
+            } else if let Ok(meta) = tokio::fs::metadata(&beta_tgz).await {
+                ("ChatOverlay-macos-universal-beta.app.tar.gz", Some(meta.len()))
+            } else {
+                ("ChatOverlay-macos-universal.app.tar.gz", None)
+            };
+            platforms.insert(
+                "macos-universal-targz".to_string(),
+                chatoverlay_shared::PlatformReleaseAsset {
+                    download_url: format!("/releases/{tgz_name}"),
+                    mirror_url: Some(format!(
+                        "https://github.com/kaip0v/ChatOverlay/releases/download/v{ver}/{tgz_name}"
+                    )),
+                    sha256: String::new(),
+                    signature: String::new(),
+                    size_bytes: tgz_size,
+                },
+            );
+        }
+    }
 
     let mut candidate_ids: Vec<String> = state.hub.online_user_ids().await.into_iter().collect();
     candidate_ids.shuffle(&mut OsRng);

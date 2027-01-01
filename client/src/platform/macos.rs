@@ -374,7 +374,7 @@ pub struct OverlayPlatform {
     last_transparent: Option<bool>,
     last_visible: Option<bool>,
     last_pos: Option<(i32, i32)>,
-    last_window_height_pt: Option<i32>,
+    last_window_size_pt: Option<(i32, i32)>,
     last_fg_true: Option<Instant>,
     slash_was_down: bool,
     lbutton_was_down: bool,
@@ -412,7 +412,7 @@ impl OverlayPlatform {
             last_transparent: None,
             last_visible: None,
             last_pos: None,
-            last_window_height_pt: None,
+            last_window_size_pt: None,
             last_fg_true: None,
             slash_was_down: false,
             lbutton_was_down: false,
@@ -492,7 +492,7 @@ impl OverlayPlatform {
             last_transparent: None,
             last_visible: None,
             last_pos: None,
-            last_window_height_pt: None,
+            last_window_size_pt: None,
             last_fg_true: None,
             slash_was_down: false,
             lbutton_was_down: false,
@@ -661,9 +661,9 @@ impl OverlayPlatform {
             }
 
             let frame: MacRect = msg_send![ns_win, frame];
-            let cur_h_pt = frame.size.height.round() as i32;
-            let resized = self.last_window_height_pt != Some(cur_h_pt);
-            self.last_window_height_pt = Some(cur_h_pt);
+            let cur_size_pt = (frame.size.width.round() as i32, frame.size.height.round() as i32);
+            let resized = self.last_window_size_pt != Some(cur_size_pt);
+            self.last_window_size_pt = Some(cur_size_pt);
 
             let screen_h = primary_screen_height_pt();
             if visible {
@@ -1389,11 +1389,11 @@ pub fn cleanup_old_update_artifacts() {
 pub fn apply_self_update_and_relaunch(new_bytes: &[u8]) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Failed to locate current executable: {e}"))?;
-    // Inside a signed .app bundle, replacing only Contents/MacOS/ChatOverlay breaks codesign & TCC permissions.
+    // Inside an ad-hoc signed .app bundle, replacing only Contents/MacOS/ChatOverlay breaks codesign & TCC permissions.
     if current_exe.to_string_lossy().contains(".app/Contents/MacOS/") {
         return Err(crate::i18n::t(
-            "Обновите ChatOverlay.app через новый .dmg с GitHub Releases",
-            "Please update ChatOverlay.app by downloading the latest .dmg from GitHub Releases",
+            "На macOS скачайте новую версию вручную с сайта https://chatoverlay.online",
+            "On macOS, please download the latest version manually from https://chatoverlay.online",
         )
         .to_string());
     }
@@ -1424,6 +1424,10 @@ pub fn apply_self_update_and_relaunch(new_bytes: &[u8]) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Updated, but failed to relaunch: {e}"))?;
     Ok(())
+}
+
+pub fn uses_manual_browser_update() -> bool {
+    true
 }
 
 pub fn platform_notice() -> Option<&'static str> {

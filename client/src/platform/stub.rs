@@ -145,6 +145,10 @@ pub fn apply_self_update_and_relaunch(_new_bytes: &[u8]) -> Result<(), String> {
     Err("Self-update is not supported on this platform".to_string())
 }
 
+pub fn uses_manual_browser_update() -> bool {
+    false
+}
+
 pub fn platform_notice() -> Option<&'static str> {
     None
 }

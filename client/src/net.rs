@@ -592,7 +592,7 @@ async fn network_loop(
                                                         },
                                                     );
                                                 }
-                                                ServerPacket::UpdateAvailable { manifest } => {
+                                                ServerPacket::UpdateAvailable { mut manifest } => {
                                                     let newer = match (
                                                         semver::Version::parse(CURRENT_VERSION),
                                                         semver::Version::parse(manifest.version.trim()),
@@ -601,7 +601,10 @@ async fn network_loop(
                                                         _ => false,
                                                     };
                                                     if newer {
-                                                        emit(&evt_tx, &ctx, NetEvent::UpdateAvailable(manifest));
+                                                        crate::updater::resolve_platform_manifest(&mut manifest);
+                                                        if crate::updater::is_manifest_compatible_with_current_os(&manifest) {
+                                                            emit(&evt_tx, &ctx, NetEvent::UpdateAvailable(manifest));
+                                                        }
                                                     }
                                                 }
                                                 ServerPacket::ChatAnnouncement { room_id, announcement } => {

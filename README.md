@@ -5,17 +5,18 @@
 <h1 align="center">ChatOverlay</h1>
 
 <p align="center">
-  Удобный игровой чат поверх окна Roblox для Windows 10/11.<br/>
-  Один файл <b>ChatOverlay.exe</b> — скачал, запустил и общаешься.
+  Удобный игровой чат поверх окна Roblox для Windows 10/11 и macOS.<br/>
+  Скачал, запустил и общаешься без вмешательства в игру.
 </p>
 
 <p align="center">
-  <a href="https://github.com/kaip0v/ChatOverlay/releases/latest"><b>Скачать ChatOverlay.exe (последняя версия)</b></a>
+  <a href="https://chatoverlay.online/"><b>Скачать ChatOverlay (Windows / macOS)</b></a> •
+  <a href="https://github.com/kaip0v/ChatOverlay/releases/latest"><b>Релизы на GitHub</b></a>
 </p>
 
 <div align="center">
 
-[![Платформа](https://img.shields.io/badge/Платформа-Windows-0078D4.svg?style=flat-square&logo=windows&logoColor=white)](README.md)
+[![Платформа](https://img.shields.io/badge/Платформа-Windows_•_macOS-0078D4.svg?style=flat-square&logo=windows&logoColor=white)](README.md)
 [![Сеть](https://img.shields.io/badge/Сеть-VPN_не_нужен-2ea44f.svg?style=flat-square&logo=shield&logoColor=white)](README.md)
 [![Размер](https://img.shields.io/badge/Размер-~16.8_МБ_(Rust)-8A2BE2.svg?style=flat-square&logo=rust&logoColor=white)](https://github.com/kaip0v/ChatOverlay/releases)
 [![Лицензия](https://img.shields.io/badge/Лицензия-MIT-informational.svg?style=flat-square)](LICENSE)
@@ -34,24 +35,31 @@
 
 ## Как начать
 
-1. Скачайте **`ChatOverlay.exe`** из раздела [**Releases**](https://github.com/kaip0v/ChatOverlay/releases/latest).
+### Windows 10 / 11
+1. Скачайте **`ChatOverlay.exe`** с сайта [chatoverlay.online](https://chatoverlay.online/) или из раздела [**Releases**](https://github.com/kaip0v/ChatOverlay/releases/latest) (поддерживаются стандартный Roblox, Bloxstrap/Fishstrap и версия из Microsoft Store / Xbox App).
 2. Запустите файл и откройте Roblox — чат сам появится поверх игры и подключится к вашему серверу.
 3. Нажмите **`/`** (или **`.`** в русской раскладке), чтобы написать сообщение, и **`Enter`** для отправки.
 
 > **Если Windows Defender / SmartScreen показывает предупреждение:**  
 > Это нормально для новых программ без платной цифровой подписи Microsoft — система предупреждает о любом незнакомом `.exe` из интернета (особенно у оверлеев, которые отслеживают клавишу `/` для открытия чата).  
-> Если вы скачали файл с официального раздела **Releases**, нажмите **«Подробнее» → «Выполнить в любом случае»**. Весь код открыт в этом репозитории и доступен для проверки.
+> Если вы скачали файл с официального сайта или раздела **Releases**, нажмите **«Подробнее» → «Выполнить в любом случае»**. Весь код открыт в этом репозитории и доступен для проверки.
 
-### Бета-версии для macOS и Linux (Experimental / Beta)
+### macOS 12+ (Apple Silicon M1–M4 и Intel)
+1. Скачайте **`ChatOverlay-macos-universal.dmg`** с сайта [chatoverlay.online](https://chatoverlay.online/?download=macos) (или из [**Releases**](https://github.com/kaip0v/ChatOverlay/releases/latest)), откройте образ и перетащите **`ChatOverlay.app`** в папку **«Программы» (Applications)**.
+2. При первом запуске нажмите **Control + клик (ПКМ) → «Открыть»**. Если система предупредит о разработчике или повреждении файла, выполните в Терминале:
+   ```bash
+   xattr -cr /Applications/ChatOverlay.app
+   ```
+3. В **Системных настройках → Конфиденциальность и безопасность** включите ChatOverlay в пунктах **«Универсальный доступ» (Accessibility)** и **«Мониторинг ввода» (Input Monitoring)** (для клавиши `/`). Игру рекомендуется запускать в оконном или borderless-режиме.
 
-Сборки для **macOS** и **Linux** сейчас находятся в **тестовой (Beta) стадии** и публикуются в разделе [**Releases**](https://github.com/kaip0v/ChatOverlay/releases/latest) рядом с основной Windows-версией:
+### Бета-версия для Linux (ищем тестеров)
 
-* **macOS 12+ (Apple Silicon M1–M4 и Intel):** `ChatOverlay-macos-universal-beta.dmg` (или `.app.tar.gz`)  
-  *Без платной подписи Apple при первом запуске откройте приложение через **ПКМ (Control + клик) → Открыть** или выполните `xattr -cr /Applications/ChatOverlay.app`, а также выдайте разрешения **Универсальный доступ (Accessibility)** и **Мониторинг ввода (Input Monitoring)** в Системных настройках. Игру рекомендуется запускать в оконном или borderless-режиме.*
+Сборка для **Linux** сейчас находится в **тестовой (Beta) стадии** и публикуется только в разделе [**Releases**](https://github.com/kaip0v/ChatOverlay/releases/latest):
+
 * **Linux (x86_64):** `ChatOverlay-linux-x86_64-beta.AppImage` (или `.tar.gz`)  
   *Сделайте файл исполняемым (`chmod +x ChatOverlay-linux-x86_64-beta.AppImage`) и запустите. Оверлей автоматически использует `X11 / XWayland` при наличии `DISPLAY` и ищет логи **Sober** (Flatpak / XDG). На чистом Wayland без XWayland позиционирование поверх окон игры ограничено.*
 
-Если при тестировании macOS или Linux-сборок вы нашли баг или что-то работает некорректно, пожалуйста, напишите в [**GitHub Issues**](https://github.com/kaip0v/ChatOverlay/issues) или в [**техническую поддержку в Telegram**](https://t.me/getoverlay?direct).
+Если при тестировании Linux-сборки вы нашли баг или хотите помочь с тестом — напишите в [**GitHub Issues**](https://github.com/kaip0v/ChatOverlay/issues) или в [**техническую поддержку в Telegram**](https://t.me/getoverlay?direct).
 
 ---
 
@@ -94,7 +102,7 @@
 * **Discord Rich Presence (по желанию):** включён по умолчанию (переключатель находится в настройках оверлея) — показывает текущую игру, её иконку, счётчик участников ChatOverlay на сервере и кнопки со ссылками на сайт и новости; на скрытых серверах детали сервера не раскрываются.
 * **Язык интерфейса (RU / EN):** автоматически подстраивается под язык системы (Windows / macOS / Linux) или переключается вручную в настройках.
 * **Подстройка под экран:** автоматически масштабируется под Full HD, 2K и 4K, размер текста можно менять в настройках.
-* **Автообновления:** при выходе новой версии оверлей сам предложит обновиться в один клик.
+* **Обновления:** на Windows при выходе новой версии оверлей сам предложит обновиться в один клик с проверкой цифровой подписи. На **macOS** (пока без сертификата Apple Developer ID) оверлей уведомляет о выходе новой версии и открывает страницу загрузки на сайте, чтобы вы скачали свежий `.dmg` и заново подтвердили системные разрешения.
 
 ---
 
@@ -116,7 +124,7 @@
 * **Корень workspace:** `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`
 * **Общий протокол и фильтрация (`shared/`):**
   * `shared/Cargo.toml`, `shared/src/lib.rs`, `shared/src/protocol.rs`, `shared/src/sanitize.rs`
-* **Клиент (`client/` → `ChatOverlay.exe`, экспериментальные сборки macOS/Linux через GitHub Actions):**
+* **Клиент (`client/` → `ChatOverlay.exe`, релиз для macOS и Beta-сборка Linux через GitHub Actions):**
   * Сборка и манифест: `client/Cargo.toml`, `client/build.rs`, `client/assets/app.rc`, `tools/build-release.ps1`, `.github/workflows/build-installers.yml`, `packaging/{macos,linux}/*`
   * Универсальный код клиента: `client/src/{main,ui,net,blur,game_adapter,discord_rpc,i18n,config,emoji,hwid,logger,updater}.rs`, `client/src/bin/release_signer.rs`
   * Платформенные адаптеры ОС: `client/src/platform/{mod,windows,macos,linux,stub}.rs`

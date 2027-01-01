@@ -140,15 +140,15 @@ jobs:
           hdiutil create -volname "ChatOverlay" \
             -srcfolder dist-macos/dmg-root \
             -ov -format UDZO \
-            dist-macos/ChatOverlay-macos-universal-beta.dmg
+            dist-macos/ChatOverlay-macos-universal.dmg
 
-          tar -C dist-macos/dmg-root -czf dist-macos/ChatOverlay-macos-universal-beta.app.tar.gz ChatOverlay.app README-macOS.txt
+          tar -C dist-macos/dmg-root -czf dist-macos/ChatOverlay-macos-universal.app.tar.gz ChatOverlay.app README-macOS.txt
           rm -rf dist-macos/staging dist-macos/dmg-root "$ICONSET"
-          (cd dist-macos && shasum -a 256 ChatOverlay-macos-universal-beta.dmg ChatOverlay-macos-universal-beta.app.tar.gz > ChatOverlay-macos-beta.sha256)
+          (cd dist-macos && shasum -a 256 ChatOverlay-macos-universal.dmg ChatOverlay-macos-universal.app.tar.gz > ChatOverlay-macos.sha256)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ChatOverlay-macos-universal-beta
+          name: ChatOverlay-macos-universal
           path: dist-macos/
           if-no-files-found: error
 
@@ -262,26 +262,26 @@ jobs:
           REL_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           cat > beta-notes.md << 'EOF'
-          ### Экспериментальные Beta-сборки (macOS / Linux)
-          - **macOS 12+ (Apple Silicon M1–M4 и Intel, Beta):** `ChatOverlay-macos-universal-beta.dmg` / `ChatOverlay-macos-universal-beta.app.tar.gz`
+          ### Экспериментальная Beta-сборка (Linux — ищем тестеров)
           - **Linux (x86_64, Beta):** `ChatOverlay-linux-x86_64-beta.AppImage` / `ChatOverlay-linux-x86_64-beta.tar.gz`
 
-          > Инструкции по первому запуску находятся внутри архивов (`README-macOS.txt` / `README-Linux.txt`). Если возникнут ошибки — пишите в [GitHub Issues](https://github.com/kaip0v/ChatOverlay/issues) или в [поддержку в Telegram](https://t.me/getoverlay?direct).
+          > Инструкция по первому запуску на Linux находится внутри архива (`README-Linux.txt`). Если вы тестируете на Linux (Sober / X11) и нашли баг — пишите в [GitHub Issues](https://github.com/kaip0v/ChatOverlay/issues) или в [поддержку в Telegram](https://t.me/getoverlay?direct).
           EOF
           if gh release view "$REL_TAG" >/dev/null 2>&1; then
-            # Existing release (e.g. v0.1.15): attach macOS/Linux beta assets without overwriting signed Windows EXE/latest.json
+            # Existing release: attach macOS & Linux assets without overwriting signed Windows EXE/latest.json
             gh release upload "$REL_TAG" --clobber \
-              release-artifacts/ChatOverlay-macos-universal-beta/* \
+              release-artifacts/ChatOverlay-macos-universal/* \
               release-artifacts/ChatOverlay-linux-x86_64-beta/*
             CUR_BODY="$(gh release view "$REL_TAG" --json body --jq '.body')"
-            if ! printf '%s' "$CUR_BODY" | grep -q "ChatOverlay-macos-universal-beta"; then
+            if ! printf '%s' "$CUR_BODY" | grep -q "ChatOverlay-macos-universal"; then
               printf '%s\n\n%s\n' "$CUR_BODY" "$(cat beta-notes.md)" > updated-notes.md
               gh release edit "$REL_TAG" --notes-file updated-notes.md
             fi
           else
             {
               echo "### Сборки в этом релизе"
-              echo "- **Windows 10/11 (x64, основная):** \`ChatOverlay.exe\`"
+              echo "- **Windows 10/11 (x64):** \`ChatOverlay.exe\`"
+              echo "- **macOS 12+ (Apple Silicon M1–M4 и Intel, Universal):** \`ChatOverlay-macos-universal.dmg\` / \`ChatOverlay-macos-universal.app.tar.gz\`"
               echo ""
               cat beta-notes.md
             } > release-notes.md
@@ -289,6 +289,6 @@ jobs:
               --title "ChatOverlay ${REL_TAG}" \
               --notes-file release-notes.md \
               release-artifacts/ChatOverlay-windows-x64/* \
-              release-artifacts/ChatOverlay-macos-universal-beta/* \
+              release-artifacts/ChatOverlay-macos-universal/* \
               release-artifacts/ChatOverlay-linux-x86_64-beta/*
           fi

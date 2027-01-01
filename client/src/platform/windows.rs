@@ -829,19 +829,36 @@ use windows::Win32::UI::WindowsAndMessaging::{
         }
     }
 
-    fn snapshot_roblox_watch_sig(
-        logs_dir: Option<&std::path::Path>,
-        app_storage_path: Option<&std::path::Path>,
-    ) -> (
+    fn snapshot_roblox_watch_sig(paths: &RobloxPaths) -> (
         Option<std::path::PathBuf>,
         Option<std::time::SystemTime>,
         u64,
         Option<std::time::SystemTime>,
     ) {
-        let app_mtime = app_storage_path
-            .and_then(|p| std::fs::metadata(p).ok())
-            .and_then(|m| m.modified().ok());
-        let best_log = logs_dir.and_then(crate::game_adapter::latest_player_log_info);
+        let mut all_storage = Vec::new();
+        if let Some(ref p) = paths.app_storage_path {
+            all_storage.push(p.as_path());
+        }
+        for p in &paths.extra_app_storage_paths {
+            if !all_storage.contains(&p.as_path()) {
+                all_storage.push(p.as_path());
+            }
+        }
+        let app_mtime = all_storage
+            .into_iter()
+            .filter_map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()))
+            .max();
+
+        let mut all_dirs = Vec::new();
+        if let Some(ref d) = paths.logs_dir {
+            all_dirs.push(d.as_path());
+        }
+        for d in &paths.extra_log_dirs {
+            if !all_dirs.contains(&d.as_path()) {
+                all_dirs.push(d.as_path());
+            }
+        }
+        let best_log = crate::game_adapter::latest_player_log_across_dirs(all_dirs.into_iter());
         (
             best_log.as_ref().map(|(p, _, _)| p.clone()),
             best_log.as_ref().map(|(_, t, _)| *t),
@@ -862,15 +879,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
         target_exe_shared: Arc<Mutex<String>>,
     ) {
         let own_pid = unsafe { GetCurrentProcessId() };
-        let roblox_dir = std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .map(|p| p.join("Roblox"));
-        let logs_dir = roblox_dir.as_ref().map(|p| p.join("logs"));
-        let app_storage_path = roblox_dir
-            .as_ref()
-            .map(|p| p.join("LocalStorage").join("appStorage.json"));
-        let mut last_log_sig =
-            snapshot_roblox_watch_sig(logs_dir.as_deref(), app_storage_path.as_deref());
+        let mut roblox_paths = discover_roblox_paths();
+        let mut last_paths_refresh = Instant::now();
+        let mut last_log_sig = snapshot_roblox_watch_sig(&roblox_paths);
         let mut last_log_watch_check = Instant::now();
 
         let mut cached_game_hwnd: Option<HWND> = None;
@@ -899,8 +910,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
             if last_log_watch_check.elapsed() >= Duration::from_millis(450) {
                 last_log_watch_check = Instant::now();
-                let sig =
-                    snapshot_roblox_watch_sig(logs_dir.as_deref(), app_storage_path.as_deref());
+                if last_paths_refresh.elapsed() >= Duration::from_secs(10) {
+                    last_paths_refresh = Instant::now();
+                    roblox_paths = discover_roblox_paths();
+                }
+                let sig = snapshot_roblox_watch_sig(&roblox_paths);
                 if sig != last_log_sig {
                     last_log_sig = sig;
                     should_wake = true;
@@ -1829,16 +1843,84 @@ pub fn default_target_process_name() -> &'static str {
 }
 
 pub fn discover_roblox_paths() -> RobloxPaths {
-    let roblox_dir = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|p| p.join("Roblox"));
+    let mut log_dirs: Vec<PathBuf> = Vec::new();
+    let mut storage_paths: Vec<PathBuf> = Vec::new();
+
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let std_roblox = local.join("Roblox");
+        log_dirs.push(std_roblox.join("logs"));
+        storage_paths.push(std_roblox.join("LocalStorage").join("appStorage.json"));
+
+        // Microsoft Store (UWP & Xbox App GDK) Roblox package containers
+        let packages_dir = local.join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&packages_dir) {
+            let mut pkg_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("robloxcorporation.") && e.path().is_dir() {
+                        Some(e.path())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            pkg_dirs.sort();
+            for pkg in pkg_dirs {
+                let candidates_logs = [
+                    pkg.join("LocalCache").join("Local").join("Roblox").join("logs"),
+                    pkg.join("LocalState").join("logs"),
+                    pkg.join("LocalState").join("Roblox").join("logs"),
+                    pkg.join("LocalCache").join("Roblox").join("logs"),
+                ];
+                for dir in candidates_logs {
+                    if !log_dirs.contains(&dir) {
+                        log_dirs.push(dir);
+                    }
+                }
+                let candidates_storage = [
+                    pkg.join("LocalCache")
+                        .join("Local")
+                        .join("Roblox")
+                        .join("LocalStorage")
+                        .join("appStorage.json"),
+                    pkg.join("LocalState")
+                        .join("LocalStorage")
+                        .join("appStorage.json"),
+                    pkg.join("LocalState")
+                        .join("Roblox")
+                        .join("LocalStorage")
+                        .join("appStorage.json"),
+                    pkg.join("LocalCache")
+                        .join("Roblox")
+                        .join("LocalStorage")
+                        .join("appStorage.json"),
+                ];
+                for sp in candidates_storage {
+                    if !storage_paths.contains(&sp) {
+                        storage_paths.push(sp);
+                    }
+                }
+            }
+        }
+    }
+
+    let primary_logs = log_dirs
+        .iter()
+        .find(|d| d.is_dir())
+        .cloned()
+        .or_else(|| log_dirs.first().cloned());
+    let primary_storage = storage_paths
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .or_else(|| storage_paths.first().cloned());
+
     RobloxPaths {
-        logs_dir: roblox_dir.as_ref().map(|p| p.join("logs")),
-        app_storage_path: roblox_dir
-            .as_ref()
-            .map(|p| p.join("LocalStorage").join("appStorage.json")),
-        extra_log_dirs: Vec::new(),
-        extra_app_storage_paths: Vec::new(),
+        logs_dir: primary_logs,
+        app_storage_path: primary_storage,
+        extra_log_dirs: log_dirs,
+        extra_app_storage_paths: storage_paths,
     }
 }
 
@@ -1888,6 +1970,10 @@ pub fn cleanup_old_update_artifacts() {
 
 pub fn apply_self_update_and_relaunch(new_bytes: &[u8]) -> Result<(), String> {
     crate::updater::apply_windows_self_update_and_relaunch(new_bytes)
+}
+
+pub fn uses_manual_browser_update() -> bool {
+    false
 }
 
 pub fn platform_notice() -> Option<&'static str> {

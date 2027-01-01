@@ -358,8 +358,11 @@ impl EdgeBlurRenderer {
             let cy0 = (by - pad).clamp(0, sh);
             let cx1 = (bx + bw + pad).clamp(0, sw);
             let cy1 = (by + bh + pad).clamp(0, sh);
-            let cw = (cx1 - cx0).max(1);
-            let ch = (cy1 - cy0).max(1);
+            if cx1 <= cx0 || cy1 <= cy0 {
+                return;
+            }
+            let cw = cx1 - cx0;
+            let ch = cy1 - cy0;
 
             unsafe {
                 let prev_scissor = gl.is_enabled(glow::SCISSOR_TEST);

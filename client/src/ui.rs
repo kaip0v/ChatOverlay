@@ -404,6 +404,9 @@ pub struct ChatOverlayApp {
     invite_member_modal: InviteMemberModal,
     settings_tab: SettingsTab,
     window_edit_mode: bool,
+    window_edit_drag: Option<WindowEditDrag>,
+    force_viewport_resize: bool,
+    last_input_bar_h: f32,
     context_menu: Option<MessageContextMenu>,
     modal: ModalPanel,
     report_draft: Option<ReportDraft>,
@@ -516,6 +519,58 @@ impl E2eVisualDriver {
             stage: 0,
             requested_shot: false,
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowEditDragKind {
+    Pill,
+    Body,
+    ResizeE,
+    ResizeW,
+    ResizeS,
+    ResizeN,
+    ResizeSE,
+    ResizeSW,
+    ResizeNE,
+    ResizeNW,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowEditDrag {
+    kind: WindowEditDragKind,
+    start_pointer: Pos2,
+    orig_off_x: f32,
+    orig_off_y: f32,
+    orig_w_delta: f32,
+    orig_h_delta: f32,
+    orig_pill_x: f32,
+    orig_pill_y: f32,
+}
+
+struct WindowEditBounds {
+    layout: OverlayLayoutMetrics,
+    target_logical_w: f32,
+    target_logical_h: f32,
+    effective_anchor_pad_x: f32,
+    chat_header_y: f32,
+    chat_off_x: f32,
+    chat_off_y: f32,
+    min_w: f32,
+    max_w: f32,
+    min_h: f32,
+    max_h: f32,
+    min_off_y: f32,
+    input_gap: f32,
+    input_bar_h: f32,
+}
+
+fn safe_clamp(val: f32, lo: f32, hi: f32) -> f32 {
+    let hi = hi.max(lo);
+    if !val.is_finite() {
+        lo
+    } else {
+        val.clamp(lo, hi)
     }
 }
 
@@ -725,6 +780,9 @@ impl ChatOverlayApp {
             invite_member_modal: InviteMemberModal::default(),
             settings_tab: SettingsTab::Profile,
             window_edit_mode: false,
+            window_edit_drag: None,
+            force_viewport_resize: false,
+            last_input_bar_h: 0.0,
             context_menu: None,
             modal: ModalPanel::None,
             report_draft: None,
@@ -1690,16 +1748,27 @@ impl ChatOverlayApp {
                         t("Доступна", "Available"),
                         manifest.version
                     ));
-                    if (manifest.mandatory || self.version_unsupported) && !self.update_busy {
+                    if (manifest.mandatory || self.version_unsupported)
+                        && !self.update_busy
+                        && !crate::platform::uses_manual_browser_update()
+                    {
                         self.update_busy = true;
                         self.available_update = Some(manifest.clone());
                         self.net.send(NetCommand::InstallUpdate(manifest));
                     } else {
                         if is_new_ver {
-                            self.push_info_toast(match current_lang() {
-                                Lang::Ru => format!("Вышло обновление v{} — нажмите «Обновить»", manifest.version),
-                                Lang::En => format!("Update v{} is available — click \"Update\"", manifest.version),
-                            });
+                            let note = if crate::platform::uses_manual_browser_update() {
+                                match current_lang() {
+                                    Lang::Ru => format!("Вышло обновление v{} — скачайте с сайта", manifest.version),
+                                    Lang::En => format!("Update v{} is available — download from website", manifest.version),
+                                }
+                            } else {
+                                match current_lang() {
+                                    Lang::Ru => format!("Вышло обновление v{} — нажмите «Обновить»", manifest.version),
+                                    Lang::En => format!("Update v{} is available — click \"Update\"", manifest.version),
+                                }
+                            };
+                            self.push_info_toast(note);
                         }
                         self.available_update = Some(manifest);
                     }
@@ -2029,6 +2098,31 @@ impl ChatOverlayApp {
         self.pm_selected_idx = 0;
         if return_game_focus {
             self.win32.return_focus_to_game();
+        }
+    }
+
+    fn trigger_update_action(&mut self, manifest: UpdateManifest) {
+        if crate::platform::uses_manual_browser_update() {
+            let url = if self.server_unreachable {
+                manifest
+                    .mirror_url
+                    .as_deref()
+                    .filter(|u| crate::platform::is_safe_external_url(u))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::updater::GITHUB_RELEASES_URL.to_string())
+            } else {
+                crate::platform::manual_update_download_page_url(&self.config.effective_api_base())
+            };
+            open_external_url(&url);
+            let note = match current_lang() {
+                Lang::Ru => format!("Откройте скачанный .dmg для v{} и перетащите в Программы", manifest.version),
+                Lang::En => format!("Opened download page for v{} — install the new .dmg into Applications", manifest.version),
+            };
+            self.update_status_note = Some(note.clone());
+            self.push_info_toast(note);
+        } else {
+            self.update_busy = true;
+            self.net.send(NetCommand::InstallUpdate(manifest));
         }
     }
 
@@ -2654,19 +2748,6 @@ impl ChatOverlayApp {
         } else {
             layout.header_reserve_y
         };
-        let chat_width = if modal_open {
-            layout.chat_width
-        } else {
-            (layout.chat_width + self.config.chat_width_delta).clamp(300.0 * scale, 840.0 * scale)
-        };
-        let msg_height = if modal_open {
-            layout.msg_height + 45.0 * scale
-        } else {
-            (layout.msg_height + self.config.chat_height_delta).clamp(180.0 * scale, 680.0 * scale)
-        };
-        let input_gap = if is_retro { 0.0 } else { 5.0 * scale };
-        let input_bar_est_h = if is_retro { 42.0 * scale } else { 40.0 * scale };
-
         let target_logical_w = if target.running_and_visible && target.width > 100 {
             (target.width as f32 / ppp).max(640.0)
         } else {
@@ -2677,18 +2758,48 @@ impl ChatOverlayApp {
         } else {
             800.0
         };
-        let min_off_y = -(chat_header_y - 4.0).max(0.0);
-        let max_off_x = (target_logical_w - chat_width - 48.0).max(0.0);
-        let max_off_y = (target_logical_h - chat_header_y - msg_height - 64.0).max(0.0);
-        let chat_off_x = self.config.chat_offset_x.clamp(0.0, max_off_x);
-        let chat_off_y = self.config.chat_offset_y.clamp(min_off_y, max_off_y);
-
         let effective_anchor_pad_x = if chat_era_retro { 0.0 } else { layout.anchor_pad_x };
+
+        let min_w = 300.0 * scale;
+        let max_w = (840.0 * scale).min((target_logical_w - effective_anchor_pad_x - 16.0).max(min_w));
+        let min_h = 180.0 * scale;
+        let max_h = (680.0 * scale).min((target_logical_h - layout.anchor_pad_y - chat_header_y - 96.0 * scale).max(min_h));
+
+        let chat_width = if modal_open {
+            layout.chat_width
+        } else {
+            safe_clamp(layout.chat_width + self.config.chat_width_delta, min_w, max_w)
+        };
+        let msg_height = if modal_open {
+            layout.msg_height + 45.0 * scale
+        } else {
+            safe_clamp(layout.msg_height + self.config.chat_height_delta, min_h, max_h)
+        };
+        let input_gap = if is_retro { 0.0 } else { 5.0 * scale };
+        let input_bar_est_h = if is_retro { 42.0 * scale } else { 40.0 * scale };
+        let active_input_bar_h = if self.last_input_bar_h > 1.0 && !self.chat_collapsed && self.bg_fade > 0.005 {
+            self.last_input_bar_h
+        } else {
+            input_bar_est_h
+        };
+
+        let min_off_y = -(chat_header_y - 4.0).max(0.0);
+        let max_off_x = (target_logical_w - effective_anchor_pad_x - chat_width - 16.0).max(0.0);
+        let max_off_y = (target_logical_h - layout.anchor_pad_y - chat_header_y - msg_height - input_gap - input_bar_est_h - 16.0).max(min_off_y);
+        let chat_off_x = safe_clamp(self.config.chat_offset_x, 0.0, max_off_x);
+        let chat_off_y = safe_clamp(self.config.chat_offset_y, min_off_y, max_off_y);
+
         let pill_base_x = layout.pill_offset_x + (layout.anchor_pad_x - effective_anchor_pad_x);
-        let pill_off_x = (pill_base_x + self.config.pill_offset_x)
-            .clamp(4.0, (target_logical_w - layout.slot_w - 16.0).max(4.0));
-        let pill_off_y = (layout.pill_offset_y + self.config.pill_offset_y)
-            .clamp(0.0, (target_logical_h - layout.pill_h - 16.0).max(0.0));
+        let pill_off_x = safe_clamp(
+            pill_base_x + self.config.pill_offset_x,
+            4.0,
+            (target_logical_w - effective_anchor_pad_x - layout.slot_w - 16.0).max(4.0),
+        );
+        let pill_off_y = safe_clamp(
+            layout.pill_offset_y + self.config.pill_offset_y,
+            0.0,
+            (target_logical_h - layout.anchor_pad_y - layout.pill_h - 16.0).max(0.0),
+        );
 
         let overlay_modal_open = modal_open
             || self.create_group_draft.open
@@ -2697,14 +2808,14 @@ impl ChatOverlayApp {
         let base_w = (chat_off_x + chat_width + 48.0 * scale)
             .max(pill_off_x + layout.slot_w + 56.0 * scale)
             .max(400.0);
-        let base_h = (chat_header_y + chat_off_y + msg_height + input_gap + input_bar_est_h + 120.0 * scale)
+        let base_h = (chat_header_y + chat_off_y + msg_height + input_gap + active_input_bar_h + 120.0 * scale)
             .max(pill_off_y + layout.pill_h + 48.0 * scale)
             .max(430.0);
         let mut desired_w = base_w;
         let mut desired_h = base_h;
         if self.window_edit_mode {
-            desired_w = desired_w.max((target_logical_w - 16.0).clamp(720.0, 2200.0));
-            desired_h = desired_h.max((target_logical_h - 16.0).clamp(520.0, 1400.0));
+            desired_w = desired_w.max((target_logical_w - effective_anchor_pad_x - 4.0).max(720.0));
+            desired_h = desired_h.max((target_logical_h - layout.anchor_pad_y - 4.0).max(520.0));
         } else if self.create_group_draft.open || self.invite_member_modal.group_id.is_some() {
             desired_w = desired_w.max((chat_off_x + 350.0 * scale).min(target_logical_w - 16.0));
             desired_h = desired_h.max((chat_header_y + chat_off_y + 360.0 * scale).min(target_logical_h - 16.0));
@@ -2725,13 +2836,17 @@ impl ChatOverlayApp {
                 .scale_changed_at
                 .map(|t| t.elapsed() >= Duration::from_millis(180))
                 .unwrap_or(true);
-        if (self.last_viewport_size - desired_size).length_sq() > 1.0 && scale_settled {
+        if self.force_viewport_resize || ((self.last_viewport_size - desired_size).length_sq() > 1.0 && scale_settled) {
             self.last_viewport_size = desired_size;
             self.scale_changed_at = None;
+            self.force_viewport_resize = false;
             self.pending_topmost_refresh = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(desired_size));
         } else if self.scale_changed_at.is_some() {
             ctx.request_repaint_after(Duration::from_millis(190));
+        }
+        if ctx.screen_rect().width() + 2.0 < chat_off_x + chat_width {
+            ctx.request_repaint();
         }
 
         let anchor = if !self.config.target_process_name.trim().is_empty() && target.running_and_visible
@@ -3087,6 +3202,7 @@ impl ChatOverlayApp {
                     .order(egui::Order::Background)
                     .constrain(false)
                     .show(ctx, |ui| {
+                        ui.set_width(chat_width);
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let feed_origin = ui.cursor().min;
 
@@ -3909,7 +4025,7 @@ impl ChatOverlayApp {
                                         .ceil();
                                     ui.set_width(inner_w);
                                     ui.set_min_height(fixed_row_h);
-                                    ui.horizontal_centered(|ui| {
+                                    ui.horizontal(|ui| {
                                         let placeholder = match &self.active_tab {
                                             ChatTab::Dm(rid) => {
                                                 let peer = self
@@ -4211,6 +4327,7 @@ impl ChatOverlayApp {
                                     }
                                 });
                                 let input_rect = input_resp.response.rect;
+                                self.last_input_bar_h = input_rect.height();
                                 if is_retro {
                                     ui.painter().line_segment(
                                         [input_rect.left_top(), input_rect.right_top()],
@@ -4850,6 +4967,7 @@ impl ChatOverlayApp {
                                 if self.input_active {
                                     if ctx.input(|i| i.key_pressed(Key::Escape)) {
                                         self.close_input();
+                                        ctx.request_repaint();
                                     } else if submit_on_enter
                                         || ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift)
                                     {
@@ -4857,9 +4975,12 @@ impl ChatOverlayApp {
                                             self.input_text.pop();
                                         }
                                         self.send_current_input();
+                                        ctx.request_repaint();
                                     }
                                 }
                             }
+                        } else {
+                            self.last_input_bar_h = input_bar_est_h;
                         }
                     }); // close chat_overlay_root Area
                 if let Some(feed_rect) = chat_feed_rect_outer {
@@ -4882,17 +5003,31 @@ impl ChatOverlayApp {
                     if self.window_edit_mode {
                         let chat_box_rect = Rect::from_min_size(
                             feed_rect.min,
-                            Vec2::new(chat_width, msg_height + input_gap + input_bar_est_h),
+                            Vec2::new(chat_width, msg_height + input_gap + active_input_bar_h),
                         );
+                        let edit_bounds = WindowEditBounds {
+                            layout,
+                            target_logical_w,
+                            target_logical_h,
+                            effective_anchor_pad_x,
+                            chat_header_y,
+                            chat_off_x,
+                            chat_off_y,
+                            min_w,
+                            max_w,
+                            min_h,
+                            max_h,
+                            min_off_y,
+                            input_gap,
+                            input_bar_h: active_input_bar_h,
+                        };
                         self.render_window_edit_overlay(
                             ctx,
                             scale,
                             btn_rounding,
                             chat_box_rect,
                             pill_rect,
-                            &layout,
-                            target_logical_w,
-                            target_logical_h,
+                            &edit_bounds,
                             &mut click_rects,
                             &mut hover_rects,
                         );
@@ -4954,11 +5089,16 @@ impl ChatOverlayApp {
                                             .color(Color32::WHITE),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let btn_txt = if crate::platform::uses_manual_browser_update() {
+                                            t("Скачать", "Download")
+                                        } else {
+                                            t("Обновить", "Update")
+                                        };
                                         if !self.update_busy
                                             && ui
                                                 .add(
                                                     egui::Button::new(
-                                                        RichText::new(t("Обновить", "Update"))
+                                                        RichText::new(btn_txt)
                                                             .font(semibold_font(11.5 * scale))
                                                             .color(Color32::WHITE),
                                                     )
@@ -4967,8 +5107,7 @@ impl ChatOverlayApp {
                                                 )
                                                 .clicked()
                                         {
-                                            self.update_busy = true;
-                                            self.net.send(NetCommand::InstallUpdate(manifest.clone()));
+                                            self.trigger_update_action(manifest.clone());
                                         }
                                     });
                                 });
@@ -6870,19 +7009,26 @@ impl ChatOverlayApp {
         btn_rounding: CornerRadius,
         chat_rect: Rect,
         pill_rect: Rect,
-        layout: &OverlayLayoutMetrics,
-        target_logical_w: f32,
-        target_logical_h: f32,
+        bounds: &WindowEditBounds,
         click_rects: &mut Vec<Rect>,
         hover_rects: &mut Vec<Rect>,
     ) {
         let mut finish_edit = false;
         let mut back_to_settings = false;
         let mut reset_layout = false;
-        let mut changed_dragging = false;
 
-        let handle_t = 8.0 * scale;
+        let handle_t = 9.0 * scale;
+        let corner_t = 14.0 * scale;
         let screen_min = ctx.screen_rect().min;
+        let layout = &bounds.layout;
+        let pointer_down = ctx.input(|i| i.pointer.primary_down());
+        let pointer_pos = ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()));
+
+        if !pointer_down && self.window_edit_drag.is_some() {
+            self.window_edit_drag = None;
+            self.config.save();
+        }
+
         let edit_area = egui::Area::new(egui::Id::new("window_edit_overlay_handles"))
             .fixed_pos(Pos2::ZERO)
             .order(egui::Order::Foreground)
@@ -6912,26 +7058,45 @@ impl ChatOverlayApp {
                     Stroke::new(2.0_f32, Color32::from_rgb(0x60, 0xA5, 0xFA)),
                     egui::StrokeKind::Outside,
                 );
+
+                let mut begin_drag_if_needed = |kind: WindowEditDragKind, resp: &egui::Response| {
+                    if resp.drag_started() || (resp.dragged() && self.window_edit_drag.is_none()) {
+                        let start_p = pointer_pos
+                            .or_else(|| resp.interact_pointer_pos())
+                            .unwrap_or(chat_rect.center());
+                        self.window_edit_drag = Some(WindowEditDrag {
+                            kind,
+                            start_pointer: start_p,
+                            orig_off_x: bounds.chat_off_x,
+                            orig_off_y: bounds.chat_off_y,
+                            orig_w_delta: safe_clamp(
+                                self.config.chat_width_delta,
+                                bounds.min_w - layout.chat_width,
+                                bounds.max_w - layout.chat_width,
+                            ),
+                            orig_h_delta: safe_clamp(
+                                self.config.chat_height_delta,
+                                bounds.min_h - layout.msg_height,
+                                bounds.max_h - layout.msg_height,
+                            ),
+                            orig_pill_x: self.config.pill_offset_x,
+                            orig_pill_y: self.config.pill_offset_y,
+                        });
+                    }
+                };
+
                 let pill_drag_resp = ui
                     .interact(
                         pill_rect.expand(2.0),
                         egui::Id::new("win_edit_drag_pill"),
                         egui::Sense::drag(),
                     )
-                    .on_hover_cursor(if ui.input(|i| i.pointer.primary_down()) {
+                    .on_hover_cursor(if pointer_down {
                         egui::CursorIcon::Grabbing
                     } else {
                         egui::CursorIcon::Grab
                     });
-                if pill_drag_resp.dragged() {
-                    let d = pill_drag_resp.drag_delta();
-                    self.config.pill_offset_x += d.x;
-                    self.config.pill_offset_y += d.y;
-                    changed_dragging = true;
-                }
-                if pill_drag_resp.drag_stopped() {
-                    self.config.save();
-                }
+                begin_drag_if_needed(WindowEditDragKind::Pill, &pill_drag_resp);
 
                 // Body move drag for chat window
                 let body_drag_rect = chat_rect.shrink(handle_t);
@@ -6942,133 +7107,195 @@ impl ChatOverlayApp {
                             egui::Id::new("win_edit_drag_body"),
                             egui::Sense::drag(),
                         )
-                        .on_hover_cursor(if ui.input(|i| i.pointer.primary_down()) {
+                        .on_hover_cursor(if pointer_down {
                             egui::CursorIcon::Grabbing
                         } else {
                             egui::CursorIcon::Grab
                         });
-                    if resp.dragged() {
-                        let d = resp.drag_delta();
-                        self.config.chat_offset_x += d.x;
-                        self.config.chat_offset_y += d.y;
-                        changed_dragging = true;
-                    }
-                    if resp.drag_stopped() {
-                        self.config.save();
-                    }
+                    begin_drag_if_needed(WindowEditDragKind::Body, &resp);
                 }
 
-                // Right edge resize
+                // Edges (inset by corner_t so corners take clean priority)
                 let right_r = Rect::from_min_max(
-                    Pos2::new(chat_rect.right() - handle_t, chat_rect.top() + handle_t),
-                    Pos2::new(chat_rect.right() + handle_t, chat_rect.bottom() - handle_t),
+                    Pos2::new(chat_rect.right() - handle_t, chat_rect.top() + corner_t),
+                    Pos2::new(chat_rect.right() + handle_t, chat_rect.bottom() - corner_t),
                 );
                 let right_resp = ui
                     .interact(right_r, egui::Id::new("win_edit_resize_e"), egui::Sense::drag())
                     .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-                if right_resp.dragged() {
-                    self.config.chat_width_delta += right_resp.drag_delta().x;
-                    changed_dragging = true;
-                }
-                if right_resp.drag_stopped() {
-                    self.config.save();
-                }
+                begin_drag_if_needed(WindowEditDragKind::ResizeE, &right_resp);
 
-                // Left edge resize
                 let left_r = Rect::from_min_max(
-                    Pos2::new(chat_rect.left() - handle_t, chat_rect.top() + handle_t),
-                    Pos2::new(chat_rect.left() + handle_t, chat_rect.bottom() - handle_t),
+                    Pos2::new(chat_rect.left() - handle_t, chat_rect.top() + corner_t),
+                    Pos2::new(chat_rect.left() + handle_t, chat_rect.bottom() - corner_t),
                 );
                 let left_resp = ui
                     .interact(left_r, egui::Id::new("win_edit_resize_w"), egui::Sense::drag())
                     .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-                if left_resp.dragged() {
-                    let dx = left_resp.drag_delta().x;
-                    let prev_w = self.config.chat_width_delta;
-                    let next_w = (prev_w - dx).clamp(-170.0 * scale, 360.0 * scale);
-                    self.config.chat_offset_x += prev_w - next_w;
-                    self.config.chat_width_delta = next_w;
-                    changed_dragging = true;
-                }
-                if left_resp.drag_stopped() {
-                    self.config.save();
-                }
+                begin_drag_if_needed(WindowEditDragKind::ResizeW, &left_resp);
 
-                // Bottom edge resize
                 let bottom_r = Rect::from_min_max(
-                    Pos2::new(chat_rect.left() + handle_t, chat_rect.bottom() - handle_t),
-                    Pos2::new(chat_rect.right() - handle_t, chat_rect.bottom() + handle_t),
+                    Pos2::new(chat_rect.left() + corner_t, chat_rect.bottom() - handle_t),
+                    Pos2::new(chat_rect.right() - corner_t, chat_rect.bottom() + handle_t),
                 );
                 let bottom_resp = ui
                     .interact(bottom_r, egui::Id::new("win_edit_resize_s"), egui::Sense::drag())
                     .on_hover_cursor(egui::CursorIcon::ResizeVertical);
-                if bottom_resp.dragged() {
-                    self.config.chat_height_delta += bottom_resp.drag_delta().y;
-                    changed_dragging = true;
-                }
-                if bottom_resp.drag_stopped() {
-                    self.config.save();
-                }
+                begin_drag_if_needed(WindowEditDragKind::ResizeS, &bottom_resp);
 
-                // Top edge resize
                 let top_r = Rect::from_min_max(
-                    Pos2::new(chat_rect.left() + handle_t, chat_rect.top() - handle_t),
-                    Pos2::new(chat_rect.right() - handle_t, chat_rect.top() + handle_t),
+                    Pos2::new(chat_rect.left() + corner_t, chat_rect.top() - handle_t),
+                    Pos2::new(chat_rect.right() - corner_t, chat_rect.top() + handle_t),
                 );
                 let top_resp = ui
                     .interact(top_r, egui::Id::new("win_edit_resize_n"), egui::Sense::drag())
                     .on_hover_cursor(egui::CursorIcon::ResizeVertical);
-                if top_resp.dragged() {
-                    let dy = top_resp.drag_delta().y;
-                    let prev_h = self.config.chat_height_delta;
-                    let next_h = (prev_h - dy).clamp(-150.0 * scale, 350.0 * scale);
-                    self.config.chat_offset_y += prev_h - next_h;
-                    self.config.chat_height_delta = next_h;
-                    changed_dragging = true;
-                }
-                if top_resp.drag_stopped() {
-                    self.config.save();
-                }
+                begin_drag_if_needed(WindowEditDragKind::ResizeN, &top_resp);
 
-                // Bottom-Right diagonal resize
-                let br_r = Rect::from_center_size(chat_rect.right_bottom(), Vec2::splat(handle_t * 2.2));
-                let br_resp = ui
-                    .interact(br_r, egui::Id::new("win_edit_resize_se"), egui::Sense::drag())
+                // Four corner handles
+                let se_r = Rect::from_center_size(chat_rect.right_bottom(), Vec2::splat(corner_t * 1.6));
+                let se_resp = ui
+                    .interact(se_r, egui::Id::new("win_edit_resize_se"), egui::Sense::drag())
                     .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
-                if br_resp.dragged() {
-                    let d = br_resp.drag_delta();
-                    self.config.chat_width_delta += d.x;
-                    self.config.chat_height_delta += d.y;
-                    changed_dragging = true;
-                }
-                if br_resp.drag_stopped() {
-                    self.config.save();
-                }
+                begin_drag_if_needed(WindowEditDragKind::ResizeSE, &se_resp);
+
+                let sw_r = Rect::from_center_size(chat_rect.left_bottom(), Vec2::splat(corner_t * 1.6));
+                let sw_resp = ui
+                    .interact(sw_r, egui::Id::new("win_edit_resize_sw"), egui::Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeNeSw);
+                begin_drag_if_needed(WindowEditDragKind::ResizeSW, &sw_resp);
+
+                let ne_r = Rect::from_center_size(chat_rect.right_top(), Vec2::splat(corner_t * 1.6));
+                let ne_resp = ui
+                    .interact(ne_r, egui::Id::new("win_edit_resize_ne"), egui::Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeNeSw);
+                begin_drag_if_needed(WindowEditDragKind::ResizeNE, &ne_resp);
+
+                let nw_r = Rect::from_center_size(chat_rect.left_top(), Vec2::splat(corner_t * 1.6));
+                let nw_resp = ui
+                    .interact(nw_r, egui::Id::new("win_edit_resize_nw"), egui::Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+                begin_drag_if_needed(WindowEditDragKind::ResizeNW, &nw_resp);
             });
 
-        if changed_dragging {
-            self.config.chat_width_delta = self.config.chat_width_delta.clamp(-170.0 * scale, 360.0 * scale);
-            self.config.chat_height_delta = self.config.chat_height_delta.clamp(-150.0 * scale, 350.0 * scale);
-            self.config.chat_offset_x = self
-                .config
-                .chat_offset_x
-                .clamp(0.0, (target_logical_w - 320.0 * scale).max(0.0));
-            self.config.chat_offset_y = self
-                .config
-                .chat_offset_y
-                .clamp(-(layout.header_reserve_y - 4.0).max(0.0), (target_logical_h - 240.0 * scale).max(0.0));
-            let min_pill_dx = -(layout.pill_offset_x - 4.0);
-            let max_pill_dx = (target_logical_w - layout.pill_offset_x - layout.slot_w - 12.0).max(0.0);
-            let min_pill_dy = -layout.pill_offset_y;
-            let max_pill_dy = (target_logical_h - layout.pill_offset_y - layout.pill_h - 12.0).max(0.0);
-            self.config.pill_offset_x = self.config.pill_offset_x.clamp(min_pill_dx, max_pill_dx);
-            self.config.pill_offset_y = self.config.pill_offset_y.clamp(min_pill_dy, max_pill_dy);
+        if let (Some(drag), Some(cur_p)) = (self.window_edit_drag, pointer_pos) {
+            if pointer_down {
+                let d = cur_p - drag.start_pointer;
+                let orig_w = safe_clamp(layout.chat_width + drag.orig_w_delta, bounds.min_w, bounds.max_w);
+                let orig_h = safe_clamp(layout.msg_height + drag.orig_h_delta, bounds.min_h, bounds.max_h);
+                let max_right_edge = (bounds.target_logical_w - bounds.effective_anchor_pad_x - 16.0).max(bounds.min_w);
+                let max_bottom_edge = (bounds.target_logical_h
+                    - layout.anchor_pad_y
+                    - bounds.chat_header_y
+                    - bounds.input_gap
+                    - bounds.input_bar_h
+                    - 16.0)
+                    .max(bounds.min_off_y + bounds.min_h);
+
+                let mut new_off_x = drag.orig_off_x;
+                let mut new_off_y = drag.orig_off_y;
+                let mut new_w = orig_w;
+                let mut new_h = orig_h;
+
+                let resize_east = |dx: f32| -> f32 {
+                    let max_e = (max_right_edge - drag.orig_off_x).min(bounds.max_w).max(bounds.min_w);
+                    safe_clamp(orig_w + dx, bounds.min_w, max_e)
+                };
+                let resize_west = |dx: f32| -> (f32, f32) {
+                    let fixed_right = (drag.orig_off_x + orig_w).min(max_right_edge);
+                    let max_w_from_left = (fixed_right).min(bounds.max_w).max(bounds.min_w);
+                    let w = safe_clamp(orig_w - dx, bounds.min_w, max_w_from_left);
+                    let x = (fixed_right - w).max(0.0);
+                    (x, w)
+                };
+                let resize_south = |dy: f32| -> f32 {
+                    let max_s = (max_bottom_edge - drag.orig_off_y).min(bounds.max_h).max(bounds.min_h);
+                    safe_clamp(orig_h + dy, bounds.min_h, max_s)
+                };
+                let resize_north = |dy: f32| -> (f32, f32) {
+                    let fixed_bottom = (drag.orig_off_y + orig_h).min(max_bottom_edge);
+                    let max_h_from_top = (fixed_bottom - bounds.min_off_y).min(bounds.max_h).max(bounds.min_h);
+                    let h = safe_clamp(orig_h - dy, bounds.min_h, max_h_from_top);
+                    let y = (fixed_bottom - h).max(bounds.min_off_y);
+                    (y, h)
+                };
+
+                match drag.kind {
+                    WindowEditDragKind::Pill => {
+                        let min_pill_dx = -(layout.pill_offset_x - 4.0);
+                        let max_pill_dx = (bounds.target_logical_w
+                            - bounds.effective_anchor_pad_x
+                            - layout.pill_offset_x
+                            - layout.slot_w
+                            - 16.0)
+                            .max(min_pill_dx);
+                        let min_pill_dy = -layout.pill_offset_y;
+                        let max_pill_dy = (bounds.target_logical_h
+                            - layout.anchor_pad_y
+                            - layout.pill_offset_y
+                            - layout.pill_h
+                            - 16.0)
+                            .max(min_pill_dy);
+                        self.config.pill_offset_x = safe_clamp(drag.orig_pill_x + d.x, min_pill_dx, max_pill_dx);
+                        self.config.pill_offset_y = safe_clamp(drag.orig_pill_y + d.y, min_pill_dy, max_pill_dy);
+                    }
+                    WindowEditDragKind::Body => {
+                        let max_x = (max_right_edge - orig_w).max(0.0);
+                        let max_y = (max_bottom_edge - orig_h).max(bounds.min_off_y);
+                        new_off_x = safe_clamp(drag.orig_off_x + d.x, 0.0, max_x);
+                        new_off_y = safe_clamp(drag.orig_off_y + d.y, bounds.min_off_y, max_y);
+                    }
+                    WindowEditDragKind::ResizeE => {
+                        new_w = resize_east(d.x);
+                    }
+                    WindowEditDragKind::ResizeW => {
+                        (new_off_x, new_w) = resize_west(d.x);
+                    }
+                    WindowEditDragKind::ResizeS => {
+                        new_h = resize_south(d.y);
+                    }
+                    WindowEditDragKind::ResizeN => {
+                        (new_off_y, new_h) = resize_north(d.y);
+                    }
+                    WindowEditDragKind::ResizeSE => {
+                        new_w = resize_east(d.x);
+                        new_h = resize_south(d.y);
+                    }
+                    WindowEditDragKind::ResizeSW => {
+                        (new_off_x, new_w) = resize_west(d.x);
+                        new_h = resize_south(d.y);
+                    }
+                    WindowEditDragKind::ResizeNE => {
+                        new_w = resize_east(d.x);
+                        (new_off_y, new_h) = resize_north(d.y);
+                    }
+                    WindowEditDragKind::ResizeNW => {
+                        (new_off_x, new_w) = resize_west(d.x);
+                        (new_off_y, new_h) = resize_north(d.y);
+                    }
+                }
+
+                if drag.kind != WindowEditDragKind::Pill {
+                    self.config.chat_offset_x = new_off_x;
+                    self.config.chat_offset_y = new_off_y;
+                    self.config.chat_width_delta = new_w - layout.chat_width;
+                    self.config.chat_height_delta = new_h - layout.msg_height;
+                }
+                ctx.request_repaint();
+            }
         }
 
-        let bar_y = if chat_rect.top() > screen_min.y + layout.header_reserve_y + 30.0 * scale {
-            chat_rect.top() - 32.0 * scale
+        let max_bar_x = (screen_min.x + bounds.target_logical_w - bounds.effective_anchor_pad_x - 360.0 * scale)
+            .max(screen_min.x + 8.0);
+        let bar_x = safe_clamp(chat_rect.left(), screen_min.x + 8.0, max_bar_x);
+        let max_bar_y = (screen_min.y + bounds.target_logical_h - layout.anchor_pad_y - 34.0 * scale)
+            .max(screen_min.y + 8.0);
+        let bar_y = if chat_rect.top() > screen_min.y + bounds.chat_header_y + 38.0 * scale {
+            chat_rect.top() - 38.0 * scale
+        } else if chat_rect.bottom() + 44.0 * scale <= screen_min.y + bounds.target_logical_h - layout.anchor_pad_y {
+            chat_rect.bottom() + 10.0 * scale
         } else {
-            chat_rect.bottom() + 6.0 * scale
+            safe_clamp(chat_rect.top() + 8.0 * scale, screen_min.y + 8.0, max_bar_y)
         };
         let bar_palette = overlay_palette();
         let bar_shadow = if is_retro_ui() {
@@ -7082,7 +7309,7 @@ impl ChatOverlayApp {
             }
         };
         let bar_area = egui::Area::new(egui::Id::new("window_edit_toolbar"))
-            .fixed_pos(Pos2::new(chat_rect.left(), bar_y))
+            .fixed_pos(Pos2::new(bar_x, bar_y))
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
                 egui::Frame::NONE
@@ -7160,20 +7387,28 @@ impl ChatOverlayApp {
             self.config.chat_height_delta = 0.0;
             self.config.pill_offset_x = 0.0;
             self.config.pill_offset_y = 0.0;
+            self.window_edit_drag = None;
             self.config.save();
+            ctx.request_repaint();
         }
         if back_to_settings {
             self.config.save();
             self.window_edit_mode = false;
+            self.window_edit_drag = None;
+            self.force_viewport_resize = true;
             self.modal = ModalPanel::Settings;
             self.pending_ui_scale = Some(self.config.ui_scale);
             self.win32.focus_overlay();
+            ctx.request_repaint();
         } else if finish_edit || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.config.save();
             self.window_edit_mode = false;
+            self.window_edit_drag = None;
+            self.force_viewport_resize = true;
             if self.modal == ModalPanel::None {
                 self.win32.return_focus_to_game();
             }
+            ctx.request_repaint();
         }
     }
 
@@ -8534,11 +8769,19 @@ impl ChatOverlayApp {
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let ver_tip = if let Some(ref m) = self.available_update {
-                        format!(
-                            "{} v{}",
-                            t("Нажмите, чтобы установить обновление", "Click to install update"),
-                            m.version
-                        )
+                        if crate::platform::uses_manual_browser_update() {
+                            format!(
+                                "{} v{}",
+                                t("Нажмите, чтобы скачать обновление с сайта", "Click to download update from website"),
+                                m.version
+                            )
+                        } else {
+                            format!(
+                                "{} v{}",
+                                t("Нажмите, чтобы установить обновление", "Click to install update"),
+                                m.version
+                            )
+                        }
                     } else if let Some(ref note) = self.update_status_note {
                         format!(
                             "{note}\n{}",
@@ -8549,8 +8792,7 @@ impl ChatOverlayApp {
                     };
                     if show_extend_hover_tip(ver_resp, &ver_tip, scale).clicked() {
                         if let Some(manifest) = self.available_update.clone() {
-                            self.update_busy = true;
-                            self.net.send(NetCommand::InstallUpdate(manifest));
+                            self.trigger_update_action(manifest);
                         } else {
                             self.update_busy = true;
                             self.update_status_note =
@@ -9456,6 +9698,8 @@ impl ChatOverlayApp {
                                 {
                                     self.modal = ModalPanel::None;
                                     self.window_edit_mode = true;
+                                    self.window_edit_drag = None;
+                                    self.force_viewport_resize = true;
                                     self.chat_collapsed = false;
                                 }
                                 if ui
@@ -9677,11 +9921,16 @@ impl ChatOverlayApp {
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if let Some(manifest) = self.available_update.clone() {
+                                        let verb = if crate::platform::uses_manual_browser_update() {
+                                            t("Скачать", "Download")
+                                        } else {
+                                            t("Установить", "Install")
+                                        };
                                         if ui
                                             .add_enabled(
                                                 !self.update_busy,
                                                 egui::Button::new(
-                                                    RichText::new(format!("{} v{}", t("Установить", "Install"), manifest.version))
+                                                    RichText::new(format!("{verb} v{}", manifest.version))
                                                         .font(semibold_font(11.0 * scale))
                                                         .color(Color32::WHITE),
                                                 )
@@ -9690,8 +9939,7 @@ impl ChatOverlayApp {
                                             )
                                             .clicked()
                                         {
-                                            self.update_busy = true;
-                                            self.net.send(NetCommand::InstallUpdate(manifest));
+                                            self.trigger_update_action(manifest);
                                         }
                                     } else if ui
                                         .add_enabled(
@@ -12583,6 +12831,9 @@ mod tests {
             invite_member_modal: InviteMemberModal::default(),
             settings_tab: SettingsTab::Profile,
             window_edit_mode: false,
+            window_edit_drag: None,
+            force_viewport_resize: false,
+            last_input_bar_h: 0.0,
             context_menu: None,
             modal: ModalPanel::None,
             report_draft: None,
@@ -14063,5 +14314,104 @@ mod tests {
         app.modal = ModalPanel::Settings;
         let mut t = 1.0_f64;
         step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+    }
+
+    #[test]
+    fn input_bar_shrinks_back_after_sending_multiline_message() {
+        let ctx = egui::Context::default();
+        let (mut app, _cmd_rx) = make_test_app(&ctx);
+        app.config.chat_era = ChatEra::Standard;
+        app.config.ui_scale = 1.0;
+        app.input_active = true;
+        app.input_text.clear();
+
+        let mut t = 1.0_f64;
+        step_frames(&ctx, &mut app, &mut t, 3, vec![]);
+        let single_line_h = app.last_input_bar_h;
+        assert!(single_line_h > 20.0 && single_line_h < 60.0, "Unexpected 1-line bar height: {single_line_h}");
+
+        // Type a long multi-line message that wraps into 3+ lines
+        app.input_text = "Это очень длинное тестовое сообщение которое точно перенесётся на несколько строк внутри строки ввода оверлея чата".repeat(2);
+        step_frames(&ctx, &mut app, &mut t, 3, vec![]);
+        let multi_line_h = app.last_input_bar_h;
+        assert!(
+            multi_line_h > single_line_h + 18.0,
+            "Input bar should grow for multiline text (single={single_line_h}, multi={multi_line_h})"
+        );
+
+        // Send via Enter -> input_text clears and input bar must shrink cleanly back to 1-line height
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            1,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.input_text.is_empty(), "Message should have been sent and cleared");
+        app.bg_fade = 1.0;
+        step_frames(&ctx, &mut app, &mut t, 3, vec![]);
+        let after_send_h = app.last_input_bar_h;
+        assert!(
+            (after_send_h - single_line_h).abs() < 1.5,
+            "Input bar did not shrink back after sending: single={single_line_h}, multi={multi_line_h}, after={after_send_h}"
+        );
+    }
+
+    #[test]
+    fn window_edit_drag_and_resize_respect_bounds_without_squishing() {
+        let ctx = egui::Context::default();
+        let (mut app, _cmd_rx) = make_test_app(&ctx);
+        app.config.ui_scale = 1.0;
+        app.window_edit_mode = true;
+        let mut t = 1.0_f64;
+        step_frames(&ctx, &mut app, &mut t, 3, vec![]);
+
+        // Drag far right past the screen edge -> chat_offset_x clamps without squishing chat width
+        let drag_start = Pos2::new(200.0, 200.0);
+        app.window_edit_drag = Some(WindowEditDrag {
+            kind: WindowEditDragKind::Body,
+            start_pointer: drag_start,
+            orig_off_x: 0.0,
+            orig_off_y: 0.0,
+            orig_w_delta: 0.0,
+            orig_h_delta: 0.0,
+            orig_pill_x: 0.0,
+            orig_pill_y: 0.0,
+        });
+        let events = vec![
+            egui::Event::PointerMoved(Pos2::new(2200.0, 200.0)),
+            egui::Event::PointerButton {
+                pos: Pos2::new(2200.0, 200.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        step_frames(&ctx, &mut app, &mut t, 2, events);
+        let root_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("chat_overlay_root")))
+            .expect("chat root rect");
+        assert!(
+            (root_rect.width() - BASE_CHAT_WIDTH).abs() < 2.0,
+            "Chat width must remain full ({BASE_CHAT_WIDTH}) when dragged right, got {}",
+            root_rect.width()
+        );
+        let target_state = app.win32.query_target_window(&app.config.target_process_name);
+        let expected_max_w = if target_state.running_and_visible && target_state.width > 100 {
+            (target_state.width as f32 / ctx.pixels_per_point().max(0.5)).max(640.0)
+        } else {
+            1280.0
+        };
+        assert!(
+            app.config.chat_offset_x + BASE_CHAT_WIDTH <= expected_max_w,
+            "Chat right edge ({}) must stay inside target bounds ({expected_max_w})",
+            app.config.chat_offset_x + BASE_CHAT_WIDTH
+        );
     }
 }

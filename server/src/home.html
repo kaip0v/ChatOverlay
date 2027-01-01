@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>ChatOverlay — Портативный чат-оверлей для Windows</title>
+  <title>ChatOverlay — Портативный чат-оверлей для Windows и macOS</title>
   <link rel="icon" href="/favicon.ico?v=0.1.8-app" sizes="any" />
   <link rel="icon" href="/logo.svg?v=0.1.8-app" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=0.1.8-app" />
@@ -64,7 +64,7 @@
 
         <div class="hero-fade-group">
           <p class="hero-subtitle" data-i18n="home.subtitle">
-            Портативный чат-оверлей для Windows поверх Roblox — общайтесь с игроками вашего сервера, пока клики свободно проходят сквозь пустой фон прямо в игру.
+            Портативный чат-оверлей для Windows и macOS поверх Roblox — общайтесь с игроками вашего сервера, пока клики свободно проходят сквозь пустой фон прямо в игру.
           </p>
 
           <div class="hero-actions">
@@ -74,7 +74,7 @@
                 <polyline points="7 10 12 15 17 10"/>
                 <line x1="12" y1="15" x2="12" y2="3"/>
               </svg>
-              <span data-i18n="home.dl">Скачать ChatOverlay.exe</span>
+              <span id="heroDownloadLabel">Скачать ChatOverlay</span>
             </a>
             <a id="btnGithubReleases" href="https://github.com/kaip0v/ChatOverlay" class="btn-glass" target="_blank" rel="noopener noreferrer">
               <span data-i18n="home.github_star">⭐ Поставить звёздочку на GitHub</span>
@@ -86,7 +86,7 @@
             <span class="meta-sep" aria-hidden="true">·</span>
             <span id="relSize">—</span>
             <span class="meta-sep" aria-hidden="true">·</span>
-            <span>Windows 10/11</span>
+            <span id="heroOsSummary">Windows 10/11 · macOS</span>
             <span class="meta-sep" aria-hidden="true">·</span>
             <span data-i18n="home.no_installer">Без установщика и WebView2</span>
           </div>
@@ -246,7 +246,7 @@
               </div>
               <h3 class="step-title" data-i18n="home.step1_t">Один файл без установки</h3>
             </div>
-            <p class="step-desc" data-i18n="home.step1_d">Работает без установщика и без WebView2 — достаточно скачать один файл для Windows 10/11 и сразу запустить.</p>
+            <p class="step-desc" data-i18n="home.step1_d">Работает без установщика и без WebView2 — достаточно скачать файл для Windows или macOS и сразу запустить.</p>
           </article>
 
           <article class="surface-card step-card step-blue reveal-step">
@@ -278,15 +278,37 @@
           </article>
         </div>
 
-        <aside class="smartscreen-note">
-          <div class="smartscreen-icon" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-            </svg>
+        <aside class="smartscreen-note launch-guide-card" id="launchGuideCard">
+          <div class="launch-guide-top">
+            <div class="launch-guide-head">
+              <div class="smartscreen-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                </svg>
+              </div>
+              <span class="launch-guide-title" data-i18n="home.guide_title">Памятка первого запуска</span>
+            </div>
+            <div class="launch-guide-tabs" role="tablist" aria-label="Памятка по платформам">
+              <button type="button" class="launch-guide-tab is-active" id="guideTabWin" role="tab" aria-selected="true" data-guide-os="windows">Windows</button>
+              <button type="button" class="launch-guide-tab" id="guideTabMac" role="tab" aria-selected="false" data-guide-os="macos">macOS</button>
+            </div>
           </div>
-          <div data-i18n-html="home.smartscreen_html">
+
+          <div class="launch-guide-body" id="guideBodyWin" data-i18n-html="home.smartscreen_html">
             <strong>Windows SmartScreen</strong> может показать предупреждение при первом запуске — это обычная реакция системы на программы без платного сертификата Microsoft.
             <span class="smartscreen-action">Нажмите «Подробнее» → «Выполнить в любом случае»</span> или изучите проект на <a href="https://github.com/kaip0v/ChatOverlay" class="inline-link" target="_blank" rel="noopener noreferrer">GitHub</a>.
+          </div>
+
+          <div class="launch-guide-body hidden" id="guideBodyMac">
+            <ol class="guide-steps-list">
+              <li data-i18n-html="home.mac_step1_html">Откройте <code>.dmg</code> и перетащите <strong>ChatOverlay.app</strong> в папку <strong>«Программы» (Applications)</strong>.</li>
+              <li data-i18n-html="home.mac_step2_html">При первом запуске нажмите <strong>Control + клик (ПКМ) → «Открыть»</strong>. Если macOS предупредит о разработчике или повреждении файла, выполните в Терминале:</li>
+            </ol>
+            <div class="cmd-copy-row">
+              <code class="cmd-copy-code">xattr -cr /Applications/ChatOverlay.app</code>
+              <button type="button" class="btn-copy-cmd" id="btnCopyGuideMacCmd" data-i18n="cab.copy">Копировать</button>
+            </div>
+            <p class="guide-perm-note" data-i18n-html="home.mac_step3_html">Для работы поверх игры включите ChatOverlay в <strong>Системные настройки → Конфиденциальность и безопасность → «Универсальный доступ»</strong> и <strong>«Мониторинг ввода»</strong> (для клавиши <code>/</code>). Если Roblox открыт на весь экран в отдельном Space, переключите его в оконный / borderless режим.</p>
           </div>
         </aside>
       </section>
@@ -325,7 +347,7 @@
                   <polyline points="7 10 12 15 17 10"/>
                   <line x1="12" y1="15" x2="12" y2="3"/>
                 </svg>
-                <span data-i18n="home.dl">Скачать ChatOverlay.exe</span>
+                <span id="bottomDownloadLabel">Скачать ChatOverlay</span>
               </a>
             </div>
           </div>
@@ -341,7 +363,7 @@
             <img src="/logo.svg?v=0.1.8-app" class="brand-logo" alt="ChatOverlay" width="26" height="26" />
             <div class="footer-brand-text">
               <span class="footer-brand-name">ChatOverlay</span>
-              <span class="footer-brand-sub" data-i18n="footer.sub">Чат-оверлей для Windows поверх Roblox</span>
+              <span class="footer-brand-sub" data-i18n="footer.sub">Чат-оверлей для Windows и macOS поверх Roblox</span>
             </div>
           </div>
 
@@ -355,7 +377,7 @@
         </div>
 
         <p class="footer-closing" data-i18n-html="footer.closing_html">
-          Работает в фоне <span class="footer-dot" aria-hidden="true">·</span> Не требует установки <span class="footer-dot" aria-hidden="true">·</span> Windows 10/11
+          Работает в фоне <span class="footer-dot" aria-hidden="true">·</span> Без установщика <span class="footer-dot" aria-hidden="true">·</span> Windows 10/11 и macOS
         </p>
 
         <div class="footer-legal tabular">
@@ -364,13 +386,118 @@
               <span class="status-dot" aria-hidden="true"></span>
               <span data-i18n="footer.status">сервис онлайн</span>
             </span>
-            <span id="footerReleaseMeta">Windows 10/11 · ChatOverlay</span>
-            <span>© 2026 ChatOverlay</span>
+            <span id="footerReleaseMeta">Windows 10/11 · macOS · ChatOverlay</span>
+            <span>© 2026–2027 ChatOverlay</span>
           </div>
           <span>Made with ♡ by @kaip0v</span>
         </div>
       </div>
     </footer>
+  </div>
+
+  <!-- BLURRED PLATFORM DOWNLOAD MODAL -->
+  <div id="downloadModalBackdrop" class="dl-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dlModalTitle">
+    <div class="dl-modal-dialog" id="downloadModalDialog">
+      <div class="dl-modal-head">
+        <div class="dl-modal-brand">
+          <img src="/logo.svg?v=0.1.8-app" class="brand-logo" alt="ChatOverlay" width="28" height="28" />
+          <div>
+            <div class="dl-modal-title-row">
+              <h2 class="dl-modal-title" id="dlModalTitle" data-i18n="home.modal_title">Скачать ChatOverlay</h2>
+              <span class="tag tag-mint tabular" id="dlModalVersion">v0.1.16</span>
+            </div>
+            <p class="dl-modal-sub" id="dlModalSubtitle" data-i18n="home.modal_sub">Выберите вашу операционную систему или скачайте готовую сборку</p>
+          </div>
+        </div>
+        <button type="button" class="dl-modal-close" id="btnCloseDownloadModal" aria-label="Закрыть">×</button>
+      </div>
+
+      <div class="dl-os-tabs" role="tablist" aria-label="Операционная система">
+        <button type="button" class="dl-os-tab is-active" id="dlTabWindows" role="tab" aria-selected="true" data-dl-os="windows">
+          <svg class="dl-os-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M3 5.45L10.94 4.3v7.1H3V5.45zm8.86-1.28L21 2.8v8.6h-9.14V4.17zM3 12.6h7.94v7.1L3 18.55V12.6zm8.86 0H21v8.6l-9.14-1.37V12.6z"/>
+          </svg>
+          <span class="dl-os-label">Windows</span>
+          <span class="dl-os-detected hidden" id="dlDetectedWin" data-i18n="home.your_os">Ваша ОС</span>
+        </button>
+
+        <button type="button" class="dl-os-tab" id="dlTabMacos" role="tab" aria-selected="false" data-dl-os="macos">
+          <svg class="dl-os-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M16.365 1.43c0 1.14-.493 2.27-1.177 3.08-.744.9-1.99 1.57-2.987 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.572-2.27 1.206-2.98.804-.94 2.142-1.64 3.248-1.68.03.13.05.28.05.43zm4.565 15.71c-.03.07-.463 1.58-1.518 3.12-.945 1.34-1.94 2.71-3.43 2.71-1.517 0-1.9-.88-3.63-.88-1.698 0-2.302.91-3.67.91-1.377 0-2.332-1.26-3.428-2.8-1.287-1.82-2.323-4.63-2.323-7.28 0-4.28 2.797-6.55 5.552-6.55 1.448 0 2.675.95 3.6.95.865 0 2.222-1.01 3.902-1.01.613 0 2.886.06 4.374 2.19-.13.09-2.383 1.37-2.383 4.19 0 3.26 2.854 4.42 2.955 4.45z"/>
+          </svg>
+          <span class="dl-os-label">macOS</span>
+          <span class="dl-os-detected hidden" id="dlDetectedMac" data-i18n="home.your_os">Ваша ОС</span>
+        </button>
+      </div>
+
+      <div class="dl-panel-stage" id="dlPanelStage">
+        <!-- WINDOWS PANEL -->
+        <div id="dlPanelWindows" class="dl-os-panel is-visible">
+          <div class="dl-spec-row tabular">
+            <span class="dl-spec-main" data-i18n="home.win_spec">Windows 10 / 11 (x64) · Portable без установки</span>
+            <span class="dl-spec-size" id="dlWinSize">—</span>
+          </div>
+
+          <div class="dl-action-row">
+            <a id="dlWinPrimaryBtn" href="/releases/ChatOverlay.exe" class="btn-primary-lit dl-main-btn">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span data-i18n="home.dl_win_btn">Скачать ChatOverlay.exe</span>
+            </a>
+            <a id="dlWinMirrorBtn" href="https://github.com/kaip0v/ChatOverlay/releases/latest" class="btn-glass" target="_blank" rel="noopener noreferrer" data-i18n="home.dl_mirror">Зеркало GitHub</a>
+          </div>
+
+          <div class="dl-guide-box">
+            <div class="dl-guide-head" data-i18n="home.win_guide_title">Подсказка по запуску</div>
+            <p class="dl-guide-text" data-i18n-html="home.win_guide_html">Если <strong>Windows SmartScreen</strong> покажет предупреждение при первом запуске — нажмите <strong>«Подробнее» → «Выполнить в любом случае»</strong>. Для отображения поверх Roblox используйте оконный или полноэкранный оконный режим (Borderless).</p>
+          </div>
+        </div>
+
+        <!-- MACOS PANEL -->
+        <div id="dlPanelMacos" class="dl-os-panel is-hidden" aria-hidden="true">
+          <div class="dl-spec-row tabular">
+            <span class="dl-spec-main" data-i18n="home.mac_spec">macOS 12+ · Universal (Apple Silicon M1–M4 и Intel)</span>
+            <span class="dl-spec-size" id="dlMacSize">.dmg</span>
+          </div>
+
+          <div class="dl-action-row">
+            <a id="dlMacPrimaryBtn" href="/releases/ChatOverlay-macos-universal.dmg" class="btn-primary-lit dl-main-btn">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span data-i18n="home.dl_mac_btn">Скачать ChatOverlay (.dmg)</span>
+            </a>
+            <a id="dlMacArchiveBtn" href="/releases/ChatOverlay-macos-universal.app.tar.gz" class="btn-glass" data-i18n="home.dl_mac_tgz">Архив .app.tar.gz</a>
+          </div>
+
+          <div class="dl-guide-box">
+            <div class="dl-guide-head" data-i18n="home.mac_guide_title">Как запустить на macOS (3 шага)</div>
+            <ol class="guide-steps-list">
+              <li data-i18n-html="home.mac_step1_html">Откройте <code>.dmg</code> и перетащите <strong>ChatOverlay.app</strong> в папку <strong>«Программы» (Applications)</strong>.</li>
+              <li data-i18n-html="home.mac_step2_html">При первом запуске нажмите <strong>Control + клик (ПКМ) → «Открыть»</strong>. Если macOS предупредит о разработчике или повреждении файла, выполните в Терминале:</li>
+            </ol>
+            <div class="cmd-copy-row">
+              <code class="cmd-copy-code">xattr -cr /Applications/ChatOverlay.app</code>
+              <button type="button" class="btn-copy-cmd" id="btnCopyModalMacCmd" data-i18n="cab.copy">Копировать</button>
+            </div>
+            <p class="guide-perm-note" data-i18n-html="home.mac_step3_html">Для работы поверх игры включите ChatOverlay в <strong>Системные настройки → Конфиденциальность и безопасность → «Универсальный доступ»</strong> и <strong>«Мониторинг ввода»</strong> (для клавиши <code>/</code>). Если Roblox открыт на весь экран в отдельном Space, переключите его в оконный / borderless режим.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="dl-modal-foot">
+        <span class="dl-foot-hint">
+          <span data-i18n="home.mobile_hint">С телефона?</span>
+          <a href="/sessions" class="inline-link" data-i18n="home.mobile_web">Открыть веб-чат</a>
+        </span>
+        <a id="dlFooterGithub" href="https://github.com/kaip0v/ChatOverlay/releases/latest" class="inline-link" target="_blank" rel="noopener noreferrer" data-i18n="home.all_releases">Все релизы на GitHub</a>
+      </div>
+    </div>
   </div>
 
   <script src="/web-common.js"></script>

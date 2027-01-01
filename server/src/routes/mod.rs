@@ -18,7 +18,7 @@ pub fn api_router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health_check))
         .route("/api/update/latest", get(latest_update_manifest))
-        .route("/releases/ChatOverlay.exe", get(download_release_exe))
+        .route("/releases/{asset}", get(download_release_asset))
         .route("/robots.txt", get(admin_routes::robots_txt))
         .route("/favicon.ico", get(admin_routes::favicon_ico))
         .route("/logo.svg", get(admin_routes::logo_svg))
@@ -229,26 +229,92 @@ async fn latest_update_manifest(State(state): State<AppState>) -> Result<Respons
     Ok(resp)
 }
 
-async fn download_release_exe(State(state): State<AppState>) -> Result<Response, AppError> {
-    let exe_path = state.config.releases_dir.join("ChatOverlay.exe");
-    let bytes = tokio::fs::read(&exe_path)
-        .await
-        .map_err(|_| AppError::NotFound("Release binary not hosted on mirror".to_string()))?;
+fn allowed_release_asset(asset: &str) -> Option<&'static str> {
+    match asset {
+        "ChatOverlay.exe" => Some("application/octet-stream"),
+        "ChatOverlay-macos-universal.dmg" | "ChatOverlay-macos-universal-beta.dmg" => {
+            Some("application/x-apple-diskimage")
+        }
+        "ChatOverlay-macos-universal.app.tar.gz"
+        | "ChatOverlay-macos-universal-beta.app.tar.gz"
+        | "ChatOverlay-linux-x86_64.tar.gz"
+        | "ChatOverlay-linux-x86_64-beta.tar.gz" => Some("application/gzip"),
+        "ChatOverlay-linux-x86_64.AppImage" | "ChatOverlay-linux-x86_64-beta.AppImage" => {
+            Some("application/octet-stream")
+        }
+        _ => None,
+    }
+}
 
-    let mut resp = Response::new(Body::from(bytes));
-    *resp.status_mut() = StatusCode::OK;
-    let headers = resp.headers_mut();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
-    );
-    headers.insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"ChatOverlay.exe\""),
-    );
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=300"),
-    );
-    Ok(resp)
+async fn download_release_asset(
+    State(state): State<AppState>,
+    axum::extract::Path(asset): axum::extract::Path<String>,
+) -> Result<Response, AppError> {
+    let Some(content_type) = allowed_release_asset(&asset) else {
+        return Err(AppError::NotFound("Unknown release asset".to_string()));
+    };
+
+    let file_path = state.config.releases_dir.join(&asset);
+    if let Ok(bytes) = tokio::fs::read(&file_path).await {
+        let mut resp = Response::new(Body::from(bytes));
+        *resp.status_mut() = StatusCode::OK;
+        let headers = resp.headers_mut();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        let disp = format!("attachment; filename=\"{asset}\"");
+        if let Ok(hv) = HeaderValue::from_str(&disp) {
+            headers.insert(CONTENT_DISPOSITION, hv);
+        }
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=300"),
+        );
+        return Ok(resp);
+    }
+
+    let own_release_suffix = format!("/releases/{asset}");
+    let is_self_redirect = |url: &str| -> bool {
+        let trimmed = url.trim().trim_end_matches('/');
+        if trimmed.starts_with('/') {
+            return true;
+        }
+        let norm_base = state.config.public_base_url.trim().trim_end_matches('/');
+        if !norm_base.is_empty() && trimmed.starts_with(norm_base) {
+            return true;
+        }
+        trimmed.ends_with(&own_release_suffix) && !trimmed.contains("github.com/")
+    };
+
+    let manifest = state.latest_manifest.read().await.clone();
+    if let Some(ref m) = manifest {
+        if let Some(ref platforms) = m.platforms {
+            for info in platforms.values() {
+                if info.download_url.ends_with(&own_release_suffix)
+                    && (info.download_url.starts_with("https://")
+                        || info.download_url.starts_with("http://"))
+                    && !is_self_redirect(&info.download_url)
+                {
+                    return Ok(axum::response::Redirect::temporary(&info.download_url).into_response());
+                }
+                if let Some(ref mirror) = info.mirror_url {
+                    if mirror.ends_with(&own_release_suffix)
+                        && (mirror.starts_with("https://") || mirror.starts_with("http://"))
+                        && !is_self_redirect(mirror)
+                    {
+                        return Ok(axum::response::Redirect::temporary(mirror).into_response());
+                    }
+                }
+            }
+        }
+        let ver = m.version.trim().trim_start_matches('v');
+        if !ver.is_empty() && asset != "ChatOverlay.exe" {
+            let gh_url = format!(
+                "https://github.com/kaip0v/ChatOverlay/releases/download/v{ver}/{asset}"
+            );
+            return Ok(axum::response::Redirect::temporary(&gh_url).into_response());
+        }
+    }
+
+    Err(AppError::NotFound(
+        "Release binary not hosted on mirror".to_string(),
+    ))
 }

@@ -206,7 +206,7 @@ fn current_platform_asset_key() -> &'static str {
     }
 }
 
-fn resolve_platform_manifest(manifest: &mut UpdateManifest) {
+pub fn resolve_platform_manifest(manifest: &mut UpdateManifest) {
     if let Some(ref platforms) = manifest.platforms {
         if let Some(asset) = platforms.get(current_platform_asset_key()) {
             manifest.download_url = asset.download_url.clone();
@@ -218,7 +218,10 @@ fn resolve_platform_manifest(manifest: &mut UpdateManifest) {
     }
 }
 
-fn is_manifest_compatible_with_current_os(manifest: &UpdateManifest) -> bool {
+pub fn is_manifest_compatible_with_current_os(manifest: &UpdateManifest) -> bool {
+    if crate::platform::uses_manual_browser_update() {
+        return true;
+    }
     if let Some(ref platforms) = manifest.platforms {
         if platforms.contains_key(current_platform_asset_key()) {
             return true;

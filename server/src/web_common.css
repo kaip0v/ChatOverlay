@@ -589,7 +589,9 @@ input, select, textarea {
 }
 
 #btnDownloadExe,
-#btnDownloadExeBottom {
+#btnDownloadExeBottom,
+#dlWinPrimaryBtn,
+#dlMacPrimaryBtn {
   --lit-op: 0.94;
   border-color: var(--border-btn-lit);
   background: #2b2439;

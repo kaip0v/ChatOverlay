@@ -101,15 +101,41 @@ impl GameLogAdapter {
     }
 
     pub fn refresh_app_storage(&mut self, force: bool) -> bool {
-        if !self.app_storage_path.as_ref().is_some_and(|p| p.is_file()) {
-            if let Some(found) = self.extra_app_storage_paths.iter().find(|p| p.is_file()).cloned() {
+        let mut best_path: Option<PathBuf> = None;
+        let mut best_mtime: Option<SystemTime> = None;
+        for candidate in self
+            .app_storage_path
+            .iter()
+            .chain(self.extra_app_storage_paths.iter())
+        {
+            if !candidate.is_file() {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(candidate) {
+                if let Ok(mtime) = meta.modified() {
+                    if best_mtime.map(|bm| mtime > bm).unwrap_or(true) {
+                        best_mtime = Some(mtime);
+                        best_path = Some(candidate.clone());
+                    }
+                } else if best_path.is_none() {
+                    best_path = Some(candidate.clone());
+                }
+            }
+        }
+        if let Some(found) = best_path {
+            if self.app_storage_path.as_ref() != Some(&found) {
                 self.app_storage_path = Some(found);
+                self.app_storage_mtime = None;
             }
         }
         let Some(ref path) = self.app_storage_path else {
             return false;
         };
-        let cur_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        if !path.is_file() {
+            return false;
+        }
+        let cur_mtime = best_mtime
+            .or_else(|| std::fs::metadata(path).ok().and_then(|m| m.modified().ok()));
         let mtime_changed = cur_mtime.is_some() && cur_mtime != self.app_storage_mtime;
         let periodic_due = self
             .last_app_storage_check
@@ -175,34 +201,49 @@ impl GameLogAdapter {
         clear_active_room(&mut self.state)
     }
 
-    /// Polls the newest log file incrementally; returns `true` if session state changed.
+    /// Polls the newest log file incrementally across all known Roblox directories;
+    /// returns `true` if session state changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = self.refresh_app_storage(false);
 
-        if !self.logs_dir.as_ref().is_some_and(|d| d.is_dir()) {
-            if let Some(found) = self.extra_log_dirs.iter().find(|d| d.is_dir()).cloned() {
-                self.logs_dir = Some(found);
+        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(ref d) = self.logs_dir {
+            candidate_dirs.push(d.clone());
+        }
+        for d in &self.extra_log_dirs {
+            if !candidate_dirs.contains(d) {
+                candidate_dirs.push(d.clone());
             }
         }
-        let Some(ref dir) = self.logs_dir else {
-            return changed;
-        };
-        if !dir.is_dir() {
-            if !self.logged_missing_dir {
-                self.logged_missing_dir = true;
-                tracing::warn!(logs_dir = %redact_user_path(dir), "Roblox logs directory not found");
+
+        let any_dir_exists = candidate_dirs.iter().any(|d| d.is_dir());
+        if !any_dir_exists {
+            if let Some(ref dir) = self.logs_dir {
+                if !self.logged_missing_dir {
+                    self.logged_missing_dir = true;
+                    tracing::warn!(logs_dir = %redact_user_path(dir), "Roblox logs directory not found");
+                }
             }
             return changed;
         }
         self.logged_missing_dir = false;
 
-        let Some((latest, _, file_len)) = latest_player_log_info(dir) else {
+        let Some((latest, _, file_len)) =
+            latest_player_log_across_dirs(candidate_dirs.iter().filter(|d| d.is_dir()).map(PathBuf::as_path))
+        else {
             if !self.logged_no_logs {
                 self.logged_no_logs = true;
-                tracing::info!(logs_dir = %redact_user_path(dir), "No Roblox player .log files found in logs directory");
+                if let Some(ref dir) = self.logs_dir {
+                    tracing::info!(logs_dir = %redact_user_path(dir), "No Roblox player .log files found in logs directory");
+                }
             }
             return changed;
         };
+        if let Some(parent_dir) = latest.parent() {
+            if self.logs_dir.as_deref() != Some(parent_dir) {
+                self.logs_dir = Some(parent_dir.to_path_buf());
+            }
+        }
         self.logged_no_logs = false;
 
         if self.current_file.as_ref() != Some(&latest) {
@@ -522,6 +563,30 @@ pub fn build_on_demand_roblox_diagnostics() -> String {
                 fishstrap_logs.is_dir()
             ));
         }
+        let xbox_content = Path::new(r"C:\XboxGames\Roblox\Content");
+        if xbox_content.exists() {
+            out.push_str(&format!(
+                "xbox_roblox_content_exists=true (exe={})\n",
+                xbox_content.join("RobloxPlayerBeta.exe").is_file()
+            ));
+        }
+        let packages_dir = base.join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&packages_dir) {
+            let store_pkgs: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if n.to_ascii_lowercase().starts_with("robloxcorporation.") {
+                        Some(n)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !store_pkgs.is_empty() {
+                out.push_str(&format!("store_packages: {}\n", store_pkgs.join(", ")));
+            }
+        }
     }
 
     if let Ok(entries) = std::fs::read_dir(&logs_dir) {
@@ -590,6 +655,24 @@ pub fn build_on_demand_roblox_diagnostics() -> String {
     }
 
     out
+}
+
+pub(crate) fn latest_player_log_across_dirs<'a, I>(dirs: I) -> Option<(PathBuf, SystemTime, u64)>
+where
+    I: Iterator<Item = &'a Path>,
+{
+    let mut best: Option<(PathBuf, SystemTime, u64)> = None;
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Some((path, mtime, len)) = latest_player_log_info(dir) {
+            if best.as_ref().map(|(_, bt, _)| mtime > *bt).unwrap_or(true) {
+                best = Some((path, mtime, len));
+            }
+        }
+    }
+    best
 }
 
 /// Returns the newest non-ignored Roblox player `.log` file and its live `(mtime, len)`.
@@ -1156,5 +1239,91 @@ mod tests {
                 "expected ~ prefix, got {redacted}"
             );
         }
+    }
+
+    #[test]
+    fn prefers_newest_log_and_storage_across_store_and_standard_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "chatoverlay_test_store_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let std_logs = base.join("Roblox").join("logs");
+        let store_logs = base
+            .join("Packages")
+            .join("ROBLOXCORPORATION.ROBLOX_55nm5eh3cm0pr")
+            .join("LocalCache")
+            .join("Local")
+            .join("Roblox")
+            .join("logs");
+        let std_storage = base.join("Roblox").join("LocalStorage").join("appStorage.json");
+        let store_storage = base
+            .join("Packages")
+            .join("ROBLOXCORPORATION.ROBLOX_55nm5eh3cm0pr")
+            .join("LocalState")
+            .join("LocalStorage")
+            .join("appStorage.json");
+
+        std::fs::create_dir_all(&std_logs).unwrap();
+        std::fs::create_dir_all(&store_logs).unwrap();
+        std::fs::create_dir_all(std_storage.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(store_storage.parent().unwrap()).unwrap();
+
+        std::fs::write(
+            &std_storage,
+            r#"{"UserId":"1111","Username":"OldStdUser","DisplayName":"OldStd"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            std_logs.join("0.700.0_Player_old.log"),
+            "2026-12-20T10:00:00Z [FLog::Output] ! Joining game 'old-job' place 111 at 10.0.0.1\n",
+        )
+        .unwrap();
+
+        // Wait slightly so Store files have strictly newer mtime even on coarse FS
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        std::fs::write(
+            &store_storage,
+            r#"{"UserId":"2222","Username":"StoreUser","DisplayName":"StoreDisplay"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            store_logs.join("0.760.0_Player_store.log"),
+            "2027-01-01T15:00:00Z [FLog::Output] ! Joining game 'store-job-99' place 999888 at 10.0.0.2\n",
+        )
+        .unwrap();
+
+        let mut adapter = GameLogAdapter {
+            logs_dir: Some(std_logs),
+            app_storage_path: Some(std_storage),
+            extra_log_dirs: vec![store_logs.clone()],
+            extra_app_storage_paths: vec![store_storage],
+            current_file: None,
+            offset: 0,
+            partial_line: String::new(),
+            last_app_storage_check: None,
+            app_storage_mtime: None,
+            app_storage_user_id: None,
+            logged_missing_dir: false,
+            logged_no_logs: false,
+            logged_open_err_for: None,
+            logged_waiting_for_join_for: None,
+            state: GameSessionState::default(),
+        };
+
+        assert!(adapter.poll());
+        assert_eq!(adapter.logs_dir.as_ref(), Some(&store_logs));
+        assert_eq!(adapter.state.game_user_id.as_deref(), Some("2222"));
+        assert_eq!(adapter.state.game_username.as_deref(), Some("StoreUser"));
+        assert_eq!(
+            adapter.state.current_room_id().as_deref(),
+            Some("inst:999888:store-job-99")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1316,6 +1316,10 @@ pub fn apply_self_update_and_relaunch(new_bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn uses_manual_browser_update() -> bool {
+    false
+}
+
 pub fn platform_notice() -> Option<&'static str> {
     if USING_WAYLAND_BACKEND.load(Ordering::Relaxed) {
         Some(crate::i18n::t(

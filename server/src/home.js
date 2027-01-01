@@ -15,6 +15,187 @@
   let isPassive = false;
   let isSettings = false;
   let lastOverviewPayload = null;
+  let detectedOs = 'windows';
+  let activeDownloadTab = 'windows';
+  let activeGuideTab = 'windows';
+  let urlForcedDownloadTab = null;
+
+  function detectClientOsSync() {
+    try {
+      const uad = navigator.userAgentData;
+      if (uad && typeof uad.platform === 'string') {
+        const p = uad.platform.toLowerCase();
+        if (p.includes('mac')) return 'macos';
+        if (p.includes('win')) return 'windows';
+        if (p.includes('android')) return 'mobile';
+      }
+    } catch (_) {}
+    const ua = (navigator.userAgent || '').toLowerCase();
+    const plat = (navigator.platform || '').toLowerCase();
+    if (/android|iphone|ipad|ipod/.test(ua)) return 'mobile';
+    if (plat.includes('mac') || ua.includes('macintosh') || ua.includes('mac os x')) return 'macos';
+    if (plat.includes('win') || ua.includes('windows')) return 'windows';
+    return 'windows';
+  }
+
+  async function refineClientOs() {
+    detectedOs = detectClientOsSync();
+    if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+      try {
+        const hints = await navigator.userAgentData.getHighEntropyValues(['platform']);
+        const p = String(hints.platform || '').toLowerCase();
+        if (p === 'macos') detectedOs = 'macos';
+        else if (p === 'windows') detectedOs = 'windows';
+        else if (p === 'android') detectedOs = 'mobile';
+      } catch (_) {}
+    }
+    const preferredTab = detectedOs === 'macos' ? 'macos' : 'windows';
+    if (!urlForcedDownloadTab) {
+      setDownloadOsTab(preferredTab, false);
+    }
+    setLaunchGuideTab(preferredTab);
+    updateDetectedOsBadges();
+  }
+
+  function updateDetectedOsBadges() {
+    const isWin = detectedOs === 'windows';
+    const isMac = detectedOs === 'macos';
+    if (el('dlDetectedWin')) el('dlDetectedWin').classList.toggle('hidden', !isWin);
+    if (el('dlDetectedMac')) el('dlDetectedMac').classList.toggle('hidden', !isMac);
+
+    const heroLbl = el('heroDownloadLabel');
+    const bottomLbl = el('bottomDownloadLabel');
+    const dlText = isMac
+      ? CO.t('Скачать для macOS', 'Download for macOS')
+      : (isWin
+        ? CO.t('Скачать для Windows', 'Download for Windows')
+        : CO.t('Скачать ChatOverlay', 'Download ChatOverlay'));
+    if (heroLbl) heroLbl.textContent = dlText;
+    if (bottomLbl) bottomLbl.textContent = dlText;
+
+    const heroOs = el('heroOsSummary');
+    if (heroOs) {
+      heroOs.textContent = isMac
+        ? 'macOS 12+ (Universal) · Windows 10/11'
+        : 'Windows 10/11 · macOS (Universal)';
+    }
+  }
+
+  function setLaunchGuideTab(os) {
+    activeGuideTab = os === 'macos' ? 'macos' : 'windows';
+    const isMac = activeGuideTab === 'macos';
+    if (el('guideTabWin')) {
+      el('guideTabWin').classList.toggle('is-active', !isMac);
+      el('guideTabWin').setAttribute('aria-selected', !isMac ? 'true' : 'false');
+    }
+    if (el('guideTabMac')) {
+      el('guideTabMac').classList.toggle('is-active', isMac);
+      el('guideTabMac').setAttribute('aria-selected', isMac ? 'true' : 'false');
+    }
+    if (el('guideBodyWin')) el('guideBodyWin').classList.toggle('hidden', isMac);
+    if (el('guideBodyMac')) el('guideBodyMac').classList.toggle('hidden', !isMac);
+  }
+
+  function setDownloadOsTab(os, animate) {
+    const nextTab = os === 'macos' ? 'macos' : 'windows';
+    const changed = nextTab !== activeDownloadTab;
+    activeDownloadTab = nextTab;
+    const isMac = activeDownloadTab === 'macos';
+
+    if (el('dlTabWindows')) {
+      el('dlTabWindows').classList.toggle('is-active', !isMac);
+      el('dlTabWindows').setAttribute('aria-selected', !isMac ? 'true' : 'false');
+    }
+    if (el('dlTabMacos')) {
+      el('dlTabMacos').classList.toggle('is-active', isMac);
+      el('dlTabMacos').setAttribute('aria-selected', isMac ? 'true' : 'false');
+    }
+
+    const stage = el('dlPanelStage');
+    const winPanel = el('dlPanelWindows');
+    const macPanel = el('dlPanelMacos');
+    if (!winPanel || !macPanel) return;
+
+    const showPanel = isMac ? macPanel : winPanel;
+    const hidePanel = isMac ? winPanel : macPanel;
+
+    if (!stage || !animate || !changed) {
+      if (stage) stage.style.height = '';
+      showPanel.classList.remove('is-hidden');
+      showPanel.classList.add('is-visible');
+      showPanel.removeAttribute('aria-hidden');
+      hidePanel.classList.remove('is-visible');
+      hidePanel.classList.add('is-hidden');
+      hidePanel.setAttribute('aria-hidden', 'true');
+      return;
+    }
+
+    const startH = stage.getBoundingClientRect().height || hidePanel.offsetHeight;
+    stage.style.height = startH.toFixed(1) + 'px';
+
+    hidePanel.classList.remove('is-visible');
+    hidePanel.classList.add('is-hidden');
+    hidePanel.setAttribute('aria-hidden', 'true');
+
+    showPanel.classList.remove('is-hidden');
+    showPanel.classList.add('is-visible');
+    showPanel.removeAttribute('aria-hidden');
+
+    const targetH = showPanel.offsetHeight;
+    void stage.offsetHeight;
+    window.requestAnimationFrame(() => {
+      stage.style.height = targetH.toFixed(1) + 'px';
+    });
+
+    const onEnd = (ev) => {
+      if (ev.target !== stage || ev.propertyName !== 'height') return;
+      stage.removeEventListener('transitionend', onEnd);
+      stage.style.height = '';
+    };
+    stage.addEventListener('transitionend', onEnd);
+    setTimeout(() => {
+      stage.removeEventListener('transitionend', onEnd);
+      stage.style.height = '';
+    }, 340);
+  }
+
+  function openDownloadModal(osOverride) {
+    const targetOs = osOverride || (detectedOs === 'macos' ? 'macos' : 'windows');
+    setDownloadOsTab(targetOs, false);
+    const backdrop = el('downloadModalBackdrop');
+    if (backdrop) {
+      backdrop.classList.remove('hidden');
+      document.body.style.overflow = 'hidden';
+      const closeBtn = el('btnCloseDownloadModal');
+      if (closeBtn) closeBtn.focus();
+    }
+  }
+
+  function closeDownloadModal() {
+    const backdrop = el('downloadModalBackdrop');
+    if (backdrop && !backdrop.classList.contains('hidden')) {
+      backdrop.classList.add('hidden');
+      document.body.style.overflow = '';
+    }
+  }
+
+  function wireCopyCommand(btnId) {
+    const btn = el(btnId);
+    if (!btn) return;
+    btn.addEventListener('click', async () => {
+      const cmd = 'xattr -cr /Applications/ChatOverlay.app';
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(cmd);
+        }
+      } catch (_) {}
+      const orig = CO.t('Копировать', 'Copy');
+      btn.textContent = CO.t('Скопировано!', 'Copied!');
+      setTimeout(() => {
+        btn.textContent = orig;
+      }, 1600);
+    });
+  }
 
   const FALLBACK_PROFILES = [
     { username: 'Nikita_V', display_name: 'Nikita', role_color: null, verified: false, active_badge: null },
@@ -171,15 +352,36 @@
       const rel = data.latest_release;
       const verStr = 'v' + rel.version;
       const sizeStr = formatBytes(rel.size_bytes);
+      const platforms = rel.platforms || {};
+      const winAsset = platforms['windows-x64'];
+      const macAsset = platforms['macos-universal'];
+      const macTgzAsset = platforms['macos-universal-targz'];
+
       if (el('relVersion')) el('relVersion').textContent = verStr;
       if (el('relSize')) el('relSize').textContent = sizeStr;
+      if (el('dlModalVersion')) el('dlModalVersion').textContent = verStr;
+      if (el('dlWinSize')) el('dlWinSize').textContent = sizeStr;
+      if (el('dlMacSize')) {
+        el('dlMacSize').textContent = (macAsset && macAsset.size_bytes) ? formatBytes(macAsset.size_bytes) : 'Universal · .dmg';
+      }
       if (el('footerReleaseMeta')) {
-        el('footerReleaseMeta').textContent = verStr + ' · ' + sizeStr + ' · Windows 10/11';
+        el('footerReleaseMeta').textContent = verStr + ' · ' + sizeStr + ' · Windows 10/11 & macOS';
       }
-      if (rel.download_url) {
-        if (el('btnDownloadExe')) el('btnDownloadExe').href = rel.download_url;
-        if (el('btnDownloadExeBottom')) el('btnDownloadExeBottom').href = rel.download_url;
-      }
+
+      const winHref = (winAsset && winAsset.download_url) || rel.download_url || '/releases/ChatOverlay.exe';
+      const macHref = (macAsset && macAsset.download_url) || '/releases/ChatOverlay-macos-universal.dmg';
+      const macTgzHref = (macTgzAsset && macTgzAsset.download_url) || '/releases/ChatOverlay-macos-universal.app.tar.gz';
+      const winMirror = (winAsset && winAsset.mirror_url) || rel.mirror_url || data.github_releases_url || 'https://github.com/kaip0v/ChatOverlay/releases/latest';
+
+      if (el('dlWinPrimaryBtn')) el('dlWinPrimaryBtn').href = winHref;
+      if (el('dlWinMirrorBtn')) el('dlWinMirrorBtn').href = winMirror;
+      if (el('dlMacPrimaryBtn')) el('dlMacPrimaryBtn').href = macHref;
+      if (el('dlMacArchiveBtn')) el('dlMacArchiveBtn').href = macTgzHref;
+      if (el('dlFooterGithub') && data.github_releases_url) el('dlFooterGithub').href = data.github_releases_url;
+
+      const primaryHref = detectedOs === 'macos' ? macHref : winHref;
+      if (el('btnDownloadExe')) el('btnDownloadExe').href = primaryHref;
+      if (el('btnDownloadExeBottom')) el('btnDownloadExeBottom').href = primaryHref;
     }
   }
 
@@ -291,6 +493,52 @@
     }
   }
 
+  try {
+    const qDl = new URLSearchParams(window.location.search).get('download');
+    if (qDl === 'macos' || qDl === 'windows') {
+      urlForcedDownloadTab = qDl;
+    }
+  } catch (_) {}
+
+  detectedOs = detectClientOsSync();
+  setDownloadOsTab(urlForcedDownloadTab || (detectedOs === 'macos' ? 'macos' : 'windows'), false);
+  setLaunchGuideTab(detectedOs === 'macos' ? 'macos' : 'windows');
+  refineClientOs();
+
+  if (urlForcedDownloadTab) {
+    openDownloadModal(urlForcedDownloadTab);
+  }
+
+  if (el('btnDownloadExe')) {
+    el('btnDownloadExe').addEventListener('click', (e) => {
+      e.preventDefault();
+      openDownloadModal();
+    });
+  }
+  if (el('btnDownloadExeBottom')) {
+    el('btnDownloadExeBottom').addEventListener('click', (e) => {
+      e.preventDefault();
+      openDownloadModal();
+    });
+  }
+  if (el('btnCloseDownloadModal')) {
+    el('btnCloseDownloadModal').addEventListener('click', closeDownloadModal);
+  }
+  if (el('downloadModalBackdrop')) {
+    el('downloadModalBackdrop').addEventListener('click', (e) => {
+      if (e.target === el('downloadModalBackdrop')) closeDownloadModal();
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeDownloadModal();
+  });
+  if (el('dlTabWindows')) el('dlTabWindows').addEventListener('click', () => setDownloadOsTab('windows', true));
+  if (el('dlTabMacos')) el('dlTabMacos').addEventListener('click', () => setDownloadOsTab('macos', true));
+  if (el('guideTabWin')) el('guideTabWin').addEventListener('click', () => setLaunchGuideTab('windows'));
+  if (el('guideTabMac')) el('guideTabMac').addEventListener('click', () => setLaunchGuideTab('macos'));
+  wireCopyCommand('btnCopyGuideMacCmd');
+  wireCopyCommand('btnCopyModalMacCmd');
+
   renderPreviewMessages();
   renderPreviewSettingsProfile();
   initPreviewReveals();
@@ -300,7 +548,9 @@
       renderPreviewMessages();
       renderPreviewSettingsProfile();
       setPreviewPassive(isPassive);
+      updateDetectedOsBadges();
       if (lastOverviewPayload) handleOverview(lastOverviewPayload);
     }
   });
+  updateDetectedOsBadges();
 })();

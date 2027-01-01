@@ -52,15 +52,16 @@
     'nav.logout': 'Log out',
     'nav.menu': 'Menu',
     'nav.live_title': 'In-game / total online clients',
-    'footer.sub': 'Windows chat overlay over Roblox',
+    'footer.sub': 'Cross-platform chat overlay over Roblox',
     'footer.rules': 'Service Rules',
     'footer.policy': 'Data Policy',
     'footer.status': 'service online',
-    'footer.closing_html': 'Runs in background <span class="footer-dot" aria-hidden="true">·</span> No installation <span class="footer-dot" aria-hidden="true">·</span> Windows 10/11',
+    'footer.closing_html': 'Runs in background <span class="footer-dot" aria-hidden="true">·</span> No installer <span class="footer-dot" aria-hidden="true">·</span> Windows 10/11 & macOS',
 
-    'home.doc_title': 'ChatOverlay — Portable Gaming Chat Overlay for Windows',
-    'home.subtitle': 'Portable Windows chat overlay over Roblox — chat with players on your server while mouse clicks pass freely through empty areas straight into the game.',
+    'home.doc_title': 'ChatOverlay — Portable Gaming Chat Overlay for Windows & macOS',
+    'home.subtitle': 'Portable chat overlay over Roblox for Windows and macOS — chat with players on your server while mouse clicks pass freely through empty areas straight into the game.',
     'home.dl': 'Download ChatOverlay.exe',
+    'home.dl_auto': 'Download ChatOverlay',
     'home.github_star': '⭐ Star on GitHub',
     'home.no_installer': 'No installer or WebView2',
     'home.preview_hint': 'Live overlay preview · try typing, /me or ⚙',
@@ -84,12 +85,31 @@
     'home.telem_open': 'Open sessions & web chat',
     'home.steps_heading': 'Get started in 3 steps',
     'home.step1_t': 'Single portable file',
-    'home.step1_d': 'Works without an installer or WebView2 — download one executable for Windows 10/11 and run it right away.',
+    'home.step1_d': 'Works without an installer or WebView2 — download the build for Windows or macOS and run it right away.',
     'home.step2_t': 'Zero game tampering',
     'home.step2_d': 'Never reads game memory or injects DLLs, and automatically connects you to the chat of your current server.',
     'home.step3_t': 'Click-through overlay',
     'home.step3_html': 'When you are not typing, the backdrop fades out and clicks pass straight through into the game. Press <code>/</code> or click the input bar to chat.',
+    'home.guide_title': 'First launch guide',
     'home.smartscreen_html': '<strong>Windows SmartScreen</strong> may show a warning on first launch — this is normal for apps without a paid Microsoft certificate. <span class="smartscreen-action">Click “More info” → “Run anyway”</span> or inspect the source on <a href="https://github.com/kaip0v/ChatOverlay" class="inline-link" target="_blank" rel="noopener noreferrer">GitHub</a>.',
+    'home.mac_step1_html': 'Open the <code>.dmg</code> and drag <strong>ChatOverlay.app</strong> into the <strong>Applications</strong> folder.',
+    'home.mac_step2_html': 'On first launch, press <strong>Control + Click (Right-click) → Open</strong>. If macOS warns the app is damaged or unverified, run in Terminal:',
+    'home.mac_step3_html': 'To display over the game, enable ChatOverlay in <strong>System Settings → Privacy & Security → Accessibility</strong> and <strong>Input Monitoring</strong> (for the <code>/</code> hotkey). If Roblox is in native macOS fullscreen (separate Space), switch it to windowed / borderless mode.',
+    'home.modal_title': 'Download ChatOverlay',
+    'home.modal_sub': 'Choose your operating system or grab the ready-to-run build',
+    'home.your_os': 'Your OS',
+    'home.win_spec': 'Windows 10 / 11 (x64) · Portable, no installer',
+    'home.dl_win_btn': 'Download ChatOverlay.exe',
+    'home.dl_mirror': 'GitHub Mirror',
+    'home.win_guide_title': 'Launch tip',
+    'home.win_guide_html': 'If <strong>Windows SmartScreen</strong> shows a warning on first launch — click <strong>“More info” → “Run anyway”</strong>. To display over Roblox, use Windowed or Borderless Fullscreen mode.',
+    'home.mac_spec': 'macOS 12+ · Universal (Apple Silicon M1–M4 & Intel)',
+    'home.dl_mac_btn': 'Download ChatOverlay (.dmg)',
+    'home.dl_mac_tgz': '.app.tar.gz archive',
+    'home.mac_guide_title': 'How to run on macOS (3 steps)',
+    'home.mobile_hint': 'On mobile?',
+    'home.mobile_web': 'Open web chat',
+    'home.all_releases': 'All releases on GitHub',
     'home.priv_heading': 'Privacy & Security',
     'home.priv_p1': 'We never ask for Roblox passwords or session cookies, and never modify the game client.',
     'home.priv_p2': 'To prevent spam, enforce bans, and restore chat history, only your game profile and salted technical hashes are stored; messages are automatically deleted after 7 days.',
@@ -798,7 +818,7 @@
     ].join(', ');
 
     const PRIMARY_SEL = '.btn-primary-lit, .admin-main button.primary, .modal-dialog button.primary';
-    const GLOBAL_CTA_SEL = '#btnDownloadExe, #btnDownloadExeBottom';
+    const GLOBAL_CTA_SEL = '#btnDownloadExe, #btnDownloadExeBottom, #dlWinPrimaryBtn, #dlMacPrimaryBtn';
     const PROX_BTN = 60;
     const PROX_PULL = 140;
     const PROX_CARD = 72;

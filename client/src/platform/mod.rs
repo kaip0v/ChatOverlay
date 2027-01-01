@@ -55,8 +55,19 @@ pub use imp::{
     apply_self_update_and_relaunch, cleanup_old_update_artifacts, default_target_process_name,
     detect_system_lang, discord_ipc_socket_paths, discover_roblox_paths, list_roblox_processes,
     open_external_url_native, platform_notice, read_machine_identifiers, redact_user_path,
-    set_autostart, show_fatal_startup_dialog, OverlayPlatform, TrayHandle,
+    set_autostart, show_fatal_startup_dialog, uses_manual_browser_update, OverlayPlatform,
+    TrayHandle,
 };
+
+pub fn manual_update_download_page_url(api_base: &str) -> String {
+    let base = api_base.trim().trim_end_matches('/');
+    let candidate = format!("{base}/?download=macos");
+    if is_safe_external_url(&candidate) {
+        candidate
+    } else {
+        "https://chatoverlay.online/?download=macos".to_string()
+    }
+}
 
 pub fn is_safe_external_url(url: &str) -> bool {
     let trimmed = url.trim();
@@ -147,7 +158,16 @@ mod tests {
         );
         assert!(stub::discord_ipc_socket_paths().is_empty());
         stub::cleanup_old_update_artifacts();
+        assert!(!stub::uses_manual_browser_update());
         assert!(stub::apply_self_update_and_relaunch(b"bytes").is_err());
+        assert_eq!(
+            manual_update_download_page_url("https://chatoverlay.online/"),
+            "https://chatoverlay.online/?download=macos"
+        );
+        assert_eq!(
+            manual_update_download_page_url("invalid-url"),
+            "https://chatoverlay.online/?download=macos"
+        );
     }
 
     #[test]
