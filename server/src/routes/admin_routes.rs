@@ -11,7 +11,8 @@ use crate::db::{
     get_chat_announcement_by_id, grant_badge, grant_verification, ignore_security_alert,
     list_active_bans, list_chat_announcements,
     list_open_reports, list_open_security_alerts, list_pending_manual_link_requests,
-    list_player_diagnostics, list_user_ids_for_target, list_users_paginated,
+    list_player_diagnostics, list_recent_link_tickets_for_admin, list_user_ids_for_target,
+    list_users_paginated, AdminLinkTicketAuditRow,
     list_web_accounts_paginated, load_recent_room_messages, load_report_chat_transcript,
     purge_user_messages_from_db, reject_manual_link_request, revoke_badge, revoke_global_ban,
     revoke_verification, set_user_custom_tags, set_user_role_color, set_web_account_hide_server,
@@ -743,6 +744,14 @@ pub async fn get_security_alerts(
     _admin: AdminUser,
 ) -> Result<Json<Vec<AdminSecurityAlertView>>, AppError> {
     let list = list_open_security_alerts(&state.pool).await?;
+    Ok(Json(list))
+}
+
+pub async fn get_link_attempts_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> Result<Json<Vec<AdminLinkTicketAuditRow>>, AppError> {
+    let list = list_recent_link_tickets_for_admin(&state.pool, 100).await?;
     Ok(Json(list))
 }
 

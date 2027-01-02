@@ -138,7 +138,7 @@
             <span class="tag tag-mint" data-i18n="cab.ticket_tag">Запрос из приложения</span>
           </div>
           <p class="ticket-desc" data-i18n="cab.ticket_desc">
-            Проверьте профиль и сравните 6-значный код с окном настроек в игре, затем нажмите «Подтвердить привязку».
+            Проверьте профиль, введите 6-значный код сверки из настроек оверлея ChatOverlay и нажмите «Подтвердить привязку».
           </p>
           <div class="ticket-info-grid tabular">
             <div class="kv-item">
@@ -150,8 +150,16 @@
               <strong id="ticketProfileId" class="kv-value">—</strong>
             </div>
             <div class="kv-item">
-              <span class="kv-label" data-i18n="cab.ticket_code">Код сверки</span>
-              <strong id="ticketConfirmCode" class="kv-value code-accent">—</strong>
+              <label for="ticketConfirmCodeInput" class="kv-label" data-i18n="cab.ticket_code">Код из оверлея</label>
+              <input
+                id="ticketConfirmCodeInput"
+                class="field-input code-input tabular"
+                maxlength="10"
+                placeholder="XXX-XXX"
+                data-i18n-ph="cab.ticket_code_ph"
+                autocomplete="off"
+                inputmode="numeric"
+              />
             </div>
           </div>
           <div class="ticket-actions">
@@ -175,7 +183,7 @@
 
           <!-- Link Methods -->
           <div class="cab-col">
-            <!-- Method 1: Overlay button or one-time code -->
+            <!-- Method 1: Unified in-game overlay -> website ticket flow -->
             <section class="surface-card cab-card" aria-label="Привязка через оверлей">
               <div class="card-head">
                 <div class="card-head-title">
@@ -184,18 +192,8 @@
                 <span class="tag tag-mint" data-i18n="cab.m1_tag">Быстро</span>
               </div>
               <p class="card-hint" data-i18n-html="cab.m1_hint_html">
-                Откройте настройки оверлея и нажмите <strong>«Привязать к сайту»</strong> (откроет этот кабинет для подтверждения) — или сгенерируйте одноразовый код ниже и введите его в настройках оверлея.
+                Зайдите на любой игровой сервер Roblox, откройте настройки оверлея и нажмите <strong>«Привязать через браузер»</strong> — откроется эта страница для безопасного подтверждения привязки.
               </p>
-              <div class="code-gen-row">
-                <button id="btnGenOverlayCode" type="button" class="btn-primary-lit btn-sm" data-i18n="cab.m1_btn">Сгенерировать код для оверлея</button>
-              </div>
-              <div id="generatedCodeBox" class="generated-code-box hidden">
-                <div class="code-value tabular" id="generatedCodeValue">—</div>
-                <div class="code-meta">
-                  <span id="generatedCodeMeta" data-i18n="cab.m1_ttl">Действует 5 минут</span>
-                  <button id="btnCopyGenCode" type="button" class="btn-glass btn-sm" data-i18n="cab.copy">Копировать</button>
-                </div>
-              </div>
             </section>
 
             <!-- Method 2: Manual moderation via safe English code words in Roblox About/Bio -->
@@ -294,7 +292,7 @@
             От 3 до 20 символов: английские буквы, цифры, _ и одиночные пробелы между словами (не в начале и не в конце). Ник проходит автоматическую проверку правил. Менять можно раз в 24 часа.
           </div>
           <div class="cab-modal-footer">
-            <button id="btnResetCustomNick" type="button" class="btn-danger-ghost hidden" style="margin-right: auto;" data-i18n="cab.nick_reset">Сбросить ник</button>
+            <button id="btnResetCustomNick" type="button" class="btn-danger-ghost btn-reset-left hidden" data-i18n="cab.nick_reset">Сбросить ник</button>
             <button id="btnCancelCustomNickModal" type="button" class="btn-glass btn-sm" data-i18n="cab.cancel">Отмена</button>
             <button id="btnSubmitCustomNick" type="submit" class="btn-primary-lit btn-sm" data-i18n="cab.nick_save">Сохранить</button>
           </div>

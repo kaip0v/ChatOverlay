@@ -629,6 +629,10 @@ pub struct AdminWebAccountLinkedProfile {
     pub custom_suffix_color: Option<String>,
     #[serde(default)]
     pub role_color: Option<String>,
+    #[serde(default)]
+    pub linked_hwid_hash: Option<String>,
+    #[serde(default)]
+    pub linked_ip_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -3,19 +3,20 @@ use super::admin_routes::{
     parse_scoped_key, static_asset, static_asset_with_status, SessionMessagesQuery,
 };
 use crate::auth::{
-    constant_time_eq, extract_cookie, hash_client_ip, issue_manual_phrase_token,
-    issue_oauth_state_token, issue_web_session_token, verify_admin_session_token,
-    verify_manual_phrase_token, verify_oauth_state_token, verify_web_session_token, AuthUser,
-    ADMIN_COOKIE_NAME, OAUTH_STATE_COOKIE_NAME, WEB_COOKIE_NAME, WebUser,
+    constant_time_eq, extract_cookie, extract_ip_prefix, extract_raw_client_ip, hash_ip_str,
+    issue_manual_phrase_token, issue_oauth_state_token, issue_web_session_token,
+    verify_admin_session_token, verify_manual_phrase_token, verify_oauth_state_token,
+    verify_web_session_token, AuthUser, ADMIN_COOKIE_NAME, OAUTH_STATE_COOKIE_NAME,
+    WEB_COOKIE_NAME, WebUser,
 };
 use crate::db::{
     apply_cabinet_custom_nick, cancel_user_manual_link_request, check_global_ban,
     consume_overlay_to_web_ticket, create_manual_link_request, create_overlay_to_web_ticket,
-    create_web_to_overlay_code, fetch_public_user_summaries, get_linked_profile_for_web_send,
-    get_web_account_by_id, list_user_ids_for_web_account, list_user_manual_link_requests,
-    list_web_account_profiles, peek_overlay_to_web_ticket, redeem_web_to_overlay_code,
-    reset_cabinet_custom_nick, touch_user_last_seen, unlink_web_account_profile,
-    upsert_google_web_account, validate_custom_nick_change_preconditions,
+    fetch_public_user_summaries, get_linked_profile_for_web_send, get_web_account_by_id,
+    list_user_ids_for_web_account, list_user_manual_link_requests, list_web_account_profiles,
+    peek_overlay_to_web_ticket, record_link_attempt_and_check_alerts, reset_cabinet_custom_nick,
+    touch_user_last_seen, unlink_web_account_profile, upsert_google_web_account,
+    validate_custom_nick_change_preconditions,
 };
 use crate::error::AppError;
 use crate::state::{AdminLiveEvent, AppState};
@@ -41,8 +42,6 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
-const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-
 fn sha256_hex(input: &str) -> String {
     hex::encode(Sha256::digest(input.as_bytes()))
 }
@@ -66,32 +65,11 @@ fn base64url_nopad(bytes: &[u8]) -> String {
     out
 }
 
-fn generate_link_code() -> String {
-    let mut rng = OsRng;
-    let mut raw = String::with_capacity(7);
-    for i in 0..6 {
-        if i == 3 {
-            raw.push('-');
-        }
-        let idx = rng.gen_range(0..CODE_ALPHABET.len());
-        raw.push(CODE_ALPHABET[idx] as char);
-    }
-    raw
-}
-
 fn generate_confirm_code() -> String {
     let mut rng = OsRng;
     let a: u16 = rng.gen_range(100..1000);
     let b: u16 = rng.gen_range(100..1000);
     format!("{a:03}-{b:03}")
-}
-
-fn normalize_link_code(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_uppercase()
 }
 
 fn is_https_request(peer: SocketAddr, headers: &HeaderMap) -> bool {
@@ -347,6 +325,11 @@ pub async fn google_oauth_start(
     Query(query): Query<GoogleStartQuery>,
 ) -> Response {
     let next = sanitize_next_path(query.next.as_deref());
+    let ip_key = hash_ip_str(&extract_raw_client_ip(&headers, peer), &state.config.ip_hash_salt);
+    if state.auth_limiter.check(&format!("oauth_start:{ip_key}")).await.is_err() {
+        let dest = append_auth_error(&next, "rate_limited");
+        return (StatusCode::FOUND, [(LOCATION, dest)]).into_response();
+    }
     let Some(ref client_id) = state.config.google_client_id else {
         let dest = append_auth_error(&next, "google_not_configured");
         return (StatusCode::FOUND, [(LOCATION, dest)]).into_response();
@@ -423,6 +406,11 @@ pub async fn google_oauth_callback(
             .insert(SET_COOKIE, HeaderValue::from_str(clr).unwrap());
         resp
     };
+
+    let ip_key = hash_ip_str(&extract_raw_client_ip(&headers, peer), &state.config.ip_hash_salt);
+    if state.auth_limiter.check(&format!("oauth_cb:{ip_key}")).await.is_err() {
+        return redirect_err("/cabinet", "rate_limited", &clear_oauth_cookie);
+    }
 
     if query.error.is_some() {
         return redirect_err("/cabinet", "google_denied", &clear_oauth_cookie);
@@ -570,13 +558,33 @@ pub async fn bio_link_verify_handler() -> Result<Json<serde_json::Value>, AppErr
 
 pub async fn client_create_link_ticket_handler(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     auth: AuthUser,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    if state
+        .auth_limiter
+        .check(&format!("link_ticket:{}", auth.user_id))
+        .await
+        .is_err()
+    {
+        return Err(AppError::TooManyRequests(
+            "Слишком много запросов привязки. Подождите немного.".to_string(),
+        ));
+    }
+
+    let Some(room_id) = state.hub.active_game_room_for_user(&auth.user_id).await else {
+        return Err(AppError::BadRequest(
+            "Привязать профиль можно только находясь на игровом сервере Roblox (зайдите в любой плейс, не в лобби)".to_string(),
+        ));
+    };
+
     let row = sqlx::query(
         r#"
         SELECT
             u.username,
             u.display_name,
+            u.last_hwid_hash,
             COALESCE(el.external_user_id, u.log_external_user_id) AS ext_id,
             COALESCE(el.external_username, u.log_external_username) AS ext_name
         FROM users u
@@ -602,20 +610,75 @@ pub async fn client_create_link_ticket_handler(
         })?
         .to_string();
 
-    if let Some(reason) =
-        check_global_ban(&state.pool, Some(&auth.user_id), Some(&rbx_id), None, None).await?
+    let hwid_hash: Option<String> = row.try_get("last_hwid_hash")?;
+    let clean_hwid = hwid_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "Не удалось определить HWID устройства — перезапустите клиент и попробуйте снова".to_string(),
+            )
+        })?
+        .to_string();
+    let raw_ip = extract_raw_client_ip(&headers, peer);
+    let ip_hash = hash_ip_str(&raw_ip, &state.config.ip_hash_salt);
+    let ip_prefix = extract_ip_prefix(&raw_ip);
+
+    let ext_name: Option<String> = row.try_get("ext_name")?;
+    let username: String = row.try_get("username")?;
+    let display_name: String = row.try_get("display_name")?;
+    let mut rbx_name = ext_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(username);
+    let mut rbx_dn = display_name;
+
+    match state.resolve_roblox_user_identity(&rbx_id).await? {
+        Some((auth_name, auth_dn)) => {
+            rbx_name = auth_name;
+            rbx_dn = auth_dn;
+        }
+        None => {
+            #[cfg(not(test))]
+            return Err(AppError::BadRequest(
+                "Серверы Roblox временно не ответили — повторите попытку через пару секунд".to_string(),
+            ));
+        }
+    }
+
+    let (block_err, alerts_changed) = record_link_attempt_and_check_alerts(
+        &state.pool,
+        &auth.user_id,
+        &rbx_id,
+        &rbx_name,
+        &rbx_dn,
+        Some(&clean_hwid),
+        Some(&ip_hash),
+        Some(&ip_prefix),
+        Some(&room_id),
+    )
+    .await?;
+    if alerts_changed {
+        state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+    }
+
+    if let Some(reason) = check_global_ban(
+        &state.pool,
+        Some(&auth.user_id),
+        Some(&rbx_id),
+        Some(&ip_hash),
+        Some(&clean_hwid),
+    )
+    .await?
     {
         return Err(AppError::Forbidden(format!(
             "Этот профиль заблокирован: {reason}"
         )));
     }
 
-    let ext_name: Option<String> = row.try_get("ext_name")?;
-    let username: String = row.try_get("username")?;
-    let display_name: String = row.try_get("display_name")?;
-    let rbx_name = ext_name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(username);
+    if let Some(msg) = block_err {
+        return Err(AppError::BadRequest(msg));
+    }
 
     let ticket = crate::auth::generate_refresh_token();
     let confirm_code = generate_confirm_code();
@@ -625,14 +688,18 @@ pub async fn client_create_link_ticket_handler(
         &auth.user_id,
         &rbx_id,
         &rbx_name,
-        &display_name,
+        &rbx_dn,
         &secret_hash,
         &confirm_code,
         5 * 60 * 1000,
+        Some(&ip_hash),
+        Some(&ip_prefix),
+        Some(&clean_hwid),
+        Some(&room_id),
     )
     .await?;
 
-    let open_url = format!("{}/cabinet?ticket={ticket}", state.config.public_base_url);
+    let open_url = format!("{}/cabinet#ticket={ticket}", state.config.public_base_url);
     Ok(Json(serde_json::json!({
         "ticket": ticket,
         "confirm_code": confirm_code,
@@ -648,9 +715,15 @@ pub struct TicketQuery {
 
 pub async fn web_peek_ticket_handler(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     _web: WebUser,
     Query(query): Query<TicketQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let ip_key = hash_ip_str(&extract_raw_client_ip(&headers, peer), &state.config.ip_hash_salt);
+    if state.auth_limiter.check(&format!("peek_ticket:{ip_key}")).await.is_err() {
+        return Err(AppError::TooManyRequests("Слишком много запросов".to_string()));
+    }
     let hash = sha256_hex(query.ticket.trim());
     let info = peek_overlay_to_web_ticket(&state.pool, &hash)
         .await?
@@ -663,15 +736,43 @@ pub async fn web_peek_ticket_handler(
 #[derive(Deserialize)]
 pub struct ConfirmTicketRequest {
     pub ticket: String,
+    #[serde(default)]
+    pub confirm_code: String,
 }
 
 pub async fn web_confirm_ticket_handler(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     web: WebUser,
     Json(req): Json<ConfirmTicketRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let raw_ip = extract_raw_client_ip(&headers, peer);
+    let ip_hash = hash_ip_str(&raw_ip, &state.config.ip_hash_salt);
+    let ip_prefix = extract_ip_prefix(&raw_ip);
+    if state
+        .auth_limiter
+        .check(&format!("confirm_ticket:{}:{}", web.account_id, ip_hash))
+        .await
+        .is_err()
+    {
+        return Err(AppError::TooManyRequests(
+            "Слишком много попыток подтверждения. Подождите немного.".to_string(),
+        ));
+    }
     let hash = sha256_hex(req.ticket.trim());
-    let bound_uid = consume_overlay_to_web_ticket(&state.pool, &hash, &web.account_id).await?;
+    let (bound_uid, alerts_changed) = consume_overlay_to_web_ticket(
+        &state.pool,
+        &hash,
+        &req.confirm_code,
+        &web.account_id,
+        Some(&ip_hash),
+        Some(&ip_prefix),
+    )
+    .await?;
+    if alerts_changed {
+        state.emit_admin_event(AdminLiveEvent::AlertsChanged);
+    }
     broadcast_user_profile_refresh(&state, &bound_uid).await;
     state.emit_admin_event(AdminLiveEvent::WebAccountsChanged {
         account_id: Some(web.account_id.clone()),
@@ -683,123 +784,16 @@ pub async fn web_confirm_ticket_handler(
     })))
 }
 
-pub async fn web_generate_link_code_handler(
-    State(state): State<AppState>,
-    web: WebUser,
-) -> Result<Json<serde_json::Value>, AppError> {
-    if state
-        .auth_limiter
-        .check(&format!("gen_code:{}", web.account_id))
-        .await
-        .is_err()
-    {
-        return Err(AppError::TooManyRequests(
-            "Слишком много кодов за короткое время".to_string(),
-        ));
-    }
-    let code = generate_link_code();
-    let norm = normalize_link_code(&code);
-    let hash = sha256_hex(&format!("code:{norm}"));
-    let expires_at = create_web_to_overlay_code(&state.pool, &web.account_id, &hash, 5 * 60 * 1000).await?;
-    Ok(Json(serde_json::json!({
-        "code": code,
-        "expires_at": expires_at,
-    })))
+pub async fn web_generate_link_code_handler() -> Result<Json<serde_json::Value>, AppError> {
+    Err(AppError::BadRequest(
+        "Привязка по коду отключена. Откройте настройки оверлея на игровом сервере Roblox и нажмите «Привязать через браузер».".to_string(),
+    ))
 }
 
-#[derive(Deserialize)]
-pub struct ClientRedeemCodeRequest {
-    pub code: String,
-}
-
-pub async fn client_redeem_link_code_handler(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    auth: AuthUser,
-    Json(req): Json<ClientRedeemCodeRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let ip_key = hash_client_ip(&headers, peer, &state.config.ip_hash_salt);
-    if state
-        .auth_limiter
-        .check(&format!("redeem_code:{ip_key}"))
-        .await
-        .is_err()
-    {
-        return Err(AppError::TooManyRequests(
-            "Слишком много попыток ввода кода. Подождите 5 минут.".to_string(),
-        ));
-    }
-
-    let norm = normalize_link_code(&req.code);
-    if norm.len() < 6 || norm.len() > 16 {
-        return Err(AppError::BadRequest(
-            "Введите 6-значный код из личного кабинета".to_string(),
-        ));
-    }
-
-    let row = sqlx::query(
-        r#"
-        SELECT
-            u.username,
-            u.display_name,
-            COALESCE(el.external_user_id, u.log_external_user_id) AS ext_id,
-            COALESCE(el.external_username, u.log_external_username) AS ext_name
-        FROM users u
-        LEFT JOIN external_links el ON el.user_id = u.id
-        WHERE u.id = ?1
-        LIMIT 1
-        "#,
-    )
-    .bind(&auth.user_id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::Unauthorized("Профиль клиента не найден".to_string()))?;
-
-    let ext_id: Option<String> = row.try_get("ext_id")?;
-    let rbx_id = ext_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::BadRequest(
-                "Сначала зайдите в Roblox, чтобы определить профиль для привязки".to_string(),
-            )
-        })?
-        .to_string();
-    if let Some(reason) =
-        check_global_ban(&state.pool, Some(&auth.user_id), Some(&rbx_id), None, None).await?
-    {
-        return Err(AppError::Forbidden(format!(
-            "Этот профиль заблокирован: {reason}"
-        )));
-    }
-    let ext_name: Option<String> = row.try_get("ext_name")?;
-    let username: String = row.try_get("username")?;
-    let display_name: String = row.try_get("display_name")?;
-    let rbx_name = ext_name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(username);
-
-    let hash = sha256_hex(&format!("code:{norm}"));
-    redeem_web_to_overlay_code(
-        &state.pool,
-        &hash,
-        &auth.user_id,
-        &rbx_id,
-        &rbx_name,
-        &display_name,
-    )
-    .await?;
-
-    state.emit_admin_event(AdminLiveEvent::WebAccountsChanged { account_id: None });
-    broadcast_user_profile_refresh(&state, &auth.user_id).await;
-
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "roblox_username": rbx_name,
-        "roblox_user_id": rbx_id,
-    })))
+pub async fn client_redeem_link_code_handler() -> Result<Json<serde_json::Value>, AppError> {
+    Err(AppError::BadRequest(
+        "Привязка по коду отключена. Находясь на игровом сервере Roblox, нажмите «Привязать через браузер» в настройках оверлея.".to_string(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -2475,5 +2469,162 @@ mod tests {
             Err(AppError::Forbidden(_))
         ));
         assert!(!is_web_sse_room_allowed(&state, Some(&cab_owner.id), &scoped).await);
+    }
+
+    #[tokio::test]
+    async fn unified_link_requires_game_room_persists_hwid_and_flags_mismatches() {
+        let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+        let cfg = crate::config::AppConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            database_url: "sqlite::memory:".to_string(),
+            jwt_secret: "test-jwt-secret-key-at-least-32-bytes!".to_string(),
+            ip_hash_salt: "test-salt".to_string(),
+            admin_api_key: "admin-key-at-least-32-characters-long!".to_string(),
+            admin_allowed_ips: Vec::new(),
+            admin_usernames: vec!["kaip0v".to_string()],
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_days: 30,
+            allowed_build_codes: Vec::new(),
+            allow_opensource_build: true,
+            releases_dir: std::path::PathBuf::from("releases"),
+            public_base_url: "https://chatoverlay.online".to_string(),
+            google_client_id: None,
+            google_client_secret: None,
+            discord_app_id: None,
+            nick_moderation_api_base: "https://ai.starimg.ru/v1".to_string(),
+            nick_moderation_api_key: None,
+            nick_moderation_model: "deepseek-chat".to_string(),
+        };
+        let state = AppState::new(pool.clone(), cfg);
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            r#"
+            INSERT INTO users (id, username, display_name, password_hash, created_at, log_external_user_id, log_external_username, last_hwid_hash)
+            VALUES ('u_link_1', 'LegitPlayer', 'LegitPlayer', 'hash', ?1, '777888999', 'LegitPlayer', 'hw_legit_1')
+            "#,
+        )
+        .bind(now_ms)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let peer: SocketAddr = "203.0.113.42:55555".parse().unwrap();
+        let headers = HeaderMap::new();
+        let auth = AuthUser { user_id: "u_link_1".to_string() };
+
+        // 1. Not in an inst: room (lobby / desktop) -> rejected
+        let lobby_err = client_create_link_ticket_handler(
+            State(state.clone()),
+            ConnectInfo(peer),
+            headers.clone(),
+            auth.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(lobby_err, AppError::BadRequest(_)));
+
+        // 2. Old code-in-overlay endpoints return BadRequest
+        assert!(matches!(web_generate_link_code_handler().await, Err(AppError::BadRequest(_))));
+        assert!(matches!(client_redeem_link_code_handler().await, Err(AppError::BadRequest(_))));
+
+        // 3. Join an inst: room and register online -> ticket creation succeeds
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        state.hub.register_online_user("u_link_1", 1, "ver1".into(), tx).await;
+        let scoped = crate::state::scoped_room_key("ver1", "inst:123456:job-abc");
+        let _ = state.hub.subscribe(&scoped, 1, "u_link_1", Vec::new()).await;
+
+        let Json(ticket_resp) = client_create_link_ticket_handler(
+            State(state.clone()),
+            ConnectInfo(peer),
+            headers.clone(),
+            auth.clone(),
+        )
+        .await
+        .unwrap();
+        let ticket = ticket_resp["ticket"].as_str().unwrap().to_string();
+        let confirm_code = ticket_resp["confirm_code"].as_str().unwrap().to_string();
+
+        // Confirm on web cabinet -> rejects wrong confirm_code, then persists HWID/IP on valid code
+        let cab1 = crate::db::create_email_web_account(&pool, "cab1@example.com", "pw", "Cab1")
+            .await
+            .unwrap();
+        let wrong_code_err = web_confirm_ticket_handler(
+            State(state.clone()),
+            ConnectInfo(peer),
+            headers.clone(),
+            WebUser {
+                account_id: cab1.id.clone(),
+                csrf: "csrf1".into(),
+            },
+            Json(ConfirmTicketRequest {
+                ticket: ticket.clone(),
+                confirm_code: "000-000".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(wrong_code_err, AppError::BadRequest(_)));
+
+        let _ = web_confirm_ticket_handler(
+            State(state.clone()),
+            ConnectInfo(peer),
+            headers.clone(),
+            WebUser {
+                account_id: cab1.id.clone(),
+                csrf: "csrf1".into(),
+            },
+            Json(ConfirmTicketRequest {
+                ticket,
+                confirm_code,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let presence = state.hub.online_presence_full().await;
+        let detail = crate::db::fetch_web_account_detail(&pool, &cab1.id, &presence)
+            .await
+            .unwrap()
+            .unwrap();
+        let linked = detail.account.linked_profiles;
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].linked_hwid_hash.as_deref(), Some("hw_legit_1"));
+        assert_eq!(linked[0].linked_ip_prefix.as_deref(), Some("203.0.113.0/24"));
+
+        // 4. Another HWID spoofing the same Roblox profile -> rejected AND logs suspicious_link_attempt
+        sqlx::query(
+            r#"
+            INSERT INTO users (id, username, display_name, password_hash, created_at, log_external_user_id, log_external_username, last_hwid_hash)
+            VALUES ('u_spoof', 'Spoofer', 'Spoofer', 'hash', ?1, '777888999', 'LegitPlayer', 'hw_attacker_99')
+            "#,
+        )
+        .bind(now_ms)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(4);
+        state.hub.register_online_user("u_spoof", 2, "ver1".into(), tx2).await;
+        let _ = state.hub.subscribe(&scoped, 2, "u_spoof", Vec::new()).await;
+
+        let spoof_err = client_create_link_ticket_handler(
+            State(state.clone()),
+            ConnectInfo(peer),
+            headers,
+            AuthUser { user_id: "u_spoof".to_string() },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(spoof_err, AppError::BadRequest(_)));
+
+        let alert_row = sqlx::query(
+            "SELECT alert_type, new_hwid_hash, new_hint FROM security_alerts WHERE alert_type = 'suspicious_link_attempt' LIMIT 1",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        .expect("suspicious_link_attempt alert must be logged");
+        assert_eq!(alert_row.try_get::<Option<String>, _>("new_hwid_hash").unwrap().as_deref(), Some("hw_attacker_99"));
+        assert_eq!(alert_row.try_get::<Option<String>, _>("new_hint").unwrap().as_deref(), Some("203.0.113.0/24"));
     }
 }

@@ -479,9 +479,12 @@ pub struct ChatOverlayApp {
     cleared_before_ms: HashMap<String, i64>,
     feed_announcements: VecDeque<FeedAnnouncement>,
     web_link_confirm_code: Option<String>,
-    web_link_code_input: String,
     web_link_busy: bool,
     active_room_site_visible: bool,
+    layout_selected_target: Option<String>,
+    layout_edit_place_id: Option<String>,
+    layout_picker_open: bool,
+    place_name_cache: HashMap<String, (Option<String>, Instant)>,
     diag_state: Arc<std::sync::Mutex<LiveDiagState>>,
 }
 
@@ -854,9 +857,12 @@ impl ChatOverlayApp {
             cleared_before_ms: HashMap::new(),
             feed_announcements: VecDeque::new(),
             web_link_confirm_code: None,
-            web_link_code_input: String::new(),
             web_link_busy: false,
             active_room_site_visible: true,
+            layout_selected_target: None,
+            layout_edit_place_id: None,
+            layout_picker_open: false,
+            place_name_cache: HashMap::new(),
             diag_state,
         }
     }
@@ -1023,11 +1029,6 @@ impl ChatOverlayApp {
             if need_account_switch {
                 self.last_auth_ext_id = current_id.0.clone();
                 if let Some((_maybe_name, rt)) = load_refresh_token_for(current_id.0.as_deref()) {
-                    self.net.send(NetCommand::UpdateGameIdentity {
-                        game_user_id: current_id.0,
-                        game_username: current_id.1,
-                        display_name: current_id.2,
-                    });
                     self.net.send(NetCommand::RefreshSession { refresh_token: rt });
                 } else {
                     self.net.send(NetCommand::AutoAuth {
@@ -1868,17 +1869,20 @@ impl ChatOverlayApp {
                         false,
                     );
                 }
-                NetEvent::WebLinkCodeRedeemed { roblox_username } => {
-                    self.web_link_busy = false;
-                    self.web_link_code_input.clear();
-                    self.web_link_confirm_code = None;
-                    self.push_toast(
-                        match current_lang() {
-                            Lang::Ru => format!("@{roblox_username} успешно привязан к кабинету сайта"),
-                            Lang::En => format!("@{roblox_username} linked to your web cabinet"),
-                        },
-                        false,
-                    );
+                NetEvent::PlaceNameResolved {
+                    place_id,
+                    game_name,
+                } => {
+                    self.place_name_cache
+                        .insert(place_id.clone(), (game_name.clone(), Instant::now()));
+                    if let Some(ref name) = game_name {
+                        if let Some(preset) = self.config.place_layouts.get_mut(&place_id) {
+                            if preset.place_name.as_deref() != Some(name.as_str()) {
+                                preset.place_name = Some(name.clone());
+                                self.config.save();
+                            }
+                        }
+                    }
                 }
                 NetEvent::ChatListsSync {
                     groups,
@@ -2060,6 +2064,9 @@ impl ChatOverlayApp {
                     self.chat_collapsed = false;
                     self.context_menu = None;
                     self.pending_ui_scale = Some(self.config.ui_scale);
+                    self.layout_selected_target = self
+                        .current_place_id()
+                        .filter(|pid| self.config.place_layouts.contains_key(pid));
                     self.modal = ModalPanel::Settings;
                     self.win32.focus_overlay();
                 }
@@ -2686,6 +2693,10 @@ impl ChatOverlayApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        self.extra_modal_rects.clear();
+        if self.modal != ModalPanel::Settings {
+            self.layout_picker_open = false;
+        }
         self.process_net_events();
         self.sync_game_session();
         self.sync_typing_outbound();
@@ -2713,7 +2724,8 @@ impl ChatOverlayApp {
                 && !self.config.target_process_name.trim().is_empty();
             let ui_visible_on_screen = !self.config.only_when_game_active
                 || (target.running_and_visible && target.foreground)
-                || self.modal != ModalPanel::None;
+                || self.modal != ModalPanel::None
+                || self.window_edit_mode;
             let ui_busy = self.modal != ModalPanel::None
                 || self.input_active
                 || self.create_group_draft.open
@@ -2783,6 +2795,9 @@ impl ChatOverlayApp {
             .as_deref()
             .map(|r| r.starts_with("inst:"))
             .unwrap_or(false);
+        if let Some(pid) = self.current_place_id() {
+            self.ensure_place_name_requested(&pid);
+        }
         self.discord_rpc.update_state(RpcSnapshot {
             enabled: self.config.discord_rpc_enabled,
             roblox_running: target.running_and_visible
@@ -2796,6 +2811,7 @@ impl ChatOverlayApp {
         let should_show = if self.config.only_when_game_active {
             (target.running_and_visible && target.foreground)
                 || self.modal != ModalPanel::None
+                || self.window_edit_mode
         } else {
             true
         };
@@ -2832,15 +2848,16 @@ impl ChatOverlayApp {
         let min_h = 180.0 * scale;
         let max_h = (680.0 * scale).min((target_logical_h - layout.anchor_pad_y - chat_header_y - 96.0 * scale).max(min_h));
 
+        let active_geom = self.active_layout_geometry();
         let chat_width = if modal_open {
             layout.chat_width
         } else {
-            safe_clamp(layout.chat_width + self.config.chat_width_delta, min_w, max_w)
+            safe_clamp(layout.chat_width + active_geom.chat_width_delta, min_w, max_w)
         };
         let msg_height = if modal_open {
             layout.msg_height + 45.0 * scale
         } else {
-            safe_clamp(layout.msg_height + self.config.chat_height_delta, min_h, max_h)
+            safe_clamp(layout.msg_height + active_geom.chat_height_delta, min_h, max_h)
         };
         let input_gap = if is_retro { 0.0 } else { 5.0 * scale };
         let input_bar_est_h = if is_retro { 42.0 * scale } else { 40.0 * scale };
@@ -2853,17 +2870,17 @@ impl ChatOverlayApp {
         let min_off_y = -(chat_header_y - 4.0).max(0.0);
         let max_off_x = (target_logical_w - effective_anchor_pad_x - chat_width - 16.0).max(0.0);
         let max_off_y = (target_logical_h - layout.anchor_pad_y - chat_header_y - msg_height - input_gap - input_bar_est_h - 16.0).max(min_off_y);
-        let chat_off_x = safe_clamp(self.config.chat_offset_x, 0.0, max_off_x);
-        let chat_off_y = safe_clamp(self.config.chat_offset_y, min_off_y, max_off_y);
+        let chat_off_x = safe_clamp(active_geom.chat_offset_x, 0.0, max_off_x);
+        let chat_off_y = safe_clamp(active_geom.chat_offset_y, min_off_y, max_off_y);
 
         let pill_base_x = layout.pill_offset_x + (layout.anchor_pad_x - effective_anchor_pad_x);
         let pill_off_x = safe_clamp(
-            pill_base_x + self.config.pill_offset_x,
+            pill_base_x + active_geom.pill_offset_x,
             4.0,
             (target_logical_w - effective_anchor_pad_x - layout.slot_w - 16.0).max(4.0),
         );
         let pill_off_y = safe_clamp(
-            layout.pill_offset_y + self.config.pill_offset_y,
+            layout.pill_offset_y + active_geom.pill_offset_y,
             0.0,
             (target_logical_h - layout.anchor_pad_y - layout.pill_h - 16.0).max(0.0),
         );
@@ -2889,6 +2906,9 @@ impl ChatOverlayApp {
         }
         if self.corner_menu_open {
             desired_h = desired_h.max(chat_header_y + chat_off_y + 440.0 * scale);
+        }
+        if self.layout_picker_open && self.modal == ModalPanel::Settings {
+            desired_h = desired_h.max(chat_header_y + chat_off_y + 460.0 * scale);
         }
         let desired_size = Vec2::new(desired_w.ceil(), desired_h.ceil());
         // Never call InnerSize while the user is dragging or holding mouse button,
@@ -7070,6 +7090,277 @@ impl ChatOverlayApp {
         popup_area.response.rect
     }
 
+    fn current_place_id(&self) -> Option<String> {
+        self.game_logs
+            .state
+            .place_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.active_room_id
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("inst:"))
+                    .and_then(|rest| rest.split(':').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                    .map(str::to_string)
+            })
+    }
+
+    fn cached_place_name_only(&self, place_id: &str) -> Option<String> {
+        self.config
+            .place_layouts
+            .get(place_id)
+            .and_then(|p| p.place_name.clone())
+            .or_else(|| {
+                self.place_name_cache
+                    .get(place_id)
+                    .and_then(|(name, _)| name.clone())
+            })
+    }
+
+    fn display_place_label(&self, place_id: &str) -> String {
+        self.cached_place_name_only(place_id)
+            .unwrap_or_else(|| format!("{} {place_id}", t("Плейс", "Place")))
+    }
+
+    fn ensure_place_name_requested(&mut self, place_id: &str) {
+        let pid = place_id.trim();
+        if pid.is_empty() || pid.len() > 24 || !pid.chars().all(|c| c.is_ascii_digit()) {
+            return;
+        }
+        let needs_fetch = match self.place_name_cache.get(pid) {
+            None => true,
+            Some((None, fetched_at)) => fetched_at.elapsed() >= Duration::from_secs(60),
+            Some((Some(_), _)) => false,
+        };
+        if needs_fetch {
+            self.place_name_cache
+                .insert(pid.to_string(), (None, Instant::now()));
+            self.net.send(NetCommand::ResolvePlaceName {
+                place_id: pid.to_string(),
+            });
+        }
+    }
+
+    fn active_layout_geometry(&self) -> crate::config::WindowLayoutGeometry {
+        if self.window_edit_mode {
+            self.config
+                .layout_geometry_for_target(self.layout_edit_place_id.as_deref())
+        } else {
+            self.config
+                .effective_layout_geometry(self.current_place_id().as_deref())
+        }
+    }
+
+    fn begin_window_edit_for_target(&mut self, target_place_id: Option<String>) {
+        if let Some(new_scale) = self.pending_ui_scale.take() {
+            if (new_scale - self.config.ui_scale).abs() > 0.005 {
+                self.config.ui_scale = new_scale;
+                self.scale_changed_at = Some(Instant::now());
+            }
+        }
+        if let Some(ref pid) = target_place_id {
+            self.ensure_place_name_requested(pid);
+            if !self.config.place_layouts.contains_key(pid) {
+                let seed = self.config.effective_layout_geometry(Some(pid));
+                let known_name = self.cached_place_name_only(pid);
+                self.config
+                    .set_layout_geometry_for_target(Some(pid), known_name.as_deref(), seed);
+            }
+        }
+        self.config.save();
+        self.layout_selected_target = target_place_id.clone();
+        self.layout_edit_place_id = target_place_id;
+        self.layout_picker_open = false;
+        self.modal = ModalPanel::None;
+        self.window_edit_mode = true;
+        self.window_edit_drag = None;
+        self.force_viewport_resize = true;
+        self.chat_collapsed = false;
+    }
+
+    fn render_layout_preset_picker_popup(
+        &mut self,
+        ctx: &egui::Context,
+        trigger_rect: Rect,
+        cur_place_id: Option<&str>,
+        scale: f32,
+        palette: ThemePalette,
+    ) -> Rect {
+        let popup_w = trigger_rect.width().max(220.0 * scale);
+        let pad = (5.0 * scale).round() as i8;
+        let screen = ctx.screen_rect();
+        let left = trigger_rect
+            .left()
+            .clamp(4.0, (screen.max.x - popup_w - 6.0).max(4.0));
+        let top = (trigger_rect.bottom() + 4.0 * scale)
+            .clamp(4.0, (screen.max.y - 160.0 * scale).max(4.0));
+
+        // Build ordered items: Standard, optional un-saved current place, then saved presets (current first)
+        let mut items: Vec<(Option<String>, String, String)> = Vec::new();
+        items.push((
+            None,
+            t("Стандартный (по умолчанию)", "Standard (default)").to_string(),
+            t("Используется во всех остальных плейсах", "Used in all other places").to_string(),
+        ));
+        if let Some(cur_pid) = cur_place_id {
+            if !self.config.place_layouts.contains_key(cur_pid) {
+                items.push((
+                    Some(cur_pid.to_string()),
+                    self.display_place_label(cur_pid),
+                    format!(
+                        "ID: {cur_pid} • {}",
+                        t("Текущий плейс (без пресета)", "Current place (no preset yet)")
+                    ),
+                ));
+            }
+        }
+        let mut saved_keys: Vec<(String, i64)> = self
+            .config
+            .place_layouts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.updated_at))
+            .collect();
+        saved_keys.sort_by(|(ka, ta), (kb, tb)| {
+            let a_cur = cur_place_id == Some(ka.as_str());
+            let b_cur = cur_place_id == Some(kb.as_str());
+            b_cur.cmp(&a_cur).then_with(|| tb.cmp(ta)).then_with(|| ka.cmp(kb))
+        });
+        for (pid, _) in saved_keys {
+            let in_now = if cur_place_id == Some(pid.as_str()) {
+                format!(" • {}", t("сейчас в игре", "currently in game"))
+            } else {
+                String::new()
+            };
+            items.push((
+                Some(pid.clone()),
+                self.display_place_label(&pid),
+                format!(
+                    "ID: {pid} • {}{in_now}",
+                    t("Отдельный пресет", "Custom preset")
+                ),
+            ));
+        }
+
+        let item_h = 38.0 * scale;
+        let max_scroll_h = (205.0 * scale).min((screen.max.y - top - 24.0 * scale).max(96.0 * scale));
+        let est_list_h = (items.len() as f32) * (item_h + 3.0 * scale);
+        let popup_rounding = ui_round((10.0 * scale).round() as u8);
+        let row_rounding = ui_round((7.0 * scale).round() as u8);
+        let shadow = if is_retro_ui() {
+            egui::Shadow::NONE
+        } else {
+            egui::Shadow {
+                offset: [0, 8],
+                blur: 22,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, 155),
+            }
+        };
+        let border_stroke = if is_retro_ui() {
+            retro_border_stroke()
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+        };
+
+        let mut picked: Option<Option<String>> = None;
+        let popup_area = egui::Area::new(egui::Id::new("layout_preset_picker_popup"))
+            .fixed_pos(Pos2::new(left, top))
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                let frame_resp = egui::Frame::NONE
+                    .fill(palette.popover_bg)
+                    .stroke(border_stroke)
+                    .shadow(shadow)
+                    .corner_radius(popup_rounding)
+                    .inner_margin(Margin::same(pad))
+                    .show(ui, |ui| {
+                        let inner_w = (popup_w - 2.0 * (pad as f32)).max(180.0);
+                        ui.set_width(inner_w);
+                        let mut render_rows = |ui: &mut egui::Ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0 * scale;
+                            for (target_opt, title, subtitle) in &items {
+                                let selected = &self.layout_selected_target == target_opt;
+                                let (row_rect, row_resp) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, item_h),
+                                    egui::Sense::click(),
+                                );
+                                let bg = if row_resp.hovered() {
+                                    palette.card_hover
+                                } else if selected {
+                                    Color32::from_rgba_unmultiplied(0x3B, 0x82, 0xF6, 34)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if bg != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(row_rect, row_rounding, bg);
+                                }
+                                let check_space = if selected { 28.0 * scale } else { 10.0 * scale };
+                                let clip_rect = Rect::from_min_max(
+                                    Pos2::new(row_rect.left() + 8.0 * scale, row_rect.top()),
+                                    Pos2::new((row_rect.right() - check_space).max(row_rect.left() + 40.0), row_rect.bottom()),
+                                );
+                                let text_painter = ui.painter().with_clip_rect(clip_rect);
+                                text_painter.text(
+                                    Pos2::new(row_rect.left() + 9.0 * scale, row_rect.top() + 6.0 * scale),
+                                    egui::Align2::LEFT_TOP,
+                                    title,
+                                    semibold_font(11.0 * scale),
+                                    Color32::WHITE,
+                                );
+                                text_painter.text(
+                                    Pos2::new(row_rect.left() + 9.0 * scale, row_rect.top() + 21.0 * scale),
+                                    egui::Align2::LEFT_TOP,
+                                    subtitle,
+                                    FontId::proportional(9.5 * scale),
+                                    Color32::from_rgb(0x8E, 0x97, 0xA8),
+                                );
+                                if selected {
+                                    let c = Pos2::new(row_rect.right() - 14.0 * scale, row_rect.center().y);
+                                    let r = 7.5 * scale;
+                                    ui.painter().circle_filled(c, r, palette.accent);
+                                    ui.painter().line_segment(
+                                        [Pos2::new(c.x - 3.2 * scale, c.y + 0.2 * scale), Pos2::new(c.x - 0.8 * scale, c.y + 2.6 * scale)],
+                                        Stroke::new(1.7 * scale, Color32::WHITE),
+                                    );
+                                    ui.painter().line_segment(
+                                        [Pos2::new(c.x - 0.8 * scale, c.y + 2.6 * scale), Pos2::new(c.x + 3.6 * scale, c.y - 2.4 * scale)],
+                                        Stroke::new(1.7 * scale, Color32::WHITE),
+                                    );
+                                }
+                                if row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    picked = Some(target_opt.clone());
+                                }
+                            }
+                        };
+                        if est_list_h <= max_scroll_h {
+                            render_rows(ui);
+                        } else {
+                            ScrollArea::vertical()
+                                .id_salt("layout_picker_scroll")
+                                .max_height(max_scroll_h)
+                                .auto_shrink([false, false])
+                                .show(ui, render_rows);
+                        }
+                    });
+                let _ = ui.interact(
+                    frame_resp.response.rect,
+                    egui::Id::new("layout_picker_backdrop_guard"),
+                    egui::Sense::click(),
+                );
+            });
+
+        if let Some(sel) = picked {
+            self.layout_selected_target = sel;
+            self.layout_picker_open = false;
+            ctx.request_repaint();
+        }
+        popup_area.response.rect
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_window_edit_overlay(
         &mut self,
@@ -7085,6 +7376,15 @@ impl ChatOverlayApp {
         let mut finish_edit = false;
         let mut back_to_settings = false;
         let mut reset_layout = false;
+        let mut edit_geom = self
+            .config
+            .layout_geometry_for_target(self.layout_edit_place_id.as_deref());
+        let edit_place_name = self
+            .layout_edit_place_id
+            .as_deref()
+            .and_then(|pid| self.cached_place_name_only(pid));
+        let cur_place_id = self.current_place_id();
+        let mut switch_edit_target: Option<Option<String>> = None;
 
         let handle_t = 9.0 * scale;
         let corner_t = 14.0 * scale;
@@ -7139,17 +7439,17 @@ impl ChatOverlayApp {
                             orig_off_x: bounds.chat_off_x,
                             orig_off_y: bounds.chat_off_y,
                             orig_w_delta: safe_clamp(
-                                self.config.chat_width_delta,
+                                edit_geom.chat_width_delta,
                                 bounds.min_w - layout.chat_width,
                                 bounds.max_w - layout.chat_width,
                             ),
                             orig_h_delta: safe_clamp(
-                                self.config.chat_height_delta,
+                                edit_geom.chat_height_delta,
                                 bounds.min_h - layout.msg_height,
                                 bounds.max_h - layout.msg_height,
                             ),
-                            orig_pill_x: self.config.pill_offset_x,
-                            orig_pill_y: self.config.pill_offset_y,
+                            orig_pill_x: edit_geom.pill_offset_x,
+                            orig_pill_y: edit_geom.pill_offset_y,
                         });
                     }
                 };
@@ -7291,10 +7591,11 @@ impl ChatOverlayApp {
 
                 match drag.kind {
                     WindowEditDragKind::Pill => {
-                        let min_pill_dx = -(layout.pill_offset_x - 4.0);
+                        let pill_base_x = layout.pill_offset_x + (layout.anchor_pad_x - bounds.effective_anchor_pad_x);
+                        let min_pill_dx = -(pill_base_x - 4.0);
                         let max_pill_dx = (bounds.target_logical_w
                             - bounds.effective_anchor_pad_x
-                            - layout.pill_offset_x
+                            - pill_base_x
                             - layout.slot_w
                             - 16.0)
                             .max(min_pill_dx);
@@ -7305,8 +7606,8 @@ impl ChatOverlayApp {
                             - layout.pill_h
                             - 16.0)
                             .max(min_pill_dy);
-                        self.config.pill_offset_x = safe_clamp(drag.orig_pill_x + d.x, min_pill_dx, max_pill_dx);
-                        self.config.pill_offset_y = safe_clamp(drag.orig_pill_y + d.y, min_pill_dy, max_pill_dy);
+                        edit_geom.pill_offset_x = safe_clamp(drag.orig_pill_x + d.x, min_pill_dx, max_pill_dx);
+                        edit_geom.pill_offset_y = safe_clamp(drag.orig_pill_y + d.y, min_pill_dy, max_pill_dy);
                     }
                     WindowEditDragKind::Body => {
                         let max_x = (max_right_edge - orig_w).max(0.0);
@@ -7345,16 +7646,21 @@ impl ChatOverlayApp {
                 }
 
                 if drag.kind != WindowEditDragKind::Pill {
-                    self.config.chat_offset_x = new_off_x;
-                    self.config.chat_offset_y = new_off_y;
-                    self.config.chat_width_delta = new_w - layout.chat_width;
-                    self.config.chat_height_delta = new_h - layout.msg_height;
+                    edit_geom.chat_offset_x = new_off_x;
+                    edit_geom.chat_offset_y = new_off_y;
+                    edit_geom.chat_width_delta = new_w - layout.chat_width;
+                    edit_geom.chat_height_delta = new_h - layout.msg_height;
                 }
+                self.config.set_layout_geometry_for_target(
+                    self.layout_edit_place_id.as_deref(),
+                    edit_place_name.as_deref(),
+                    edit_geom,
+                );
                 ctx.request_repaint();
             }
         }
 
-        let max_bar_x = (screen_min.x + bounds.target_logical_w - bounds.effective_anchor_pad_x - 360.0 * scale)
+        let max_bar_x = (screen_min.x + bounds.target_logical_w - bounds.effective_anchor_pad_x - 500.0 * scale)
             .max(screen_min.x + 8.0);
         let bar_x = safe_clamp(chat_rect.left(), screen_min.x + 8.0, max_bar_x);
         let max_bar_y = (screen_min.y + bounds.target_logical_h - layout.anchor_pad_y - 34.0 * scale)
@@ -7390,11 +7696,45 @@ impl ChatOverlayApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                            let bar_title = match &self.layout_edit_place_id {
+                                Some(pid) => format!(
+                                    "{}: {}",
+                                    t("Пресет", "Preset"),
+                                    ellipsize_text(&self.display_place_label(pid), 20)
+                                ),
+                                None => t("Тяните чат, края или кнопку", "Drag chat, edges or button").to_string(),
+                            };
                             ui.label(
-                                RichText::new(t("Тяните чат, края или кнопку", "Drag chat, edges or button"))
+                                RichText::new(bar_title)
                                     .font(semibold_font(11.5 * scale))
                                     .color(Color32::WHITE),
                             );
+                            if let Some(ref cur_pid) = cur_place_id {
+                                let editing_cur = self.layout_edit_place_id.as_deref() == Some(cur_pid.as_str());
+                                let chip_lbl = if editing_cur {
+                                    t("Общий вид", "Standard")
+                                } else {
+                                    t("Этот плейс", "This place")
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(chip_lbl)
+                                                .font(semibold_font(10.5 * scale))
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(if editing_cur {
+                                            bar_palette.card_idle
+                                        } else {
+                                            Color32::from_rgb(0x25, 0x63, 0xEB)
+                                        })
+                                        .corner_radius(btn_rounding),
+                                    )
+                                    .clicked()
+                                {
+                                    switch_edit_target = Some(if editing_cur { None } else { Some(cur_pid.clone()) });
+                                }
+                            }
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -7449,13 +7789,19 @@ impl ChatOverlayApp {
         click_rects.push(bar_area.response.rect);
         hover_rects.push(bar_area.response.rect);
 
+        if let Some(new_target) = switch_edit_target {
+            self.begin_window_edit_for_target(new_target);
+            ctx.request_repaint();
+            return;
+        }
         if reset_layout {
-            self.config.chat_offset_x = 0.0;
-            self.config.chat_offset_y = 0.0;
-            self.config.chat_width_delta = 0.0;
-            self.config.chat_height_delta = 0.0;
-            self.config.pill_offset_x = 0.0;
-            self.config.pill_offset_y = 0.0;
+            self.config.reset_layout_target(self.layout_edit_place_id.as_deref());
+            if self.layout_edit_place_id.take().is_some() {
+                self.layout_selected_target = None;
+                self.push_info_toast(
+                    t("Позиция плейса сброшена на стандартную", "Place preset reset to standard").to_string(),
+                );
+            }
             self.window_edit_drag = None;
             self.config.save();
             ctx.request_repaint();
@@ -7466,7 +7812,9 @@ impl ChatOverlayApp {
             self.window_edit_drag = None;
             self.force_viewport_resize = true;
             self.modal = ModalPanel::Settings;
-            self.pending_ui_scale = Some(self.config.ui_scale);
+            if self.pending_ui_scale.is_none() {
+                self.pending_ui_scale = Some(self.config.ui_scale);
+            }
             self.win32.focus_overlay();
             ctx.request_repaint();
         } else if finish_edit || ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -8034,6 +8382,9 @@ impl ChatOverlayApp {
                     });
                     self.close_input_internal(false);
                     self.pending_ui_scale = Some(self.config.ui_scale);
+                    self.layout_selected_target = self
+                        .current_place_id()
+                        .filter(|pid| self.config.place_layouts.contains_key(pid));
                     self.modal = ModalPanel::Settings;
                     self.win32.focus_overlay();
                 } else if open_create_group_now {
@@ -8774,7 +9125,6 @@ impl ChatOverlayApp {
         _rounding: CornerRadius,
         btn_rounding: CornerRadius,
     ) {
-        self.extra_modal_rects.clear();
         match self.modal {
             ModalPanel::Settings => {
                 // Website-inspired modular settings UI fitted in the overlay's dark glass palette
@@ -9069,6 +9419,7 @@ impl ChatOverlayApp {
                                 );
                                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                     self.settings_tab = tab;
+                                    self.layout_picker_open = false;
                                 }
                             }
                         });
@@ -9336,9 +9687,13 @@ impl ChatOverlayApp {
                             settings_card(ui, scale, |ui| {
                                 settings_section_header(ui, t("КАБИНЕТ НА САЙТЕ", "WEBSITE CABINET"), scale);
                                 ui.add_space(3.0 * scale);
+                                let in_game_server = self
+                                    .active_room_id
+                                    .as_deref()
+                                    .is_some_and(|r| r.starts_with("inst:"));
                                 if ui
                                     .add_enabled(
-                                        !self.web_link_busy,
+                                        !self.web_link_busy && in_game_server,
                                         egui::Button::new(
                                             RichText::new(t("Привязать через браузер", "Link via browser"))
                                                 .font(semibold_font(11.0 * scale))
@@ -9348,13 +9703,24 @@ impl ChatOverlayApp {
                                         .corner_radius(btn_rounding),
                                     )
                                     .on_hover_text(t(
-                                        "Свяжите игровой профиль с кабинетом для общения с сайта",
-                                        "Link your game profile to chat from the website",
+                                        "Свяжите игровой профиль с кабинетом (доступно только на сервере Roblox)",
+                                        "Link your game profile to the web cabinet (available only on a Roblox game server)",
                                     ))
                                     .clicked()
                                 {
                                     self.web_link_busy = true;
                                     self.net.send(NetCommand::CreateWebLinkTicket);
+                                }
+                                if !in_game_server {
+                                    ui.add_space(3.0 * scale);
+                                    ui.label(
+                                        RichText::new(t(
+                                            "Зайдите на любой игровой сервер Roblox для привязки",
+                                            "Join any Roblox game server to link",
+                                        ))
+                                        .font(FontId::proportional(10.0 * scale))
+                                        .color(Color32::from_rgb(0x8E, 0x97, 0xA8)),
+                                    );
                                 }
                                 if let Some(ref code) = self.web_link_confirm_code {
                                     ui.add_space(3.0 * scale);
@@ -9364,33 +9730,6 @@ impl ChatOverlayApp {
                                             .color(Color32::from_rgb(0x4A, 0xDE, 0x80)),
                                     );
                                 }
-                                ui.add_space(4.0 * scale);
-                                ui.horizontal(|ui| {
-                                    let te = TextEdit::singleline(&mut self.web_link_code_input)
-                                        .hint_text(t("Код из кабинета (XXX-XXX)", "Code from cabinet (XXX-XXX)"))
-                                        .desired_width((ui.available_width() - 90.0 * scale).max(80.0));
-                                    ui.add(te);
-                                    let can_redeem = !self.web_link_busy
-                                        && self.web_link_code_input.trim().len() >= 6;
-                                    if ui
-                                        .add_enabled(
-                                            can_redeem,
-                                            egui::Button::new(
-                                                RichText::new(t("Привязать", "Link"))
-                                                    .font(semibold_font(11.0 * scale))
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(palette.card_hover)
-                                            .corner_radius(btn_rounding),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.web_link_busy = true;
-                                        self.net.send(NetCommand::RedeemWebLinkCode {
-                                            code: self.web_link_code_input.trim().to_string(),
-                                        });
-                                    }
-                                });
                             });
                         }
                     }
@@ -9738,16 +10077,159 @@ impl ChatOverlayApp {
 
                         ui.add_space(4.0 * scale);
 
-                        // Карточка 3: Расположение окон
+                        // Карточка 3: Расположение окон + пресеты по плейсам
                         settings_card(ui, scale, |ui| {
-                            settings_section_header(ui, t("РАСПОЛОЖЕНИЕ ОКОН", "WINDOW LAYOUT"), scale);
-                            ui.add_space(4.0 * scale);
+                            let cur_place_id = self.current_place_id();
+                            let saved_ids: Vec<String> = self
+                                .config
+                                .place_layouts
+                                .iter()
+                                .filter(|(_, p)| p.place_name.is_none())
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            for pid in saved_ids {
+                                self.ensure_place_name_requested(&pid);
+                            }
+
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                                settings_section_header(ui, t("РАСПОЛОЖЕНИЕ ОКОН", "WINDOW LAYOUT"), scale);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (chip_txt, chip_bg, chip_fg) = match cur_place_id.as_deref() {
+                                        Some(pid) if self.config.place_layouts.contains_key(pid) => (
+                                            format!(
+                                                "{}: {}",
+                                                t("Пресет", "Preset"),
+                                                ellipsize_text(&self.display_place_label(pid), 16)
+                                            ),
+                                            Color32::from_rgba_unmultiplied(0x3B, 0x82, 0xF6, 40),
+                                            Color32::from_rgb(0x93, 0xC5, 0xFD),
+                                        ),
+                                        _ => (
+                                            t("Стандартный", "Standard").to_string(),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                                            Color32::from_rgb(0x9C, 0xA6, 0xB8),
+                                        ),
+                                    };
+                                    settings_value_chip(ui, &chip_txt, scale, chip_bg, chip_fg);
+                                });
+                            });
+                            ui.add_space(4.0 * scale);
+
+                            // Если выбранный ID больше не в сохранённых и это не текущий плейс — сбросить на Стандартный
+                            if let Some(ref sel) = self.layout_selected_target {
+                                if !self.config.place_layouts.contains_key(sel)
+                                    && cur_place_id.as_deref() != Some(sel.as_str())
+                                {
+                                    self.layout_selected_target = None;
+                                }
+                            }
+
+                            let trigger_label = match self.layout_selected_target.as_deref() {
+                                Some(pid) => {
+                                    let name = self.display_place_label(pid);
+                                    if self.config.place_layouts.contains_key(pid) {
+                                        format!("{} • {}", ellipsize_text(&name, 26), t("пресет", "preset"))
+                                    } else {
+                                        format!("{} • {}", ellipsize_text(&name, 22), t("без пресета", "no preset"))
+                                    }
+                                }
+                                None => t("Стандартный (все остальные плейсы)", "Standard (all other places)").to_string(),
+                            };
+
+                            let avail_w = ui.available_width().max(180.0);
+                            let (trig_rect, trig_resp) = ui.allocate_exact_size(
+                                Vec2::new(avail_w, 28.0 * scale),
+                                egui::Sense::click(),
+                            );
+                            let trig_bg = if trig_resp.hovered() || self.layout_picker_open {
+                                palette.card_hover
+                            } else {
+                                Color32::from_rgb(
+                                    palette.input_rgb[0],
+                                    palette.input_rgb[1],
+                                    palette.input_rgb[2],
+                                )
+                            };
+                            let trig_stroke = if self.layout_picker_open {
+                                Stroke::new(1.0_f32, palette.accent)
+                            } else {
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+                            };
+                            ui.painter().rect_filled(trig_rect, btn_rounding, trig_bg);
+                            ui.painter().rect_stroke(
+                                trig_rect,
+                                btn_rounding,
+                                trig_stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                            let chevr_x = trig_rect.right() - 13.0 * scale;
+                            let trigger_clip = Rect::from_min_max(
+                                Pos2::new(trig_rect.left() + 8.0 * scale, trig_rect.top()),
+                                Pos2::new((chevr_x - 8.0 * scale).max(trig_rect.left() + 40.0), trig_rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(trigger_clip).text(
+                                Pos2::new(trig_rect.left() + 10.0 * scale, trig_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                trigger_label,
+                                semibold_font(11.0 * scale),
+                                Color32::WHITE,
+                            );
+                            // Chevron arrow on the right
+                            let cx = chevr_x;
+                            let cy = trig_rect.center().y;
+                            let chevr_stroke = Stroke::new(1.6 * scale, Color32::from_rgb(0x9C, 0xA6, 0xB8));
+                            if self.layout_picker_open {
+                                ui.painter().line_segment(
+                                    [Pos2::new(cx - 4.0 * scale, cy + 2.0 * scale), Pos2::new(cx, cy - 2.0 * scale)],
+                                    chevr_stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [Pos2::new(cx, cy - 2.0 * scale), Pos2::new(cx + 4.0 * scale, cy + 2.0 * scale)],
+                                    chevr_stroke,
+                                );
+                            } else {
+                                ui.painter().line_segment(
+                                    [Pos2::new(cx - 4.0 * scale, cy - 2.0 * scale), Pos2::new(cx, cy + 2.0 * scale)],
+                                    chevr_stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [Pos2::new(cx, cy + 2.0 * scale), Pos2::new(cx + 4.0 * scale, cy - 2.0 * scale)],
+                                    chevr_stroke,
+                                );
+                            }
+                            if trig_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.layout_picker_open = !self.layout_picker_open;
+                            }
+                            if self.layout_picker_open {
+                                let popup_rect = self.render_layout_preset_picker_popup(
+                                    ctx,
+                                    trig_rect,
+                                    cur_place_id.as_deref(),
+                                    scale,
+                                    palette,
+                                );
+                                self.extra_modal_rects.push(popup_rect);
+                                let clicked_outside = ctx.input(|i| {
+                                    i.pointer.primary_clicked()
+                                        && i.pointer.interact_pos().is_some_and(|p| {
+                                            !trig_rect.contains(p) && !popup_rect.contains(p)
+                                        })
+                                }) || ctx.input(|i| i.key_pressed(Key::Escape));
+                                if clicked_outside {
+                                    self.layout_picker_open = false;
+                                }
+                            }
+
+                            ui.add_space(5.0 * scale);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0 * scale;
                                 let edit_btn = ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(t("Двигать / растягивать окна", "Move / resize windows"))
+                                            RichText::new(t("Двигать окна", "Move / resize"))
                                                 .font(semibold_font(11.0 * scale))
                                                 .color(Color32::WHITE),
                                         )
@@ -9758,23 +10240,60 @@ impl ChatOverlayApp {
                                 if show_extend_hover_tip(
                                     edit_btn,
                                     t(
-                                        "Позволяет перемещать чат, менять его размер и двигать верхнюю кнопку",
-                                        "Move or resize the chat window and toggle capsule",
+                                        "Открывает режим перетаскивания для выбранного в списке варианта",
+                                        "Open move & resize mode for the layout selected above",
                                     ),
                                     scale,
                                 )
                                 .clicked()
                                 {
-                                    self.modal = ModalPanel::None;
-                                    self.window_edit_mode = true;
-                                    self.window_edit_drag = None;
-                                    self.force_viewport_resize = true;
-                                    self.chat_collapsed = false;
+                                    let target = self.layout_selected_target.clone();
+                                    self.begin_window_edit_for_target(target);
                                 }
-                                if ui
-                                    .add(
+
+                                let cur_btn = ui
+                                    .add_enabled(
+                                        cur_place_id.is_some(),
                                         egui::Button::new(
-                                            RichText::new(t("Сбросить позицию", "Reset position"))
+                                            RichText::new(t("Для этого плейса", "For this place"))
+                                                .font(semibold_font(11.0 * scale))
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(palette.card_hover)
+                                        .corner_radius(btn_rounding),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let cur_tip = if let Some(ref pid) = cur_place_id {
+                                    format!(
+                                        "{}: {}",
+                                        t("Настроить отдельное расположение для", "Configure custom layout for"),
+                                        self.display_place_label(pid)
+                                    )
+                                } else {
+                                    t(
+                                        "Зайдите на игровой сервер Roblox для настройки пресета",
+                                        "Join a Roblox game server to configure a per-place preset",
+                                    )
+                                    .to_string()
+                                };
+                                if show_extend_hover_tip(cur_btn, &cur_tip, scale).clicked() {
+                                    if let Some(pid) = cur_place_id.clone() {
+                                        self.begin_window_edit_for_target(Some(pid));
+                                    }
+                                }
+
+                                let can_reset = match self.layout_selected_target.as_deref() {
+                                    Some(pid) => self.config.place_layouts.contains_key(pid),
+                                    None => {
+                                        self.config.default_layout_geometry()
+                                            != crate::config::WindowLayoutGeometry::default()
+                                    }
+                                };
+                                if ui
+                                    .add_enabled(
+                                        can_reset,
+                                        egui::Button::new(
+                                            RichText::new(t("Сбросить", "Reset"))
                                                 .font(semibold_font(11.0 * scale))
                                                 .color(Color32::from_rgb(0xC8, 0xD0, 0xDD)),
                                         )
@@ -9784,12 +10303,19 @@ impl ChatOverlayApp {
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    self.config.chat_offset_x = 0.0;
-                                    self.config.chat_offset_y = 0.0;
-                                    self.config.chat_width_delta = 0.0;
-                                    self.config.chat_height_delta = 0.0;
-                                    self.config.pill_offset_x = 0.0;
-                                    self.config.pill_offset_y = 0.0;
+                                    let target = self.layout_selected_target.clone();
+                                    let removed_place = target.is_some();
+                                    self.config.reset_layout_target(target.as_deref());
+                                    if removed_place {
+                                        self.layout_selected_target = None;
+                                        self.push_info_toast(
+                                            t(
+                                                "Пресет плейса сброшен на стандартный вид",
+                                                "Place preset removed — back to standard layout",
+                                            )
+                                            .to_string(),
+                                        );
+                                    }
                                     cfg_changed = true;
                                 }
                             });
@@ -10224,6 +10750,17 @@ fn settings_card(ui: &mut egui::Ui, scale: f32, add_contents: impl FnOnce(&mut e
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
+}
+
+fn ellipsize_text(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() && max_chars > 1 {
+        let trimmed: String = head.chars().take(max_chars - 1).collect();
+        format!("{trimmed}…")
+    } else {
+        head
+    }
 }
 
 fn settings_section_header(ui: &mut egui::Ui, title: &str, scale: f32) {
@@ -13289,9 +13826,12 @@ mod tests {
             cleared_before_ms: HashMap::new(),
             feed_announcements: VecDeque::new(),
             web_link_confirm_code: None,
-            web_link_code_input: String::new(),
             web_link_busy: false,
             active_room_site_visible: true,
+            layout_selected_target: None,
+            layout_edit_place_id: None,
+            layout_picker_open: false,
+            place_name_cache: HashMap::new(),
             diag_state: Arc::new(std::sync::Mutex::new(LiveDiagState::default())),
         };
         (app, cmd_rx, evt_tx)
@@ -14811,5 +15351,70 @@ mod tests {
             "Chat right edge ({}) must stay inside target bounds ({expected_max_w})",
             app.config.chat_offset_x + BASE_CHAT_WIDTH
         );
+    }
+
+    #[test]
+    fn per_place_layout_preset_picker_edits_and_resets_only_target_place() {
+        let ctx = egui::Context::default();
+        let (mut app, _cmd_rx) = make_test_app(&ctx);
+        app.config.ui_scale = 1.0;
+        app.config.chat_offset_x = 14.0;
+        app.game_logs.state.place_id = Some("891852901".to_string());
+        let mut t = 1.0_f64;
+
+        // Before creating preset, active layout follows global default
+        assert_eq!(app.active_layout_geometry().chat_offset_x, 14.0);
+
+        // Start edit mode for current place and drag right using real pointer events
+        app.begin_window_edit_for_target(Some("891852901".to_string()));
+        assert!(app.window_edit_mode);
+        assert_eq!(app.layout_edit_place_id.as_deref(), Some("891852901"));
+        step_frames(&ctx, &mut app, &mut t, 2, vec![]);
+
+        let start_pt = Pos2::new(100.0, 120.0);
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            1,
+            vec![
+                egui::Event::PointerMoved(start_pt),
+                egui::Event::PointerButton {
+                    pos: start_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step_frames(
+            &ctx,
+            &mut app,
+            &mut t,
+            2,
+            vec![egui::Event::PointerMoved(Pos2::new(280.0, 160.0))],
+        );
+        app.window_edit_mode = false;
+        app.window_edit_drag = None;
+
+        // Preset updated for 891852901 while standard offset stayed at 14.0
+        let saved_x = app
+            .config
+            .place_layouts
+            .get("891852901")
+            .expect("preset saved")
+            .chat_offset_x;
+        assert!(saved_x > 100.0, "expected dragged preset x > 100, got {saved_x}");
+        assert_eq!(app.config.chat_offset_x, 14.0);
+
+        // Switching to another place reverts to 14.0; switching back restores saved_x
+        app.game_logs.state.place_id = Some("7777777".to_string());
+        assert_eq!(app.active_layout_geometry().chat_offset_x, 14.0);
+        app.game_logs.state.place_id = Some("891852901".to_string());
+        assert_eq!(app.active_layout_geometry().chat_offset_x, saved_x);
+
+        // Resetting only this place preset restores standard layout
+        assert!(app.config.reset_layout_target(Some("891852901")));
+        assert_eq!(app.active_layout_geometry().chat_offset_x, 14.0);
     }
 }

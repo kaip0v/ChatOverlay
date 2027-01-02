@@ -460,7 +460,16 @@ pub fn validate_room_id(room_id: &str) -> bool {
     }
     if let Some(rest) = room_id.strip_prefix("inst:") {
         let mut parts = rest.split(':');
-        return matches!((parts.next(), parts.next(), parts.next()), (Some(a), Some(b), None) if !a.is_empty() && !b.is_empty());
+        return matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(a), Some(b), None)
+                if !a.is_empty()
+                    && a.len() <= 24
+                    && a.chars().all(|c| c.is_ascii_digit())
+                    && !b.is_empty()
+                    && b.len() <= 64
+                    && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        );
     }
     if let Some(rest) = room_id.strip_prefix("dm:") {
         let mut parts = rest.split(':');
@@ -751,6 +760,7 @@ mod tests {
     #[test]
     fn validate_room_and_build_code_reject_malformed() {
         assert!(validate_room_id("inst:891852901:abc-123"));
+        assert!(!validate_room_id("inst:fakeplace:abc-123"));
         assert!(!validate_room_id("inst:"));
         assert!(!validate_room_id("inst:123:"));
         assert!(!validate_room_id("inst:1:2:3"));

@@ -832,7 +832,10 @@ pub fn parse_log_line(line: &str, state: &mut GameSessionState) -> bool {
         }
     }
 
-    // Explicit experience leave / shutdown / connection drop markers
+    // Explicit experience leave / shutdown / connection drop markers.
+    // Do NOT reset `active_network_clients` here: on `Disconnect from ` / `Connection lost`
+    // (or before delayed cleanup after `leaveUGCGameInternal`), Roblox keeps the old NetworkClient
+    // alive until `NetworkClient:Remove` is logged; zeroing it early desyncs refcounting on reconnect.
     if line.contains("leaveUGCGameInternal")
         || line.contains("SessionTransitionFSM] Tearing down.")
         || line.contains("destroyLuaApp")
@@ -840,7 +843,6 @@ pub fn parse_log_line(line: &str, state: &mut GameSessionState) -> bool {
         || line.contains("Time to shutdown")
         || line.contains("Connection lost")
     {
-        state.active_network_clients = 0;
         state.teleported_pending_cleanup = false;
         state.last_join_uptime_ms = None;
         if clear_active_room(state) {
@@ -937,6 +939,42 @@ mod tests {
         // Actual game exit clears the room
         parse_log_line("2026-11-29T18:20:00.000Z,13600.000000,16d4,6 [FLog::SingleSurfaceApp] leaveUGCGameInternal", &mut st);
         assert!(st.current_room_id().is_none());
+    }
+
+    #[test]
+    fn preserves_rejoined_room_after_internet_drop_disconnect_from() {
+        let mut st = GameSessionState::default();
+        parse_log_line("2027-01-02T15:04:12.185Z,8.185989,30e4,7 [FLog::Network] NetworkClient:Create", &mut st);
+        parse_log_line("2027-01-02T15:04:12.193Z,8.193980,30e4,6 [FLog::Output] ! Joining game 'priv-job' place 891852901 at 10.206.17.37", &mut st);
+        assert_eq!(st.current_room_id().as_deref(), Some("inst:891852901:priv-job"));
+
+        // Internet drop clears active room immediately, while old NetworkClient stays live until Remove.
+        parse_log_line("2027-01-02T16:58:37.517Z,6873.517578,2d24,6,Info [FLog::CreatorOutput] Disconnect from 128.116.44.33|60554", &mut st);
+        assert!(st.current_room_id().is_none());
+
+        // Reconnect teleports into server 2, then tears down pre-drop NetworkClient ~1.4s later.
+        parse_log_line("2027-01-02T16:58:41.265Z,6877.265625,30e4,6,Info [DFLog::NetworkClient] Client:Disconnect", &mut st);
+        parse_log_line("2027-01-02T16:58:41.400Z,6877.400391,0b00,7 [FLog::Network] NetworkClient:Create", &mut st);
+        parse_log_line("2027-01-02T16:58:41.403Z,6877.403320,0b00,6 [FLog::SessionTransitionFSM] Teleported.", &mut st);
+        parse_log_line("2027-01-02T16:58:41.415Z,6877.415039,0b00,6 [FLog::Output] ! Joining game 'pub-job' place 891852901 at 10.206.17.37", &mut st);
+        parse_log_line("2027-01-02T16:58:42.626Z,6878.626465,2d24,6,Info [DFLog::NetworkClient] Client:Disconnect", &mut st);
+        parse_log_line("2027-01-02T16:58:42.793Z,6878.793457,2d24,7 [FLog::Network] NetworkClient:Remove", &mut st);
+        assert_eq!(st.current_room_id().as_deref(), Some("inst:891852901:pub-job"));
+
+        // Second hop back to private server + delayed removal of server 2's NetworkClient ~1.5s later.
+        parse_log_line("2027-01-02T16:59:01.057Z,6897.057129,4568,7 [FLog::Network] NetworkClient:Create", &mut st);
+        parse_log_line("2027-01-02T16:59:01.059Z,6897.059082,4568,6 [FLog::SessionTransitionFSM] Teleported.", &mut st);
+        parse_log_line("2027-01-02T16:59:01.069Z,6897.069824,4568,6 [FLog::Output] ! Joining game 'priv-job' place 891852901 at 10.9.1.157", &mut st);
+        parse_log_line("2027-01-02T16:59:01.098Z,6897.098633,0b00,6,Info [DFLog::NetworkClient] Client:Disconnect", &mut st);
+        parse_log_line("2027-01-02T16:59:02.503Z,6898.503906,30e4,6,Info [DFLog::NetworkClient] Client:Disconnect", &mut st);
+        parse_log_line("2027-01-02T16:59:02.580Z,6898.580566,30e4,7 [FLog::Network] NetworkClient:Remove", &mut st);
+        assert_eq!(st.current_room_id().as_deref(), Some("inst:891852901:priv-job"));
+
+        // Leaving experience + final NetworkClient:Remove clears room cleanly.
+        parse_log_line("2027-01-02T17:00:15.787Z,6971.787109,29c8,6 [FLog::SingleSurfaceApp] leaveUGCGameInternal", &mut st);
+        assert!(st.current_room_id().is_none());
+        parse_log_line("2027-01-02T17:00:17.146Z,6973.146973,29c8,7 [FLog::Network] NetworkClient:Remove", &mut st);
+        assert_eq!(st.active_network_clients, 0);
     }
 
     #[test]

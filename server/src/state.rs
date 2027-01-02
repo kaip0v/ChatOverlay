@@ -631,6 +631,65 @@ impl AppState {
         }
     }
 
+    /// Queries Roblox public Users API (`users.roblox.com/v1/users/{id}`) to verify the
+    /// account exists, is not banned on Roblox, and retrieve its authoritative username/displayName.
+    /// Returns `Ok(None)` on transient network/rate-limit errors so real users are not blocked.
+    pub async fn resolve_roblox_user_identity(
+        &self,
+        roblox_user_id: &str,
+    ) -> Result<Option<(String, String)>, crate::error::AppError> {
+        let rbx_id = roblox_user_id.trim();
+        if rbx_id.is_empty() || rbx_id.len() > 24 || !rbx_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(crate::error::AppError::BadRequest(
+                "Некорректный Roblox ID".to_string(),
+            ));
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .user_agent("ChatOverlay/0.1 (+https://chatoverlay.online)")
+            .build()
+        else {
+            return Ok(None);
+        };
+        let url = format!("https://users.roblox.com/v1/users/{rbx_id}");
+        let Ok(resp) = client.get(url).send().await else {
+            return Ok(None);
+        };
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::BAD_REQUEST
+        {
+            return Err(crate::error::AppError::BadRequest(
+                "Профиль Roblox с таким ID не найден".to_string(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let Ok(val) = resp.json::<serde_json::Value>().await else {
+            return Ok(None);
+        };
+        if val["isBanned"].as_bool().unwrap_or(false) {
+            return Err(crate::error::AppError::Forbidden(
+                "Этот профиль заблокирован в Roblox".to_string(),
+            ));
+        }
+        let name = val["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let display = val["displayName"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| name.clone());
+        match (name, display) {
+            (Some(n), Some(d)) => Ok(Some((n, d))),
+            _ => Ok(None),
+        }
+    }
+
     pub async fn refresh_announcements_cache(&self) {
         if let Ok(list) = crate::db::list_chat_announcements(&self.pool).await {
             let enabled: Vec<_> = list.into_iter().filter(|a| a.enabled && a.every_n_messages > 0).collect();
@@ -991,6 +1050,25 @@ impl RoomHub {
     pub async fn online_user_ids(&self) -> HashSet<String> {
         let guard = self.online_users.read().await;
         guard.keys().cloned().collect()
+    }
+
+    /// Returns the raw game room ID (`inst:{place_id}:{job_id}`) if `user_id` has an active
+    /// WebSocket session inside a real Roblox game server right now.
+    pub async fn active_game_room_for_user(&self, user_id: &str) -> Option<String> {
+        {
+            let online = self.online_users.read().await;
+            if !online.contains_key(user_id) {
+                return None;
+            }
+        }
+        let rooms = self.rooms.read().await;
+        for (scoped_key, ch) in rooms.iter() {
+            let raw_room = scoped_key.split_once('|').map(|(_, r)| r).unwrap_or(scoped_key);
+            if raw_room.starts_with("inst:") && ch.members.values().any(|uid| uid == user_id) {
+                return Some(raw_room.to_string());
+            }
+        }
+        None
     }
 
     pub async fn online_in_game_user_ids(&self) -> HashSet<String> {

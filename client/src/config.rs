@@ -2,6 +2,7 @@ use crate::i18n::AppLanguage;
 use directories::ProjectDirs;
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -49,13 +50,50 @@ pub enum ChatEra {
     Modern,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayTheme {
     #[default]
     Obsidian,
     Glass,
     Midnight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WindowLayoutGeometry {
+    pub chat_offset_x: f32,
+    pub chat_offset_y: f32,
+    pub chat_width_delta: f32,
+    pub chat_height_delta: f32,
+    pub pill_offset_x: f32,
+    pub pill_offset_y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PlaceLayoutPreset {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place_name: Option<String>,
+    pub chat_offset_x: f32,
+    pub chat_offset_y: f32,
+    pub chat_width_delta: f32,
+    pub chat_height_delta: f32,
+    pub pill_offset_x: f32,
+    pub pill_offset_y: f32,
+    pub updated_at: i64,
+}
+
+impl From<&PlaceLayoutPreset> for WindowLayoutGeometry {
+    fn from(p: &PlaceLayoutPreset) -> Self {
+        Self {
+            chat_offset_x: p.chat_offset_x,
+            chat_offset_y: p.chat_offset_y,
+            chat_width_delta: p.chat_width_delta,
+            chat_height_delta: p.chat_height_delta,
+            pill_offset_x: p.pill_offset_x,
+            pill_offset_y: p.pill_offset_y,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +152,9 @@ pub struct AppConfig {
     pub pill_offset_x: f32,
     #[serde(default)]
     pub pill_offset_y: f32,
+    /// Per-place saved chat & pill geometry presets keyed by Roblox `place_id`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub place_layouts: HashMap<String, PlaceLayoutPreset>,
     #[serde(default)]
     pub dms_section_collapsed: bool,
     #[serde(default)]
@@ -148,6 +189,7 @@ impl Default for AppConfig {
             chat_height_delta: 0.0,
             pill_offset_x: 0.0,
             pill_offset_y: 0.0,
+            place_layouts: HashMap::new(),
             dms_section_collapsed: false,
             groups_section_collapsed: false,
         }
@@ -175,6 +217,92 @@ fn is_safe_endpoint_override(raw: &str, allow_ws: bool) -> bool {
 }
 
 impl AppConfig {
+    pub fn default_layout_geometry(&self) -> WindowLayoutGeometry {
+        WindowLayoutGeometry {
+            chat_offset_x: self.chat_offset_x,
+            chat_offset_y: self.chat_offset_y,
+            chat_width_delta: self.chat_width_delta,
+            chat_height_delta: self.chat_height_delta,
+            pill_offset_x: self.pill_offset_x,
+            pill_offset_y: self.pill_offset_y,
+        }
+    }
+
+    pub fn effective_layout_geometry(&self, place_id: Option<&str>) -> WindowLayoutGeometry {
+        if let Some(pid) = place_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(preset) = self.place_layouts.get(pid) {
+                return WindowLayoutGeometry::from(preset);
+            }
+        }
+        self.default_layout_geometry()
+    }
+
+    pub fn layout_geometry_for_target(&self, target_place_id: Option<&str>) -> WindowLayoutGeometry {
+        self.effective_layout_geometry(target_place_id)
+    }
+
+    pub fn set_layout_geometry_for_target(
+        &mut self,
+        target_place_id: Option<&str>,
+        place_name: Option<&str>,
+        geom: WindowLayoutGeometry,
+    ) {
+        let f = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let geom = WindowLayoutGeometry {
+            chat_offset_x: f(geom.chat_offset_x),
+            chat_offset_y: f(geom.chat_offset_y),
+            chat_width_delta: f(geom.chat_width_delta),
+            chat_height_delta: f(geom.chat_height_delta),
+            pill_offset_x: f(geom.pill_offset_x),
+            pill_offset_y: f(geom.pill_offset_y),
+        };
+        if let Some(pid) = target_place_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_name = place_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let entry = self.place_layouts.entry(pid.to_string()).or_default();
+            if clean_name.is_some() {
+                entry.place_name = clean_name;
+            }
+            entry.chat_offset_x = geom.chat_offset_x;
+            entry.chat_offset_y = geom.chat_offset_y;
+            entry.chat_width_delta = geom.chat_width_delta;
+            entry.chat_height_delta = geom.chat_height_delta;
+            entry.pill_offset_x = geom.pill_offset_x;
+            entry.pill_offset_y = geom.pill_offset_y;
+            entry.updated_at = now_ms;
+        } else {
+            self.chat_offset_x = geom.chat_offset_x;
+            self.chat_offset_y = geom.chat_offset_y;
+            self.chat_width_delta = geom.chat_width_delta;
+            self.chat_height_delta = geom.chat_height_delta;
+            self.pill_offset_x = geom.pill_offset_x;
+            self.pill_offset_y = geom.pill_offset_y;
+        }
+    }
+
+    pub fn reset_layout_target(&mut self, target_place_id: Option<&str>) -> bool {
+        if let Some(pid) = target_place_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.place_layouts.remove(pid).is_some()
+        } else {
+            let had_any = self.chat_offset_x != 0.0
+                || self.chat_offset_y != 0.0
+                || self.chat_width_delta != 0.0
+                || self.chat_height_delta != 0.0
+                || self.pill_offset_x != 0.0
+                || self.pill_offset_y != 0.0;
+            self.chat_offset_x = 0.0;
+            self.chat_offset_y = 0.0;
+            self.chat_width_delta = 0.0;
+            self.chat_height_delta = 0.0;
+            self.pill_offset_x = 0.0;
+            self.pill_offset_y = 0.0;
+            had_any
+        }
+    }
+
     pub fn effective_api_base(&self) -> String {
         self.api_base
             .as_deref()
@@ -259,6 +387,9 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
+        if cfg!(test) {
+            return;
+        }
         let path = Self::config_path();
         if let Ok(json) = serde_json::to_string_pretty(self) {
             #[cfg(unix)]
@@ -520,5 +651,58 @@ mod tests {
 
         let cfg_path = AppConfig::config_path();
         assert_eq!(cfg_path.file_name().and_then(|s| s.to_str()), Some("config.json"));
+    }
+
+    #[test]
+    fn place_layout_presets_switch_persist_and_reset_cleanly() {
+        let mut cfg = AppConfig::default();
+        cfg.set_layout_geometry_for_target(
+            None,
+            None,
+            WindowLayoutGeometry {
+                chat_offset_x: 12.0,
+                chat_offset_y: 8.0,
+                chat_width_delta: 20.0,
+                chat_height_delta: 0.0,
+                pill_offset_x: 4.0,
+                pill_offset_y: 2.0,
+            },
+        );
+        // Any unknown place uses default geometry
+        assert_eq!(cfg.effective_layout_geometry(Some("999")).chat_offset_x, 12.0);
+        assert_eq!(cfg.effective_layout_geometry(None).chat_offset_x, 12.0);
+
+        // Save custom geometry for place 891852901
+        cfg.set_layout_geometry_for_target(
+            Some("891852901"),
+            Some("Greenville RP"),
+            WindowLayoutGeometry {
+                chat_offset_x: 240.0,
+                chat_offset_y: 110.0,
+                chat_width_delta: 80.0,
+                chat_height_delta: 40.0,
+                pill_offset_x: 150.0,
+                pill_offset_y: 0.0,
+            },
+        );
+        assert_eq!(cfg.effective_layout_geometry(Some("891852901")).chat_offset_x, 240.0);
+        // Global default and other places remain unchanged
+        assert_eq!(cfg.effective_layout_geometry(Some("123456")).chat_offset_x, 12.0);
+        assert_eq!(cfg.effective_layout_geometry(None).chat_offset_x, 12.0);
+
+        // JSON round-trip preserves presets
+        let json = serde_json::to_string(&cfg).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.effective_layout_geometry(Some("891852901")).chat_offset_x, 240.0);
+        assert_eq!(
+            reloaded.place_layouts.get("891852901").and_then(|p| p.place_name.as_deref()),
+            Some("Greenville RP")
+        );
+
+        // Resetting place preset falls back to standard without altering default offsets
+        assert!(cfg.reset_layout_target(Some("891852901")));
+        assert!(!cfg.reset_layout_target(Some("891852901")));
+        assert_eq!(cfg.effective_layout_geometry(Some("891852901")).chat_offset_x, 12.0);
+        assert_eq!(cfg.chat_offset_x, 12.0);
     }
 }

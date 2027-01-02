@@ -86,6 +86,8 @@ async fn security_headers_middleware(req: Request<axum::body::Body>, next: Next)
 
 async fn cleanup_expired_messages_loop(pool: sqlx::SqlitePool) {
     const RETENTION_7D_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    // Delay the initial cleanup briefly so it does not contend with client reconnect bursts at boot.
+    tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
         match db::cleanup_expired_messages(&pool, RETENTION_7D_MS).await {
             Ok(deleted) if deleted > 0 => {

@@ -148,6 +148,7 @@ pub fn api_router() -> Router<AppState> {
             post(admin_routes::delete_announcement_handler),
         )
         .route("/api/admin/alerts", get(admin_routes::get_security_alerts))
+        .route("/api/admin/link-attempts", get(admin_routes::get_link_attempts_handler))
         .route(
             "/api/admin/alerts/{id}/approve",
             post(admin_routes::approve_alert_handler),
@@ -294,11 +295,29 @@ async fn download_release_asset(
     };
 
     let file_path = state.config.releases_dir.join(&asset);
-    if let Ok(bytes) = tokio::fs::read(&file_path).await {
-        let mut resp = Response::new(Body::from(bytes));
+    if let Ok(file) = tokio::fs::File::open(&file_path).await {
+        let len = file.metadata().await.ok().map(|m| m.len());
+        let stream = futures_util::stream::unfold(Some(file), |maybe_file| async move {
+            use tokio::io::AsyncReadExt;
+            let mut file = maybe_file?;
+            let mut buf = vec![0u8; 64 * 1024];
+            match file.read(&mut buf).await {
+                Ok(0) | Err(_) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), Some(file)))
+                }
+            }
+        });
+        let mut resp = Response::new(Body::from_stream(stream));
         *resp.status_mut() = StatusCode::OK;
         let headers = resp.headers_mut();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        if let Some(size) = len {
+            if let Ok(hv) = HeaderValue::from_str(&size.to_string()) {
+                headers.insert(axum::http::header::CONTENT_LENGTH, hv);
+            }
+        }
         let disp = format!("attachment; filename=\"{asset}\"");
         if let Ok(hv) = HeaderValue::from_str(&disp) {
             headers.insert(CONTENT_DISPOSITION, hv);

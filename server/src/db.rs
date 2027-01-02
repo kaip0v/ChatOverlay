@@ -33,11 +33,12 @@ pub async fn init_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
-        .busy_timeout(std::time::Duration::from_secs(5))
+        .busy_timeout(std::time::Duration::from_secs(15))
+        .pragma("wal_autocheckpoint", "1000")
         .pragma("cache_size", "-4000");
 
     let pool = SqlitePoolOptions::new()
-        .max_connections(8)
+        .max_connections(4)
         .connect_with(options)
         .await?;
 
@@ -152,12 +153,32 @@ pub async fn fetch_user_summary_with_admin(
     let global_role_color: Option<String> = row.try_get("global_role_color")?;
 
     let uid: String = row.try_get("id")?;
-    let effective_ext_id = verified_ext_id.or(log_ext_id);
-    let verif_row = if let Some(ref ext) = effective_ext_id {
-        sqlx::query("SELECT note FROM verified_external_ids WHERE external_user_id = ?1 LIMIT 1")
-            .bind(ext)
-            .fetch_optional(pool)
-            .await?
+    let effective_ext_id = verified_ext_id.clone().or(log_ext_id);
+    let web_row = sqlx::query(
+        r#"
+        SELECT COALESCE(MAX(wa.can_hide_server), 0) AS can_hide, COUNT(*) AS cnt
+        FROM web_account_links wal
+        JOIN web_accounts wa ON wa.id = wal.web_account_id
+        WHERE wal.user_id = ?1 OR (?2 IS NOT NULL AND wal.roblox_user_id = ?2)
+        "#,
+    )
+    .bind(&uid)
+    .bind(verified_ext_id.as_deref())
+    .fetch_one(pool)
+    .await?;
+    let web_linked = web_row.try_get::<i64, _>("cnt").unwrap_or(0) > 0;
+    let can_hide_server = web_row.try_get::<i64, _>("can_hide").unwrap_or(0) != 0;
+
+    let trusted_for_perks = verified_ext_id.is_some() || web_linked;
+    let verif_row = if trusted_for_perks {
+        if let Some(ref ext) = effective_ext_id {
+            sqlx::query("SELECT note FROM verified_external_ids WHERE external_user_id = ?1 LIMIT 1")
+                .bind(ext)
+                .fetch_optional(pool)
+                .await?
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -170,21 +191,11 @@ pub async fn fetch_user_summary_with_admin(
     } else {
         None
     };
-    let web_row = sqlx::query(
-        r#"
-        SELECT COALESCE(MAX(wa.can_hide_server), 0) AS can_hide, COUNT(*) AS cnt
-        FROM web_account_links wal
-        JOIN web_accounts wa ON wa.id = wal.web_account_id
-        WHERE wal.user_id = ?1 OR (?2 IS NOT NULL AND wal.roblox_user_id = ?2)
-        "#,
-    )
-    .bind(&uid)
-    .bind(effective_ext_id.as_deref())
-    .fetch_one(pool)
-    .await?;
-    let web_linked = web_row.try_get::<i64, _>("cnt").unwrap_or(0) > 0;
-    let can_hide_server = web_row.try_get::<i64, _>("can_hide").unwrap_or(0) != 0;
-    let badges = fetch_user_badges_by_ext_id(pool, effective_ext_id.as_deref()).await?;
+    let badges = if trusted_for_perks {
+        fetch_user_badges_by_ext_id(pool, effective_ext_id.as_deref()).await?
+    } else {
+        Vec::new()
+    };
 
     let active_badge = match raw_active_badge.as_deref() {
         Some("") => None,
@@ -514,16 +525,32 @@ pub async fn record_telemetry_and_check_anomalies(
     let mut allowed_ext_name = input.log_external_username.map(str::to_string);
 
     if let Some(ext_id) = allowed_ext_id.clone() {
-        if let Some(owner_row) = sqlx::query(
-            "SELECT user_id FROM external_links WHERE external_user_id = ?1 AND user_id != ?2",
+        let foreign_owner = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT owner_uid FROM (
+                SELECT user_id AS owner_uid FROM external_links WHERE external_user_id = ?1 AND user_id != ?2
+                UNION ALL
+                SELECT user_id AS owner_uid FROM web_account_links WHERE roblox_user_id = ?1 AND user_id != ?2
+            ) LIMIT 1
+            "#,
         )
         .bind(&ext_id)
         .bind(user_id)
         .fetch_optional(pool)
-        .await?
-        {
-            let owner_uid: String = owner_row.try_get("user_id")?;
-            let owner_clone = owner_uid.clone();
+        .await?;
+
+        let preverified_only = if foreign_owner.is_none() && verified_ext_id.as_deref() != Some(ext_id.as_str()) {
+            sqlx::query("SELECT 1 FROM verified_external_ids WHERE external_user_id = ?1 LIMIT 1")
+                .bind(&ext_id)
+                .fetch_optional(pool)
+                .await?
+                .is_some()
+        } else {
+            false
+        };
+
+        if foreign_owner.is_some() || preverified_only {
+            let related = foreign_owner.clone().into_iter().collect::<Vec<_>>();
             spoof_blocked = true;
             allowed_ext_id = None;
             allowed_ext_name = None;
@@ -534,15 +561,15 @@ pub async fn record_telemetry_and_check_anomalies(
                 &display_name,
                 Some(&ext_id),
                 "verified_claim_attempt",
-                Some(&owner_clone),
+                foreign_owner.as_deref(),
                 Some(&ext_id),
                 input.hwid_hash,
                 input.ip_hash,
                 input.ip_prefix,
                 input.geo,
                 None,
-                &format!("Попытка подмены верифицированного Roblox ID {ext_id}"),
-                &[owner_uid],
+                &format!("Попытка подмены защищённого Roblox ID {ext_id}"),
+                &related,
                 now_ms,
             )
             .await?;
@@ -949,6 +976,7 @@ async fn upgrade_player_username(
         r#"
         UPDATE users SET username = ?2
         WHERE id = ?1
+          AND password_hash = '!auto'
           AND username LIKE 'player\_%' ESCAPE '\'
           AND NOT EXISTS (
               SELECT 1 FROM users u2 WHERE u2.id != ?1 AND LOWER(u2.username) = LOWER(?2)
@@ -978,7 +1006,7 @@ pub async fn resolve_verified_external_claim(
     ip_prefix: Option<&str>,
     geo: Option<(f64, f64)>,
 ) -> Result<VerifiedExtResolution, AppError> {
-    let Some(row) = sqlx::query(
+    let owner_row = sqlx::query(
         r#"
         SELECT u.id, u.username, u.display_name, u.password_hash
         FROM external_links el
@@ -989,8 +1017,36 @@ pub async fn resolve_verified_external_claim(
     )
     .bind(ext_id)
     .fetch_optional(pool)
-    .await?
-    else {
+    .await?;
+
+    let owner_row = if owner_row.is_some() {
+        owner_row
+    } else {
+        sqlx::query(
+            r#"
+            SELECT u.id, u.username, u.display_name, u.password_hash
+            FROM web_account_links wal
+            JOIN users u ON u.id = wal.user_id
+            WHERE wal.roblox_user_id = ?1
+            LIMIT 1
+            "#,
+        )
+        .bind(ext_id)
+        .fetch_optional(pool)
+        .await?
+    };
+
+    let Some(row) = owner_row else {
+        let preverified = sqlx::query(
+            "SELECT 1 FROM verified_external_ids WHERE external_user_id = ?1 LIMIT 1",
+        )
+        .bind(ext_id)
+        .fetch_optional(pool)
+        .await?
+        .is_some();
+        if preverified {
+            return Ok(VerifiedExtResolution::Blocked { alerts_changed: false });
+        }
         return Ok(VerifiedExtResolution::NotVerified);
     };
 
@@ -2038,7 +2094,28 @@ pub async fn apply_global_ban(
     .execute(pool)
     .await?;
 
+    let mut revoke_uids: Vec<String> = Vec::new();
     if let Some(ref uid) = resolved_uid {
+        revoke_uids.push(uid.clone());
+    }
+    if let Some(ref ext) = resolved_ext_id {
+        let extra_uids: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT u.id FROM users u
+            LEFT JOIN external_links el ON el.user_id = u.id
+            WHERE el.external_user_id = ?1 OR u.log_external_user_id = ?1
+            "#,
+        )
+        .bind(ext)
+        .fetch_all(pool)
+        .await?;
+        for u in extra_uids {
+            if !revoke_uids.contains(&u) {
+                revoke_uids.push(u);
+            }
+        }
+    }
+    for uid in &revoke_uids {
         sqlx::query("UPDATE sessions SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL")
             .bind(uid)
             .bind(now_ms)
@@ -3174,7 +3251,7 @@ pub async fn block_device_from_alert(
 ) -> Result<AppliedBanInfo, AppError> {
     let row = sqlx::query(
         r#"
-        SELECT user_id, new_hwid_hash, new_ip_hash, details
+        SELECT alert_type, user_id, external_user_id, new_hwid_hash, new_ip_hash, details
         FROM security_alerts
         WHERE id = ?1
         "#,
@@ -3184,13 +3261,36 @@ pub async fn block_device_from_alert(
     .await?
     .ok_or_else(|| AppError::NotFound("Security alert not found".to_string()))?;
 
+    let alert_type: String = row.try_get("alert_type")?;
+    let alert_uid: String = row.try_get("user_id")?;
+    let alert_ext_id: Option<String> = row.try_get("external_user_id")?;
     let new_hwid: Option<String> = row.try_get("new_hwid_hash")?;
     let new_ip: Option<String> = row.try_get("new_ip_hash")?;
     let details: String = row.try_get("details")?;
 
-    if new_hwid.is_none() && new_ip.is_none() {
+    let is_link_alert = matches!(
+        alert_type.as_str(),
+        "suspicious_link_attempt"
+            | "link_multi_account"
+            | "link_hwid_mismatch"
+            | "link_cabinet_multi_hwid"
+            | "link_ip_mismatch"
+            | "link_cabinet_hopping"
+    );
+    let ban_uid = if is_link_alert {
+        Some(alert_uid)
+    } else {
+        None
+    };
+    let ban_ext = if is_link_alert && alert_type != "suspicious_link_attempt" {
+        alert_ext_id
+    } else {
+        None
+    };
+
+    if new_hwid.is_none() && new_ip.is_none() && ban_uid.is_none() {
         return Err(AppError::BadRequest(
-            "Alert has no device HWID or IP hash to block".to_string(),
+            "Alert has no device HWID, IP hash, or offending user to block".to_string(),
         ));
     }
 
@@ -3201,9 +3301,9 @@ pub async fn block_device_from_alert(
         .take(180)
         .collect::<String>();
 
-    // Prefer blocking the specific HWID; if HWID is absent, fall back to the new IP hash.
+    // On link/spoof alerts block HWID + IP + offending user; on hwid_change block only intruder HWID (or IP fallback).
     let ban_hwid = new_hwid.clone();
-    let ban_ip = if ban_hwid.is_none() {
+    let ban_ip = if is_link_alert || ban_hwid.is_none() {
         new_ip.clone()
     } else {
         None
@@ -3212,10 +3312,12 @@ pub async fn block_device_from_alert(
     sqlx::query(
         r#"
         INSERT INTO global_bans (id, user_id, external_user_id, ip_hash, hwid_hash, reason, banned_by, expires_at, created_at)
-        VALUES (?1, NULL, NULL, ?2, ?3, ?4, ?5, NULL, ?6)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
         "#,
     )
     .bind(&ban_id)
+    .bind(&ban_uid)
+    .bind(&ban_ext)
     .bind(&ban_ip)
     .bind(&ban_hwid)
     .bind(&reason)
@@ -3224,6 +3326,14 @@ pub async fn block_device_from_alert(
     .execute(pool)
     .await?;
 
+    if let Some(ref uid) = ban_uid {
+        sqlx::query("UPDATE sessions SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL")
+            .bind(uid)
+            .bind(now_ms)
+            .execute(pool)
+            .await?;
+    }
+
     sqlx::query("UPDATE security_alerts SET status = 'blocked' WHERE id = ?1")
         .bind(alert_id)
         .execute(pool)
@@ -3231,8 +3341,8 @@ pub async fn block_device_from_alert(
 
     Ok(AppliedBanInfo {
         ban_id,
-        user_id: None,
-        external_user_id: None,
+        user_id: ban_uid,
+        external_user_id: ban_ext,
         ip_hash: ban_ip,
         hwid_hash: ban_hwid,
     })
@@ -3653,7 +3763,23 @@ pub struct OverlayTicketInfo {
     pub roblox_user_id: String,
     pub roblox_username: String,
     pub roblox_display_name: String,
-    pub confirm_code: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AdminLinkTicketAuditRow {
+    pub id: String,
+    pub user_id: Option<String>,
+    pub roblox_user_id: Option<String>,
+    pub roblox_username: Option<String>,
+    pub web_account_id: Option<String>,
+    pub hwid_hash: Option<String>,
+    pub ip_prefix: Option<String>,
+    pub room_id: Option<String>,
+    pub consumed: bool,
+    pub attempts: i64,
+    pub created_at: i64,
+    pub confirmed_at: Option<i64>,
     pub expires_at: i64,
 }
 
@@ -3895,16 +4021,9 @@ pub async fn resolve_or_create_user_for_roblox(
     if let Some(existing) = sqlx::query(
         r#"
         SELECT u.id
-        FROM users u
-        LEFT JOIN external_links el ON el.user_id = u.id
-        WHERE el.external_user_id = ?1 OR u.log_external_user_id = ?1
-        ORDER BY
-            CASE
-                WHEN el.external_user_id = ?1 THEN 0
-                WHEN u.username NOT LIKE 'player\_%' ESCAPE '\' THEN 1
-                ELSE 2
-            END,
-            u.created_at ASC
+        FROM external_links el
+        JOIN users u ON u.id = el.user_id
+        WHERE el.external_user_id = ?1
         LIMIT 1
         "#,
     )
@@ -3913,14 +4032,6 @@ pub async fn resolve_or_create_user_for_roblox(
     .await?
     {
         let uid: String = existing.try_get("id")?;
-        let _ = sqlx::query(
-            "UPDATE users SET log_external_user_id = COALESCE(log_external_user_id, ?2), log_external_username = COALESCE(log_external_username, ?3) WHERE id = ?1",
-        )
-        .bind(&uid)
-        .bind(roblox_user_id)
-        .bind(roblox_username)
-        .execute(pool)
-        .await;
         return Ok(uid);
     }
 
@@ -4008,7 +4119,7 @@ pub async fn bind_roblox_profile_to_web_account(
     };
 
     let now_ms = chrono::Utc::now().timestamp_millis();
-    sqlx::query(
+    let res = sqlx::query(
         r#"
         INSERT INTO web_account_links (roblox_user_id, web_account_id, user_id, roblox_username, roblox_display_name, link_method, linked_at)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -4018,6 +4129,7 @@ pub async fn bind_roblox_profile_to_web_account(
             roblox_display_name = excluded.roblox_display_name,
             link_method = excluded.link_method,
             linked_at = excluded.linked_at
+        WHERE web_account_links.web_account_id = excluded.web_account_id
         "#,
     )
     .bind(roblox_user_id)
@@ -4029,6 +4141,11 @@ pub async fn bind_roblox_profile_to_web_account(
     .bind(now_ms)
     .execute(pool)
     .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::Conflict(
+            "Этот профиль Roblox уже привязан к другому веб-кабинету".to_string(),
+        ));
+    }
 
     Ok(user_id)
 }
@@ -4360,6 +4477,287 @@ pub async fn mark_bio_challenge_consumed(pool: &SqlitePool, challenge_id: &str) 
     Ok(res.rows_affected() == 1)
 }
 
+pub async fn record_link_attempt_and_check_alerts(
+    pool: &SqlitePool,
+    user_id: &str,
+    roblox_user_id: &str,
+    roblox_username: &str,
+    roblox_display_name: &str,
+    hwid_hash: Option<&str>,
+    ip_hash: Option<&str>,
+    ip_prefix: Option<&str>,
+    room_id: Option<&str>,
+) -> Result<(Option<String>, bool), AppError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut alerts_changed = false;
+    let room_label = room_id.unwrap_or("unknown");
+
+    // 1. Check if this Roblox profile is already bound to a web cabinet account
+    let existing_web_link = sqlx::query(
+        r#"
+        SELECT wal.web_account_id, wal.linked_hwid_hash, wal.linked_ip_prefix,
+               COALESCE(wa.email, wa.display_name, wal.web_account_id) AS owner_label
+        FROM web_account_links wal
+        LEFT JOIN web_accounts wa ON wa.id = wal.web_account_id
+        WHERE wal.roblox_user_id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(roblox_user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(row) = existing_web_link {
+        let owner_label: Option<String> = row.try_get("owner_label").ok();
+        let owner_hwid: Option<String> = row.try_get("linked_hwid_hash").ok().flatten();
+        let details = format!(
+            "Попытка повторной привязки уже привязанного Roblox профиля @{} (ID {}) из комнаты {}; кабинет={}, текущий HWID={:?}, текущий IP-префикс={:?}, владелец HWID={:?}",
+            roblox_username,
+            roblox_user_id,
+            room_label,
+            owner_label.as_deref().unwrap_or("?"),
+            hwid_hash,
+            ip_prefix,
+            owner_hwid.as_deref()
+        );
+        if insert_security_alert_dedup(
+            pool,
+            user_id,
+            roblox_username,
+            roblox_display_name,
+            Some(roblox_user_id),
+            "suspicious_link_attempt",
+            owner_hwid.as_deref(),
+            Some(roblox_user_id),
+            hwid_hash,
+            ip_hash,
+            ip_prefix,
+            None,
+            None,
+            &details,
+            &[user_id.to_string()],
+            now_ms,
+        )
+        .await?
+        {
+            alerts_changed = true;
+        }
+        return Ok((
+            Some("Этот Roblox профиль уже привязан к кабинету. Если это ваш профиль — войдите в уже привязанный кабинет.".to_string()),
+            alerts_changed,
+        ));
+    }
+
+    // 1b. Check if this Roblox ID already belongs to a verified external_links owner on another user_id
+    if let Some(ext_owner) = sqlx::query_scalar::<_, String>(
+        "SELECT user_id FROM external_links WHERE external_user_id = ?1 AND user_id != ?2 LIMIT 1",
+    )
+    .bind(roblox_user_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        let details = format!(
+            "Попытка привязать верифицированный Roblox ID {roblox_user_id} (@{roblox_username}) с чужого аккаунта {user_id} (владелец {ext_owner}, комната {room_label}), HWID={hwid_hash:?}, IP={ip_prefix:?}"
+        );
+        if insert_security_alert_dedup(
+            pool,
+            user_id,
+            roblox_username,
+            roblox_display_name,
+            Some(roblox_user_id),
+            "suspicious_link_attempt",
+            Some(&ext_owner),
+            Some(roblox_user_id),
+            hwid_hash,
+            ip_hash,
+            ip_prefix,
+            None,
+            None,
+            &details,
+            &[user_id.to_string(), ext_owner.clone()],
+            now_ms,
+        )
+        .await?
+        {
+            alerts_changed = true;
+        }
+        return Ok((
+            Some("Этот Roblox профиль подтверждён за другим аккаунтом. Войдите через него для привязки.".to_string()),
+            alerts_changed,
+        ));
+    }
+
+    // 2. Check if this HWID has previously attempted or bound other Roblox accounts
+    if let Some(hw) = hwid_hash.filter(|s| !s.trim().is_empty()) {
+        let other_ticket_rows = sqlx::query(
+            r#"
+            SELECT DISTINCT roblox_user_id, roblox_username
+            FROM web_link_tickets
+            WHERE hwid_hash = ?1
+              AND roblox_user_id IS NOT NULL
+              AND roblox_user_id != ?2
+            LIMIT 8
+            "#,
+        )
+        .bind(hw)
+        .bind(roblox_user_id)
+        .fetch_all(pool)
+        .await?;
+
+        let other_link_rows = sqlx::query(
+            r#"
+            SELECT DISTINCT roblox_user_id, roblox_username
+            FROM web_account_links
+            WHERE linked_hwid_hash = ?1
+              AND roblox_user_id != ?2
+            LIMIT 8
+            "#,
+        )
+        .bind(hw)
+        .bind(roblox_user_id)
+        .fetch_all(pool)
+        .await?;
+
+        let mut others: Vec<String> = Vec::new();
+        for r in other_ticket_rows.into_iter().chain(other_link_rows.into_iter()) {
+            let rid: String = r.try_get("roblox_user_id")?;
+            let rname: String = r.try_get("roblox_username")?;
+            let tag = format!("@{rname} ({rid})");
+            if !others.contains(&tag) {
+                others.push(tag);
+            }
+        }
+        if !others.is_empty() {
+            let details = format!(
+                "С одного HWID пытались привязать несколько Roblox профилей: текущий @{} (ID {}, комната {}), ранее замечены: {}",
+                roblox_username,
+                roblox_user_id,
+                room_label,
+                others.join(", ")
+            );
+            if insert_security_alert_dedup(
+                pool,
+                user_id,
+                roblox_username,
+                roblox_display_name,
+                Some(roblox_user_id),
+                "link_multi_account",
+                Some(&others.join(", ")),
+                Some(roblox_user_id),
+                Some(hw),
+                ip_hash,
+                ip_prefix,
+                None,
+                None,
+                &details,
+                &[user_id.to_string()],
+                now_ms,
+            )
+            .await?
+            {
+                alerts_changed = true;
+            }
+        }
+
+        // 3. Check if this Roblox profile was previously seen on a different HWID (unless current HWID is approved)
+        let current_hwid_approved = sqlx::query(
+            r#"
+            SELECT 1 FROM approved_devices ad
+            JOIN users u ON u.id = ad.user_id
+            LEFT JOIN external_links el ON el.user_id = u.id
+            WHERE ad.kind = 'hwid' AND ad.value_hash = ?1
+              AND (el.external_user_id = ?2 OR u.log_external_user_id = ?2 OR u.id = ?3)
+            LIMIT 1
+            "#,
+        )
+        .bind(hw)
+        .bind(roblox_user_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?
+        .is_some();
+
+        let prev_user_hwids = if current_hwid_approved {
+            Vec::new()
+        } else {
+            sqlx::query(
+                r#"
+                SELECT DISTINCT hw FROM (
+                    SELECT u.last_hwid_hash AS hw
+                    FROM users u
+                    LEFT JOIN external_links el ON el.user_id = u.id
+                    WHERE (el.external_user_id = ?1 OR u.log_external_user_id = ?1 OR u.id = ?2)
+                      AND u.last_hwid_hash IS NOT NULL AND TRIM(u.last_hwid_hash) != ''
+                    UNION
+                    SELECT ad.value_hash AS hw
+                    FROM approved_devices ad
+                    JOIN users u ON u.id = ad.user_id
+                    LEFT JOIN external_links el ON el.user_id = u.id
+                    WHERE ad.kind = 'hwid'
+                      AND (el.external_user_id = ?1 OR u.log_external_user_id = ?1 OR u.id = ?2)
+                      AND ad.value_hash IS NOT NULL AND TRIM(ad.value_hash) != ''
+                    UNION
+                    SELECT t.hwid_hash AS hw
+                    FROM web_link_tickets t
+                    WHERE t.roblox_user_id = ?1
+                      AND t.hwid_hash IS NOT NULL AND TRIM(t.hwid_hash) != ''
+                )
+                WHERE hw != ?3
+                LIMIT 5
+                "#,
+            )
+            .bind(roblox_user_id)
+            .bind(user_id)
+            .bind(hw)
+            .fetch_all(pool)
+            .await?
+        };
+
+        if !prev_user_hwids.is_empty() {
+            let old_hwids: Vec<String> = prev_user_hwids
+                .into_iter()
+                .filter_map(|r| r.try_get::<String, _>("hw").ok())
+                .collect();
+            let details = format!(
+                "Несовпадение HWID при привязке профиля @{} (ID {}, комната {}): текущий HWID={hw}, прежние HWID={}",
+                roblox_username,
+                roblox_user_id,
+                room_label,
+                old_hwids.join(", ")
+            );
+            if insert_security_alert_dedup(
+                pool,
+                user_id,
+                roblox_username,
+                roblox_display_name,
+                Some(roblox_user_id),
+                "link_hwid_mismatch",
+                old_hwids.first().map(|s| s.as_str()),
+                Some(hw),
+                Some(hw),
+                ip_hash,
+                ip_prefix,
+                None,
+                None,
+                &details,
+                &[user_id.to_string()],
+                now_ms,
+            )
+            .await?
+            {
+                alerts_changed = true;
+            }
+            return Ok((
+                Some("Привязка заблокирована: обнаружено другое устройство (HWID) для этого Roblox профиля. Войдите со своего основного устройства или подайте заявку через About.".to_string()),
+                alerts_changed,
+            ));
+        }
+    }
+
+    Ok((None, alerts_changed))
+}
+
 pub async fn create_overlay_to_web_ticket(
     pool: &SqlitePool,
     user_id: &str,
@@ -4369,20 +4767,34 @@ pub async fn create_overlay_to_web_ticket(
     secret_hash: &str,
     confirm_code: &str,
     ttl_ms: i64,
+    ip_hash: Option<&str>,
+    ip_prefix: Option<&str>,
+    hwid_hash: Option<&str>,
+    room_id: Option<&str>,
 ) -> Result<i64, AppError> {
     let id = Uuid::new_v4().to_string();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let expires_at = now_ms + ttl_ms;
+    let retention_cutoff = now_ms - 30 * 24 * 60 * 60 * 1000;
     let _ = sqlx::query("DELETE FROM web_link_tickets WHERE expires_at < ?1")
-        .bind(now_ms)
+        .bind(retention_cutoff)
         .execute(pool)
         .await;
+    // Invalidate any previously unconsumed tickets for this user or Roblox profile
+    let _ = sqlx::query(
+        "UPDATE web_link_tickets SET consumed = 1 WHERE flow = 'overlay_to_web' AND consumed = 0 AND (user_id = ?1 OR roblox_user_id = ?2)",
+    )
+    .bind(user_id)
+    .bind(roblox_user_id)
+    .execute(pool)
+    .await;
     sqlx::query(
         r#"
         INSERT INTO web_link_tickets (
             id, flow, secret_hash, confirm_code, user_id, roblox_user_id, roblox_username,
-            roblox_display_name, web_account_id, attempts, expires_at, consumed, created_at
-        ) VALUES (?1, 'overlay_to_web', ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, 0, ?9)
+            roblox_display_name, web_account_id, attempts, expires_at, consumed, created_at,
+            ip_hash, ip_prefix, hwid_hash, room_id
+        ) VALUES (?1, 'overlay_to_web', ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8, 0, ?9, ?10, ?11, ?12, ?13)
         "#,
     )
     .bind(&id)
@@ -4394,6 +4806,10 @@ pub async fn create_overlay_to_web_ticket(
     .bind(roblox_display_name)
     .bind(expires_at)
     .bind(now_ms)
+    .bind(ip_hash)
+    .bind(ip_prefix)
+    .bind(hwid_hash)
+    .bind(room_id)
     .execute(pool)
     .await?;
     Ok(expires_at)
@@ -4406,7 +4822,7 @@ pub async fn peek_overlay_to_web_ticket(
     let now_ms = chrono::Utc::now().timestamp_millis();
     let row = sqlx::query(
         r#"
-        SELECT roblox_user_id, roblox_username, roblox_display_name, confirm_code, expires_at, consumed
+        SELECT roblox_user_id, roblox_username, roblox_display_name, expires_at, consumed
         FROM web_link_tickets
         WHERE secret_hash = ?1 AND flow = 'overlay_to_web'
         LIMIT 1
@@ -4427,20 +4843,27 @@ pub async fn peek_overlay_to_web_ticket(
         roblox_user_id: r.try_get::<Option<String>, _>("roblox_user_id")?.unwrap_or_default(),
         roblox_username: r.try_get::<Option<String>, _>("roblox_username")?.unwrap_or_default(),
         roblox_display_name: r.try_get::<Option<String>, _>("roblox_display_name")?.unwrap_or_default(),
-        confirm_code: r.try_get::<Option<String>, _>("confirm_code")?.unwrap_or_default(),
         expires_at,
     }))
+}
+
+fn normalize_confirm_digits(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
 pub async fn consume_overlay_to_web_ticket(
     pool: &SqlitePool,
     secret_hash: &str,
+    confirm_code: &str,
     web_account_id: &str,
-) -> Result<String, AppError> {
+    web_ip_hash: Option<&str>,
+    web_ip_prefix: Option<&str>,
+) -> Result<(String, bool), AppError> {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let row = sqlx::query(
         r#"
-        SELECT id, user_id, roblox_user_id, roblox_username, roblox_display_name, expires_at, consumed
+        SELECT id, user_id, roblox_user_id, roblox_username, roblox_display_name,
+               confirm_code, attempts, expires_at, consumed, ip_hash, ip_prefix, hwid_hash, room_id
         FROM web_link_tickets
         WHERE secret_hash = ?1 AND flow = 'overlay_to_web'
         LIMIT 1
@@ -4454,10 +4877,33 @@ pub async fn consume_overlay_to_web_ticket(
     let id: String = row.try_get("id")?;
     let consumed_i: i64 = row.try_get("consumed")?;
     let expires_at: i64 = row.try_get("expires_at")?;
+    let attempts: i64 = row.try_get("attempts")?;
     if consumed_i != 0 || expires_at < now_ms {
         return Err(AppError::BadRequest(
             "Срок действия ссылки истёк — нажмите кнопку в настройках оверлея снова".to_string(),
         ));
+    }
+
+    let expected_code = normalize_confirm_digits(
+        row.try_get::<Option<String>, _>("confirm_code")?.as_deref().unwrap_or(""),
+    );
+    let given_code = normalize_confirm_digits(confirm_code);
+    if expected_code.len() != 6 || !crate::auth::constant_time_eq(&given_code, &expected_code) {
+        let next_attempts = attempts + 1;
+        let invalidate = next_attempts >= 5;
+        let _ = sqlx::query(
+            "UPDATE web_link_tickets SET attempts = ?2, consumed = CASE WHEN ?3 THEN 1 ELSE consumed END WHERE id = ?1 AND consumed = 0",
+        )
+        .bind(&id)
+        .bind(next_attempts)
+        .bind(invalidate)
+        .execute(pool)
+        .await;
+        return Err(AppError::BadRequest(if invalidate {
+            "Слишком много неверных попыток кода — запросите новую ссылку в оверлее".to_string()
+        } else {
+            "Неверный 6-значный код сверки из настроек оверлея".to_string()
+        }));
     }
 
     let user_id = row
@@ -4472,39 +4918,232 @@ pub async fn consume_overlay_to_web_ticket(
     let rbx_dn = row
         .try_get::<Option<String>, _>("roblox_display_name")?
         .unwrap_or_else(|| rbx_name.clone());
+    let ticket_ip_hash: Option<String> = row.try_get("ip_hash").ok().flatten();
+    let ticket_ip_prefix: Option<String> = row.try_get("ip_prefix").ok().flatten();
+    let ticket_hwid_hash: Option<String> = row.try_get("hwid_hash").ok().flatten();
+    let ticket_room_id: Option<String> = row.try_get("room_id").ok().flatten();
 
-    let upd = sqlx::query("UPDATE web_link_tickets SET consumed = 1 WHERE id = ?1 AND consumed = 0")
-        .bind(&id)
-        .execute(pool)
-        .await?;
+    if let Some(reason) = check_global_ban(
+        pool,
+        Some(&user_id),
+        Some(&rbx_id),
+        ticket_ip_hash.as_deref().or(web_ip_hash),
+        ticket_hwid_hash.as_deref(),
+    )
+    .await?
+    {
+        return Err(AppError::Forbidden(format!("Бан: {reason}")));
+    }
+    if let Some(w_ip) = web_ip_hash {
+        if let Some(reason) = check_global_ban(pool, None, None, Some(w_ip), None).await? {
+            return Err(AppError::Forbidden(format!("Бан: {reason}")));
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    let upd = sqlx::query(
+        "UPDATE web_link_tickets SET consumed = 1, web_account_id = ?2, confirmed_at = ?3 WHERE id = ?1 AND consumed = 0",
+    )
+    .bind(&id)
+    .bind(web_account_id)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
     if upd.rows_affected() == 0 {
         return Err(AppError::BadRequest("Тикет уже использован".to_string()));
     }
 
-    let bound_uid = match bind_roblox_profile_to_web_account(
-        pool,
-        web_account_id,
-        &rbx_id,
-        &rbx_name,
-        &rbx_dn,
-        "overlay_ticket",
-        Some(&user_id),
+    if let Some(existing_owner) = sqlx::query_scalar::<_, String>(
+        "SELECT web_account_id FROM web_account_links WHERE roblox_user_id = ?1 LIMIT 1",
     )
-    .await
+    .bind(&rbx_id)
+    .fetch_optional(&mut *tx)
+    .await?
     {
-        Ok(uid) => uid,
-        Err(err) => {
-            let _ = sqlx::query("UPDATE web_link_tickets SET consumed = 0 WHERE id = ?1")
-                .bind(&id)
-                .execute(pool)
-                .await;
-            return Err(err);
+        if existing_owner != web_account_id {
+            return Err(AppError::Conflict(
+                "Этот профиль Roblox уже привязан к другому веб-кабинету".to_string(),
+            ));
         }
-    };
+    }
 
-    Ok(bound_uid)
+    let _ = sqlx::query(
+        "UPDATE users SET log_external_user_id = COALESCE(log_external_user_id, ?2), log_external_username = COALESCE(log_external_username, ?3) WHERE id = ?1",
+    )
+    .bind(&user_id)
+    .bind(&rbx_id)
+    .bind(&rbx_name)
+    .execute(&mut *tx)
+    .await?;
+
+    let effective_ip_hash = ticket_ip_hash.as_deref().or(web_ip_hash);
+    let effective_ip_prefix = ticket_ip_prefix.as_deref().or(web_ip_prefix);
+    let link_res = sqlx::query(
+        r#"
+        INSERT INTO web_account_links (
+            roblox_user_id, web_account_id, user_id, roblox_username, roblox_display_name,
+            link_method, linked_at, linked_hwid_hash, linked_ip_hash, linked_ip_prefix
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, 'overlay_ticket', ?6, ?7, ?8, ?9)
+        ON CONFLICT(roblox_user_id) DO UPDATE SET
+            user_id = excluded.user_id,
+            roblox_username = excluded.roblox_username,
+            roblox_display_name = excluded.roblox_display_name,
+            link_method = excluded.link_method,
+            linked_at = excluded.linked_at,
+            linked_hwid_hash = COALESCE(excluded.linked_hwid_hash, web_account_links.linked_hwid_hash),
+            linked_ip_hash = COALESCE(excluded.linked_ip_hash, web_account_links.linked_ip_hash),
+            linked_ip_prefix = COALESCE(excluded.linked_ip_prefix, web_account_links.linked_ip_prefix)
+        WHERE web_account_links.web_account_id = excluded.web_account_id
+        "#,
+    )
+    .bind(&rbx_id)
+    .bind(web_account_id)
+    .bind(&user_id)
+    .bind(&rbx_name)
+    .bind(&rbx_dn)
+    .bind(now_ms)
+    .bind(ticket_hwid_hash.as_deref())
+    .bind(effective_ip_hash)
+    .bind(effective_ip_prefix)
+    .execute(&mut *tx)
+    .await?;
+    if link_res.rows_affected() == 0 {
+        return Err(AppError::Conflict(
+            "Этот профиль Roblox уже привязан к другому веб-кабинету".to_string(),
+        ));
+    }
+    tx.commit().await?;
+    let bound_uid = user_id;
+
+    let mut alerts_changed = false;
+    if let (Some(t_pref), Some(w_pref)) = (ticket_ip_prefix.as_deref(), web_ip_prefix) {
+        if t_pref != w_pref && t_pref != "unknown" && w_pref != "unknown" {
+            let details = format!(
+                "Подтверждение привязки @{} (ID {rbx_id}) из другой подсети: оверлей={t_pref}, браузер={w_pref}, комната={}, HWID={:?}",
+                rbx_name,
+                ticket_room_id.as_deref().unwrap_or("unknown"),
+                ticket_hwid_hash
+            );
+            if insert_security_alert_dedup(
+                pool,
+                &bound_uid,
+                &rbx_name,
+                &rbx_dn,
+                Some(&rbx_id),
+                "link_ip_mismatch",
+                Some(t_pref),
+                Some(w_pref),
+                ticket_hwid_hash.as_deref(),
+                web_ip_hash.or(ticket_ip_hash.as_deref()),
+                Some(w_pref),
+                None,
+                None,
+                &details,
+                &[bound_uid.clone()],
+                now_ms,
+            )
+            .await?
+            {
+                alerts_changed = true;
+            }
+        }
+    }
+
+    let prev_cab_cnt: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(DISTINCT web_account_id)
+        FROM web_link_tickets
+        WHERE roblox_user_id = ?1 AND web_account_id IS NOT NULL AND web_account_id != ?2
+        "#,
+    )
+    .bind(&rbx_id)
+    .bind(web_account_id)
+    .fetch_one(pool)
+    .await?;
+    if prev_cab_cnt > 0 {
+        let details = format!(
+            "Перепривязка профиля @{} (ID {rbx_id}) между разными веб-кабинетами (текущий {web_account_id}, прежних кабинетов: {prev_cab_cnt}, HWID={:?})",
+            rbx_name,
+            ticket_hwid_hash
+        );
+        if insert_security_alert_dedup(
+            pool,
+            &bound_uid,
+            &rbx_name,
+            &rbx_dn,
+            Some(&rbx_id),
+            "link_cabinet_hopping",
+            Some(&prev_cab_cnt.to_string()),
+            Some(web_account_id),
+            ticket_hwid_hash.as_deref(),
+            effective_ip_hash,
+            effective_ip_prefix,
+            None,
+            None,
+            &details,
+            &[bound_uid.clone()],
+            now_ms,
+        )
+        .await?
+        {
+            alerts_changed = true;
+        }
+    }
+
+    let hwid_rows = sqlx::query(
+        r#"
+        SELECT DISTINCT linked_hwid_hash
+        FROM web_account_links
+        WHERE web_account_id = ?1
+          AND linked_hwid_hash IS NOT NULL
+          AND TRIM(linked_hwid_hash) != ''
+        "#,
+    )
+    .bind(web_account_id)
+    .fetch_all(pool)
+    .await?;
+
+    let distinct_hwids: Vec<String> = hwid_rows
+        .into_iter()
+        .filter_map(|r| r.try_get::<String, _>("linked_hwid_hash").ok())
+        .collect();
+    if distinct_hwids.len() >= 2 {
+        let details = format!(
+            "К одному веб-кабинету ({web_account_id}) привязаны профили с разных HWID ({}): профиль @{} (ID {}, комната {})",
+            distinct_hwids.join(", "),
+            rbx_name,
+            rbx_id,
+            ticket_room_id.as_deref().unwrap_or("unknown"),
+        );
+        if insert_security_alert_dedup(
+            pool,
+            &bound_uid,
+            &rbx_name,
+            &rbx_dn,
+            Some(&rbx_id),
+            "link_cabinet_multi_hwid",
+            distinct_hwids.first().map(|s| s.as_str()),
+            ticket_hwid_hash.as_deref(),
+            ticket_hwid_hash.as_deref(),
+            effective_ip_hash,
+            effective_ip_prefix,
+            None,
+            None,
+            &details,
+            &[bound_uid.clone()],
+            now_ms,
+        )
+        .await?
+        {
+            alerts_changed = true;
+        }
+    }
+
+    Ok((bound_uid, alerts_changed))
 }
 
+#[allow(dead_code)]
 pub async fn create_web_to_overlay_code(
     pool: &SqlitePool,
     web_account_id: &str,
@@ -4540,6 +5179,7 @@ pub async fn create_web_to_overlay_code(
     Ok(expires_at)
 }
 
+#[allow(dead_code)]
 pub async fn redeem_web_to_overlay_code(
     pool: &SqlitePool,
     secret_hash: &str,
@@ -4935,6 +5575,8 @@ async fn load_linked_profiles_for_account(
             wal.roblox_display_name,
             wal.link_method,
             wal.linked_at,
+            wal.linked_hwid_hash,
+            wal.linked_ip_prefix,
             u.last_ip_hash,
             u.last_hwid_hash,
             u.active_badge,
@@ -4977,6 +5619,8 @@ async fn load_linked_profiles_for_account(
         let rbx_id: String = r.try_get("roblox_user_id")?;
         let last_ip: Option<String> = r.try_get("last_ip_hash")?;
         let last_hwid: Option<String> = r.try_get("last_hwid_hash")?;
+        let linked_hwid_hash: Option<String> = r.try_get::<Option<String>, _>("linked_hwid_hash")?.or_else(|| last_hwid.clone());
+        let linked_ip_prefix: Option<String> = r.try_get("linked_ip_prefix")?;
         let is_verif: i64 = r.try_get("is_verif")?;
         let hide_verif: i64 = r.try_get("hide_verification")?;
 
@@ -5026,6 +5670,8 @@ async fn load_linked_profiles_for_account(
             custom_suffix: r.try_get("custom_suffix")?,
             custom_suffix_color: r.try_get("custom_suffix_color")?,
             role_color: r.try_get("role_color")?,
+            linked_hwid_hash,
+            linked_ip_prefix,
         });
     }
     Ok(profiles)
@@ -5306,6 +5952,46 @@ pub async fn resolve_dm_target_user(
     Ok(Some(summary))
 }
 
+pub async fn list_recent_link_tickets_for_admin(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<AdminLinkTicketAuditRow>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, user_id, roblox_user_id, roblox_username, web_account_id,
+               hwid_hash, ip_prefix, room_id, consumed, attempts,
+               created_at, confirmed_at, expires_at
+        FROM web_link_tickets
+        WHERE flow = 'overlay_to_web'
+        ORDER BY created_at DESC
+        LIMIT ?1
+        "#,
+    )
+    .bind(limit.clamp(1, 200))
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(AdminLinkTicketAuditRow {
+            id: r.try_get("id")?,
+            user_id: r.try_get("user_id")?,
+            roblox_user_id: r.try_get("roblox_user_id")?,
+            roblox_username: r.try_get("roblox_username")?,
+            web_account_id: r.try_get("web_account_id")?,
+            hwid_hash: r.try_get("hwid_hash")?,
+            ip_prefix: r.try_get("ip_prefix")?,
+            room_id: r.try_get("room_id")?,
+            consumed: r.try_get::<i64, _>("consumed")? != 0,
+            attempts: r.try_get("attempts")?,
+            created_at: r.try_get("created_at")?,
+            confirmed_at: r.try_get("confirmed_at")?,
+            expires_at: r.try_get("expires_at")?,
+        });
+    }
+    Ok(out)
+}
+
 pub async fn list_user_ids_for_web_account(
     pool: &SqlitePool,
     account_id: &str,
@@ -5316,7 +6002,6 @@ pub async fn list_user_ids_for_web_account(
         FROM web_account_links wal
         LEFT JOIN external_links el ON el.external_user_id = wal.roblox_user_id
         JOIN users u ON u.id = wal.user_id
-            OR u.log_external_user_id = wal.roblox_user_id
             OR (el.user_id IS NOT NULL AND u.id = el.user_id)
         WHERE wal.web_account_id = ?1
         "#,
@@ -5627,9 +6312,11 @@ pub async fn create_group_chat(
     let mut seen_targets = HashSet::new();
     seen_targets.insert(owner_user_id.to_string());
 
-    let inviter = fetch_user_summary(pool, config, owner_user_id, None)
+    let mut inviter = fetch_user_summary(pool, config, owner_user_id, None)
         .await?
         .ok_or_else(|| AppError::Unauthorized("User not found".to_string()))?;
+    inviter.badges.clear();
+    inviter.can_hide_server = false;
 
     let mut resolved_targets = Vec::new();
     for q in invite_queries.iter().take(MAX_GROUP_MEMBERS.saturating_sub(1)) {
@@ -5795,9 +6482,11 @@ pub async fn invite_user_to_group(
     .execute(pool)
     .await?;
 
-    let inviter = fetch_user_summary(pool, config, inviter_user_id, None)
+    let mut inviter = fetch_user_summary(pool, config, inviter_user_id, None)
         .await?
         .ok_or_else(|| AppError::Unauthorized("Inviter not found".to_string()))?;
+    inviter.badges.clear();
+    inviter.can_hide_server = false;
 
     let shown_name = target
         .custom_nick
@@ -7024,12 +7713,36 @@ mod tests {
             "ticket_hash_1",
             "123-456",
             60_000,
+            Some("ip_hash_1"),
+            Some("203.0.113.x"),
+            Some("hwid_hash_1"),
+            Some("inst:123:job-1"),
         )
         .await
         .unwrap();
         let info = peek_overlay_to_web_ticket(&pool, "ticket_hash_1").await.unwrap().unwrap();
-        assert_eq!(info.confirm_code, "123-456");
-        let bound_uid = consume_overlay_to_web_ticket(&pool, "ticket_hash_1", &acc.id).await.unwrap();
+        assert_eq!(info.roblox_user_id, "3695446023");
+        // Wrong confirmation code is rejected without consuming ticket
+        assert!(consume_overlay_to_web_ticket(
+            &pool,
+            "ticket_hash_1",
+            "000-000",
+            &acc.id,
+            Some("web_ip_hash_1"),
+            Some("203.0.113.x"),
+        )
+        .await
+        .is_err());
+        let (bound_uid, _) = consume_overlay_to_web_ticket(
+            &pool,
+            "ticket_hash_1",
+            "123-456",
+            &acc.id,
+            Some("web_ip_hash_1"),
+            Some("203.0.113.x"),
+        )
+        .await
+        .unwrap();
         assert_eq!(bound_uid, "u_fst");
 
         // Second profile linked via Bio (creates a new users row transparently)

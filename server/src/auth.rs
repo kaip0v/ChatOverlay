@@ -105,18 +105,23 @@ pub fn hash_token(token: &str) -> String {
 pub fn extract_raw_client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
     if peer.ip().is_loopback() {
         // Caddy on 127.0.0.1 appends the true TCP client IP at the end of X-Forwarded-For.
-        // Taking the rightmost non-empty entry prevents clients from spoofing X-Forwarded-For!
+        // Taking the rightmost valid IP entry prevents clients from spoofing X-Forwarded-For!
         headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').rev().map(str::trim).find(|p| !p.is_empty()))
+            .and_then(|s| {
+                s.split(',')
+                    .rev()
+                    .map(str::trim)
+                    .find(|p| p.parse::<std::net::IpAddr>().is_ok())
+            })
             .map(str::to_string)
             .or_else(|| {
                 headers
                     .get("x-real-ip")
                     .and_then(|v| v.to_str().ok())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
                     .map(str::to_string)
             })
             .unwrap_or_else(|| peer.ip().to_string())

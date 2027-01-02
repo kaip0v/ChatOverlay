@@ -123,8 +123,8 @@ pub enum NetCommand {
     CheckForUpdate,
     InstallUpdate(UpdateManifest),
     CreateWebLinkTicket,
-    RedeemWebLinkCode {
-        code: String,
+    ResolvePlaceName {
+        place_id: String,
     },
     LookupDmTarget {
         query: String,
@@ -247,8 +247,9 @@ pub enum NetEvent {
         confirm_code: String,
         open_url: String,
     },
-    WebLinkCodeRedeemed {
-        roblox_username: String,
+    PlaceNameResolved {
+        place_id: String,
+        game_name: Option<String>,
     },
     ChatListsSync {
         groups: Vec<GroupSummary>,
@@ -451,6 +452,8 @@ async fn network_loop(
                     ping_interval.tick().await;
                     let mut upd_interval = tokio::time::interval(Duration::from_secs(1800));
                     upd_interval.tick().await;
+                    let mut token_refresh_interval = tokio::time::interval(Duration::from_secs(600));
+                    token_refresh_interval.tick().await;
 
                     loop {
                         tokio::select! {
@@ -474,6 +477,9 @@ async fn network_loop(
                                         break;
                                     }
                                 }
+                            }
+                            _ = token_refresh_interval.tick() => {
+                                let _ = refresh_access_token_silently(&http, &api_base, &mut st, &evt_tx, &ctx).await;
                             }
                             _ = upd_interval.tick() => {
                                 let http_upd = http.clone();
@@ -675,44 +681,7 @@ async fn network_loop(
 
                     emit(&evt_tx, &ctx, NetEvent::WsDisconnected);
 
-                    if let Some(ref rt_tok) = st.refresh_token {
-                        if let Ok(resp) = http
-                            .post(format!("{api_base}/api/auth/refresh"))
-                            .header("X-ChatOverlay-Build", client_build_code())
-                            .json(&RefreshRequest {
-                                refresh_token: rt_tok.clone(),
-                                hwid_hash: Some(st.hwid_hash.clone()),
-                            })
-                            .send()
-                            .await
-                        {
-                            if resp.status().is_success() {
-                                if let Ok(auth) = resp.json::<AuthResponse>().await {
-                                    let scope_id = auth
-                                        .user
-                                        .external_user_id
-                                        .as_deref()
-                                        .or(st.game_user_id.as_deref());
-                                    save_session_credentials_for(scope_id, &auth.user.username, &auth.refresh_token);
-                                    st.access_token = Some(auth.access_token);
-                                    st.refresh_token = Some(auth.refresh_token);
-                                    emit(
-                                        &evt_tx,
-                                        &ctx,
-                                        NetEvent::Authenticated {
-                                            user: auth.user,
-                                            is_admin: auth.is_admin,
-                                        },
-                                    );
-                                }
-                            } else if matches!(resp.status().as_u16(), 401 | 403) {
-                                clear_session_credentials_for(st.game_user_id.as_deref());
-                                st.access_token = None;
-                                st.refresh_token = None;
-                                emit(&evt_tx, &ctx, NetEvent::LoggedOut);
-                            }
-                        }
-                    }
+                    let _ = refresh_access_token_silently(&http, &api_base, &mut st, &evt_tx, &ctx).await;
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
@@ -1035,14 +1004,15 @@ async fn handle_cmd(
             }
         }
         NetCommand::FetchReports => {
-            let Some(tok) = st.access_token.as_ref() else {
+            if st.access_token.is_none() {
                 return;
-            };
-            match http
-                .get(format!("{api_base}/api/admin/reports"))
-                .bearer_auth(tok)
-                .send()
-                .await
+            }
+            match send_authed_with_refresh(http, api_base, st, evt_tx, ctx, |http_c, base, tok| {
+                http_c
+                    .get(format!("{base}/api/admin/reports"))
+                    .bearer_auth(tok)
+            })
+            .await
             {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(list) = resp.json::<Vec<AdminReportView>>().await {
@@ -1054,15 +1024,16 @@ async fn handle_cmd(
             }
         }
         NetCommand::AdminBan(req) => {
-            let Some(tok) = st.access_token.as_ref() else {
+            if st.access_token.is_none() {
                 return;
-            };
-            match http
-                .post(format!("{api_base}/api/admin/ban"))
-                .bearer_auth(tok)
-                .json(&req)
-                .send()
-                .await
+            }
+            match send_authed_with_refresh(http, api_base, st, evt_tx, ctx, |http_c, base, tok| {
+                http_c
+                    .post(format!("{base}/api/admin/ban"))
+                    .bearer_auth(tok)
+                    .json(&req)
+            })
+            .await
             {
                 Ok(resp) if resp.status().is_success() => {
                     emit(evt_tx, ctx, NetEvent::Notice(crate::i18n::t("Блокировка применена", "Ban applied").to_string()));
@@ -1072,14 +1043,15 @@ async fn handle_cmd(
             }
         }
         NetCommand::DismissReport(report_id) => {
-            let Some(tok) = st.access_token.as_ref() else {
+            if st.access_token.is_none() {
                 return;
-            };
-            match http
-                .post(format!("{api_base}/api/admin/reports/{report_id}/dismiss"))
-                .bearer_auth(tok)
-                .send()
-                .await
+            }
+            match send_authed_with_refresh(http, api_base, st, evt_tx, ctx, |http_c, base, tok| {
+                http_c
+                    .post(format!("{base}/api/admin/reports/{report_id}/dismiss"))
+                    .bearer_auth(tok)
+            })
+            .await
             {
                 Ok(resp) if resp.status().is_success() => {
                     emit(evt_tx, ctx, NetEvent::Notice(crate::i18n::t("Жалоба отклонена", "Report dismissed").to_string()));
@@ -1089,15 +1061,16 @@ async fn handle_cmd(
             }
         }
         NetCommand::CreateWebLinkTicket => {
-            let Some(tok) = st.access_token.as_ref() else {
+            if st.access_token.is_none() {
                 emit(evt_tx, ctx, NetEvent::Error(crate::i18n::t("Дождитесь подключения к серверу", "Wait for server connection").to_string()));
                 return;
-            };
-            match http
-                .post(format!("{api_base}/api/client/link-ticket"))
-                .bearer_auth(tok)
-                .send()
-                .await
+            }
+            match send_authed_with_refresh(http, api_base, st, evt_tx, ctx, |http_c, base, tok| {
+                http_c
+                    .post(format!("{base}/api/client/link-ticket"))
+                    .bearer_auth(tok)
+            })
+            .await
             {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(val) = resp.json::<serde_json::Value>().await {
@@ -1121,36 +1094,35 @@ async fn handle_cmd(
                 Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),
             }
         }
-        NetCommand::RedeemWebLinkCode { code } => {
-            let Some(tok) = st.access_token.as_ref() else {
-                emit(evt_tx, ctx, NetEvent::Error(crate::i18n::t("Дождитесь подключения к серверу", "Wait for server connection").to_string()));
+        NetCommand::ResolvePlaceName { place_id } => {
+            let pid = place_id.trim().to_string();
+            if pid.is_empty() || pid.len() > 24 || !pid.chars().all(|c| c.is_ascii_digit()) {
                 return;
-            };
-            match http
-                .post(format!("{api_base}/api/client/redeem-link-code"))
-                .bearer_auth(tok)
-                .json(&serde_json::json!({ "code": code }))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    let rbx = resp
+            }
+            let http_c = http.clone();
+            let base = api_base.trim_end_matches('/').to_string();
+            let evt_p = evt_tx.clone();
+            let ctx_p = ctx.clone();
+            tokio::spawn(async move {
+                let url = format!("{base}/api/rpc/place/{pid}");
+                let game_name = match http_c.get(url).send().await {
+                    Ok(resp) if resp.status().is_success() => resp
                         .json::<serde_json::Value>()
                         .await
                         .ok()
-                        .and_then(|v| v["roblox_username"].as_str().map(str::to_string))
-                        .unwrap_or_else(|| "профиль".to_string());
-                    emit(
-                        evt_tx,
-                        ctx,
-                        NetEvent::WebLinkCodeRedeemed {
-                            roblox_username: rbx,
-                        },
-                    );
-                }
-                Ok(resp) => emit(evt_tx, ctx, NetEvent::Error(parse_http_error(resp).await)),
-                Err(err) => emit(evt_tx, ctx, NetEvent::Error(format!("Ошибка сети: {err}"))),
-            }
+                        .and_then(|v| v["game_name"].as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty()),
+                    _ => None,
+                };
+                emit(
+                    &evt_p,
+                    &ctx_p,
+                    NetEvent::PlaceNameResolved {
+                        place_id: pid,
+                        game_name,
+                    },
+                );
+            });
         }
         NetCommand::LookupDmTarget { query } => {
             if st.access_token.is_some() {
@@ -1276,6 +1248,81 @@ async fn handle_cmd(
             });
         }
     }
+}
+
+async fn refresh_access_token_silently(
+    http: &reqwest::Client,
+    api_base: &str,
+    st: &mut NetSessionState,
+    evt_tx: &std_mpsc::Sender<NetEvent>,
+    ctx: &egui::Context,
+) -> bool {
+    let Some(ref rt_tok) = st.refresh_token else {
+        return false;
+    };
+    let request_scope = st.game_user_id.clone();
+    let Ok(resp) = http
+        .post(format!("{api_base}/api/auth/refresh"))
+        .header("X-ChatOverlay-Build", client_build_code())
+        .json(&RefreshRequest {
+            refresh_token: rt_tok.clone(),
+            hwid_hash: Some(st.hwid_hash.clone()),
+        })
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if resp.status().is_success() {
+        if let Ok(auth) = resp.json::<AuthResponse>().await {
+            let scope_id = auth
+                .user
+                .external_user_id
+                .as_deref()
+                .or(request_scope.as_deref());
+            save_session_credentials_for(scope_id, &auth.user.username, &auth.refresh_token);
+            st.access_token = Some(auth.access_token);
+            st.refresh_token = Some(auth.refresh_token);
+            emit(
+                evt_tx,
+                ctx,
+                NetEvent::Authenticated {
+                    user: auth.user,
+                    is_admin: auth.is_admin,
+                },
+            );
+            return true;
+        }
+    } else if matches!(resp.status().as_u16(), 401 | 403) {
+        clear_session_credentials_for(request_scope.as_deref());
+        st.access_token = None;
+        st.refresh_token = None;
+        emit(evt_tx, ctx, NetEvent::LoggedOut);
+    }
+    false
+}
+
+async fn send_authed_with_refresh<F>(
+    http: &reqwest::Client,
+    api_base: &str,
+    st: &mut NetSessionState,
+    evt_tx: &std_mpsc::Sender<NetEvent>,
+    ctx: &egui::Context,
+    build_req: F,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn(&reqwest::Client, &str, &str) -> reqwest::RequestBuilder,
+{
+    let tok = st.access_token.clone().unwrap_or_default();
+    let resp = build_req(http, api_base, &tok).send().await?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && refresh_access_token_silently(http, api_base, st, evt_tx, ctx).await
+    {
+        if let Some(new_tok) = st.access_token.as_deref() {
+            return build_req(http, api_base, new_tok).send().await;
+        }
+    }
+    Ok(resp)
 }
 
 async fn handle_auth_response(

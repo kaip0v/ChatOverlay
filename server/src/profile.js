@@ -90,9 +90,31 @@
     }
   }
 
+  function readTicketFromUrlOrStorage() {
+    const hashRaw = window.location.hash ? window.location.hash.replace(/^#/, '') : '';
+    if (hashRaw) {
+      const hp = new URLSearchParams(hashRaw);
+      const ht = hp.get('ticket');
+      if (ht) return ht;
+    }
+    const qp = new URLSearchParams(window.location.search);
+    const qt = qp.get('ticket');
+    if (qt) return qt;
+    try {
+      return sessionStorage.getItem('co_pending_ticket');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function clearStoredTicket() {
+    try {
+      sessionStorage.removeItem('co_pending_ticket');
+    } catch (_) {}
+  }
+
   async function checkPendingTicket() {
-    const params = new URLSearchParams(window.location.search);
-    const ticket = params.get('ticket');
+    const ticket = readTicketFromUrlOrStorage();
     if (!ticket) {
       el('ticketCard').classList.add('hidden');
       currentTicket = null;
@@ -102,13 +124,15 @@
       const res = await CO.api('/api/web/link/ticket?ticket=' + encodeURIComponent(ticket));
       if (res && res.ticket) {
         currentTicket = ticket;
+        clearStoredTicket();
         window.history.replaceState({}, '', '/cabinet');
         el('ticketProfileName').textContent = (res.ticket.roblox_display_name || res.ticket.roblox_username) + ' (@' + res.ticket.roblox_username + ')';
         el('ticketProfileId').textContent = res.ticket.roblox_user_id;
-        el('ticketConfirmCode').textContent = res.ticket.confirm_code;
+        if (el('ticketConfirmCodeInput')) el('ticketConfirmCodeInput').value = '';
         el('ticketCard').classList.remove('hidden');
       }
     } catch (e) {
+      clearStoredTicket();
       showToast(e.message, true);
       el('ticketCard').classList.add('hidden');
     }
@@ -116,9 +140,12 @@
 
   function applySessionState(data) {
     const btnGoogle = el('btnGoogleLogin');
+    const pendingTicket = readTicketFromUrlOrStorage();
     if (btnGoogle) {
-      const nextUrl = currentTicket ? ('/cabinet?ticket=' + encodeURIComponent(currentTicket)) : '/cabinet';
-      btnGoogle.href = '/api/web/auth/google/start?next=' + encodeURIComponent(nextUrl);
+      if (pendingTicket) {
+        try { sessionStorage.setItem('co_pending_ticket', pendingTicket); } catch (_) {}
+      }
+      btnGoogle.href = '/api/web/auth/google/start?next=' + encodeURIComponent('/cabinet');
       if (data && data.google_enabled === false) {
         btnGoogle.classList.add('is-disabled');
       } else {
@@ -133,7 +160,7 @@
     if (authed) {
       const acc = data.account || {};
       if (el('accountNameLabel')) {
-        el('accountNameLabel').textContent = acc.display_name || 'Личный кабинет';
+        el('accountNameLabel').textContent = acc.display_name || CO.t('Личный кабинет', 'Cabinet');
       }
       if (el('accountMethodTag')) {
         const tag = el('accountMethodTag');
@@ -141,51 +168,42 @@
         tag.classList.remove('hidden');
       }
       if (el('accountEmailBlur')) {
-        el('accountEmailBlur').textContent = acc.email || 'не указана';
+        el('accountEmailBlur').textContent = acc.email || CO.t('не указана', 'not provided');
       }
       renderProfiles(data.profiles || []);
       checkPendingTicket();
       loadManualLinkState();
     } else {
-      const params = new URLSearchParams(window.location.search);
-      currentTicket = params.get('ticket');
-      if (btnGoogle && currentTicket) {
-        btnGoogle.href = '/api/web/auth/google/start?next=' + encodeURIComponent('/cabinet?ticket=' + currentTicket);
-      }
+      currentTicket = pendingTicket;
     }
   }
 
   async function confirmOverlayTicket() {
     if (!currentTicket) return;
+    const codeInput = el('ticketConfirmCodeInput');
+    const rawCode = codeInput ? codeInput.value.trim() : '';
+    const digits = rawCode.replace(/\D/g, '');
+    if (digits.length !== 6) {
+      showToast(CO.t('Введите 6-значный код сверки из настроек оверлея', 'Enter the 6-digit code from overlay settings'), true);
+      if (codeInput) codeInput.focus();
+      return;
+    }
     el('btnConfirmTicket').disabled = true;
     try {
       const res = await CO.api('/api/web/link/ticket', {
         method: 'POST',
-        body: JSON.stringify({ ticket: currentTicket })
+        body: JSON.stringify({ ticket: currentTicket, confirm_code: rawCode })
       });
       renderProfiles(res.profiles || []);
       el('ticketCard').classList.add('hidden');
       currentTicket = null;
+      clearStoredTicket();
       window.history.replaceState({}, '', '/cabinet');
-      showToast('Профиль Roblox успешно привязан!');
+      showToast(CO.t('Профиль Roblox успешно привязан!', 'Roblox profile linked successfully!'));
     } catch (e) {
       showToast(e.message, true);
     } finally {
       el('btnConfirmTicket').disabled = false;
-    }
-  }
-
-  async function generateOverlayCode() {
-    el('btnGenOverlayCode').disabled = true;
-    try {
-      const res = await CO.api('/api/web/link/code', { method: 'POST', body: '{}' });
-      el('generatedCodeValue').textContent = res.code;
-      el('generatedCodeBox').classList.remove('hidden');
-      showToast('Код привязки сгенерирован на 5 минут');
-    } catch (e) {
-      showToast(e.message, true);
-    } finally {
-      el('btnGenOverlayCode').disabled = false;
     }
   }
 
@@ -452,11 +470,14 @@
       if (res.phrase && el('manualWordsBox')) el('manualWordsBox').textContent = res.phrase;
       renderManualRequests(res.requests || []);
       closeManualModal();
-      showToast('Заявка отправлена! Живой модератор проверит профиль, это может занять некоторое время.');
+      showToast(CO.t('Заявка отправлена! Живой модератор проверит профиль, это может занять некоторое время.', 'Request submitted! A moderator will review your profile soon.'));
     } catch (e) {
       showToast(e.message, true);
-      renderManualRequests(null);
       await loadManualLinkState();
+    } finally {
+      if (el('btnSubmitManualLink')) {
+        el('btnSubmitManualLink').disabled = lastManualRequests.some((r) => r.status === 'pending');
+      }
     }
   }
 
@@ -477,11 +498,8 @@
   el('btnDismissTicket').addEventListener('click', () => {
     el('ticketCard').classList.add('hidden');
     currentTicket = null;
+    clearStoredTicket();
     window.history.replaceState({}, '', '/cabinet');
-  });
-  el('btnGenOverlayCode').addEventListener('click', generateOverlayCode);
-  el('btnCopyGenCode').addEventListener('click', () => {
-    navigator.clipboard.writeText(el('generatedCodeValue').textContent || '').then(() => showToast('Код скопирован'));
   });
   if (el('btnOpenManualModal')) {
     el('btnOpenManualModal').addEventListener('click', openManualModal);

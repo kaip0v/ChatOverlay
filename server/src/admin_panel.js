@@ -27,6 +27,7 @@
     accounts: false,
     announcements: false,
     manualLinks: false,
+    alerts: false,
     modal: false,
     accountModal: false
   };
@@ -292,6 +293,10 @@
       livePending.manualLinks = false;
       tasks.push(loadManualLinks());
     }
+    if (livePending.alerts) {
+      livePending.alerts = false;
+      tasks.push(loadSecurityAudit());
+    }
     if (livePending.modal) {
       livePending.modal = false;
       if (currentDetail) {
@@ -370,6 +375,8 @@
         livePending.announcements = true;
       } else if (evt.type === 'manual_links_changed') {
         livePending.manualLinks = true;
+      } else if (evt.type === 'alerts_changed') {
+        livePending.alerts = true;
       }
       scheduleLiveFlush();
     });
@@ -695,14 +702,28 @@
           title.appendChild(banPill);
         }
         left.appendChild(title);
-        left.appendChild(mk(
+        const linkAudit = [];
+        if (lp.linked_hwid_hash) linkAudit.push('HWID ' + lp.linked_hwid_hash.slice(0, 12));
+        if (lp.linked_ip_prefix) linkAudit.push('IP ' + lp.linked_ip_prefix);
+        const metaDiv = mk(
           'div',
           { className: 'muted tabular' },
-          '@' + lp.roblox_username + ' • Roblox ID: ' + lp.roblox_user_id + ' • ' + linkMethodLabel(lp.link_method) + ' • ' + fmtTime(lp.linked_at)
-        ));
+          '@' + lp.roblox_username + ' • Roblox ID: ' + lp.roblox_user_id + ' • ' + linkMethodLabel(lp.link_method) + ' • ' + fmtTime(lp.linked_at) + (linkAudit.length ? ' • ' + linkAudit.join(' • ') : '')
+        );
+        if (lp.linked_hwid_hash) metaDiv.title = 'HWID: ' + lp.linked_hwid_hash;
+        left.appendChild(metaDiv);
         row.appendChild(left);
 
         const acts = mk('div', { className: 'row' });
+        if (lp.linked_hwid_hash) {
+          const copyHwBtn = mk('button', { className: 'sm', type: 'button', title: lp.linked_hwid_hash }, 'Копировать HWID');
+          copyHwBtn.addEventListener('click', () => {
+            if (navigator.clipboard) {
+              navigator.clipboard.writeText(lp.linked_hwid_hash).then(() => setStatus('HWID скопирован', false, true)).catch(() => {});
+            }
+          });
+          acts.appendChild(copyHwBtn);
+        }
         const profBtn = mk('button', { className: 'sm', type: 'button' }, 'Профиль');
         profBtn.addEventListener('click', () => {
           closeAccountModal();
@@ -979,13 +1000,15 @@
   async function loadAll() {
     const annSeq = ++annLoadSeq;
     try {
-      const [reports, bans, usersMeta, accountsMeta, anns, manualLinks, overview] = await Promise.all([
+      const [reports, bans, usersMeta, accountsMeta, anns, manualLinks, alertsList, linkTickets, overview] = await Promise.all([
         api('/api/admin/reports'),
         api('/api/admin/bans'),
         api('/api/admin/users?page=' + usersPage + '&limit=' + USERS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('usersSortSelect').value || 'online') + '&q=' + encodeURIComponent((el('usersFilterInput').value || '').trim())),
         api('/api/admin/accounts?page=' + accountsPage + '&limit=' + ACCOUNTS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('accountsSortSelect').value || 'last_login') + '&q=' + encodeURIComponent((el('accountsFilterInput').value || '').trim())),
         api('/api/admin/announcements'),
         api('/api/admin/manual-links'),
+        api('/api/admin/alerts'),
+        api('/api/admin/link-attempts'),
         api('/api/admin/overview')
       ]);
       showAuthed(true);
@@ -994,6 +1017,8 @@
       renderBans(bans);
       if (annSeq === annLoadSeq) renderAnnouncements(anns);
       renderManualLinks(manualLinks);
+      renderSecurityAlerts(alertsList);
+      renderLinkTicketsAudit(linkTickets);
       usersTotal = usersMeta.total || 0;
       el('userTotalCount').textContent = String(usersTotal);
       renderUsersList(usersMeta);
@@ -1003,6 +1028,137 @@
       loadOverviewCounts();
     } catch (e) {
       setStatus('Ошибка: ' + e.message, true);
+    }
+  }
+
+  async function loadSecurityAudit() {
+    try {
+      const [alertsList, tickets] = await Promise.all([
+        api('/api/admin/alerts'),
+        api('/api/admin/link-attempts')
+      ]);
+      renderSecurityAlerts(alertsList);
+      renderLinkTicketsAudit(tickets);
+    } catch (e) {
+      setStatus('Ошибка аудита: ' + e.message, true);
+    }
+  }
+
+  function renderSecurityAlerts(list) {
+    const arr = Array.isArray(list) ? list : [];
+    if (el('securityAlertsCount')) el('securityAlertsCount').textContent = String(arr.length);
+    const root = el('securityAlertsList');
+    if (!root) return;
+    clearNode(root);
+    if (!arr.length) {
+      root.appendChild(mk('div', { className: 'subcard muted' }, 'Открытых алертов безопасности нет.'));
+      return;
+    }
+    for (const a of arr) {
+      const card = mk('div', { className: 'subcard' });
+      const top = mk('div', { className: 'row between' });
+      const left = mk('div');
+      left.appendChild(mk('strong', null, '@' + a.username + ' '));
+      left.appendChild(mk('span', { className: 'badge' }, a.alert_type));
+      if (a.external_user_id) {
+        left.appendChild(mk('span', { className: 'muted tabular' }, ' • Roblox ID: ' + a.external_user_id));
+      }
+      top.appendChild(left);
+      top.appendChild(mk('span', { className: 'muted tabular' }, fmtTime(a.created_at)));
+      card.appendChild(top);
+      card.appendChild(mk('div', { className: 'msg' }, a.details));
+      const meta = [];
+      if (a.new_hwid_hash) meta.push('HWID: ' + a.new_hwid_hash.slice(0, 12));
+      if (a.new_hint) meta.push('IP: ' + a.new_hint);
+      if (meta.length) {
+        const metaEl = mk('div', { className: 'muted tabular' }, meta.join(' • '));
+        if (a.new_hwid_hash) metaEl.title = 'HWID: ' + a.new_hwid_hash;
+        card.appendChild(metaEl);
+      }
+      const actions = mk('div', { className: 'row top-gap' });
+      const blockBtn = mk('button', { className: 'danger sm', type: 'button' }, 'Забанить (HWID/IP/ID)');
+      blockBtn.addEventListener('click', async () => {
+        try {
+          await api('/api/admin/alerts/' + encodeURIComponent(a.id) + '/block-device', { method: 'POST', body: '{}' });
+          setStatus('Устройство и нарушитель заблокированы');
+          await Promise.all([loadSecurityAudit(), api('/api/admin/bans').then(renderBans).catch(() => {})]);
+        } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+      });
+      actions.appendChild(blockBtn);
+
+      const appBtn = mk('button', { className: 'sm', type: 'button' }, 'Разрешить');
+      appBtn.addEventListener('click', async () => {
+        try {
+          await api('/api/admin/alerts/' + encodeURIComponent(a.id) + '/approve', { method: 'POST', body: '{}' });
+          await loadSecurityAudit();
+        } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+      });
+      actions.appendChild(appBtn);
+
+      const ignBtn = mk('button', { className: 'sm', type: 'button' }, 'Игнорировать');
+      ignBtn.addEventListener('click', async () => {
+        try {
+          await api('/api/admin/alerts/' + encodeURIComponent(a.id) + '/ignore', { method: 'POST', body: '{}' });
+          await loadSecurityAudit();
+        } catch (e) { setStatus('Ошибка: ' + e.message, true); }
+      });
+      actions.appendChild(ignBtn);
+
+      const profBtn = mk('button', { className: 'sm', type: 'button' }, 'Профиль');
+      profBtn.addEventListener('click', () => openUserModal(a.user_id || a.external_user_id));
+      actions.appendChild(profBtn);
+      card.appendChild(actions);
+      root.appendChild(card);
+    }
+  }
+
+  function renderLinkTicketsAudit(list) {
+    const arr = Array.isArray(list) ? list.slice(0, 20) : [];
+    const root = el('linkTicketsAuditList');
+    if (!root) return;
+    clearNode(root);
+    if (!arr.length) {
+      root.appendChild(mk('div', { className: 'subcard muted' }, 'Пока нет попыток привязки через оверлей.'));
+      return;
+    }
+    const now = Date.now();
+    for (const t of arr) {
+      const card = mk('div', { className: 'subcard' });
+      const top = mk('div', { className: 'row between' });
+      const left = mk('div');
+      left.appendChild(mk('strong', null, '@' + (t.roblox_username || '—') + ' '));
+      left.appendChild(mk('span', { className: 'muted tabular' }, 'ID: ' + (t.roblox_user_id || '—')));
+      const statusText = t.confirmed_at ? 'Привязан' : (t.consumed ? 'Отменён/Использован' : (t.expires_at < now ? 'Истёк' : 'Ожидает кода'));
+      left.appendChild(mk('span', { className: 'badge' }, statusText));
+      top.appendChild(left);
+      top.appendChild(mk('span', { className: 'muted tabular' }, fmtTime(t.created_at)));
+      card.appendChild(top);
+      const parts = [];
+      if (t.room_id) parts.push('Комната: ' + t.room_id);
+      if (t.hwid_hash) parts.push('HWID: ' + t.hwid_hash.slice(0, 12));
+      if (t.ip_prefix) parts.push('IP: ' + t.ip_prefix);
+      if (t.attempts > 0) parts.push('Неверных кодов: ' + t.attempts);
+      const metaEl = mk('div', { className: 'muted tabular' }, parts.join(' • ') || '—');
+      if (t.hwid_hash) metaEl.title = 'HWID: ' + t.hwid_hash;
+      card.appendChild(metaEl);
+
+      const acts = mk('div', { className: 'row top-gap' });
+      if (t.user_id || t.roblox_user_id) {
+        const pb = mk('button', { className: 'sm', type: 'button' }, 'Профиль');
+        pb.addEventListener('click', () => openUserModal(t.user_id || t.roblox_user_id));
+        acts.appendChild(pb);
+      }
+      if (t.hwid_hash) {
+        const cb = mk('button', { className: 'sm', type: 'button', title: t.hwid_hash }, 'Копировать HWID');
+        cb.addEventListener('click', () => {
+          if (navigator.clipboard) {
+            navigator.clipboard.writeText(t.hwid_hash).then(() => setStatus('HWID скопирован', false, true)).catch(() => {});
+          }
+        });
+        acts.appendChild(cb);
+      }
+      card.appendChild(acts);
+      root.appendChild(card);
     }
   }
 
@@ -1321,7 +1477,7 @@
     try {
       const d = await api('/api/admin/user-detail?q=' + encodeURIComponent(q));
       currentDetail = d;
-      renderUserModal(currentDetail);
+      renderUserModal(currentDetail, Boolean(preserveInputs));
       modalBackdrop.classList.remove('hidden');
       if (!preserveInputs) {
         setStatus('Открыт профиль ' + (d.custom_nick || d.display_name), false, true);

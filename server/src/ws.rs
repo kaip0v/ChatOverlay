@@ -268,6 +268,27 @@ async fn handle_socket(
 
                 match fetch_user_summary_with_admin(&state.pool, &state.config, &uid, None).await {
                     Ok(Some((user, is_admin))) => {
+                        if user.external_user_id.as_deref() != clean_ext_id.as_deref() {
+                            if let Some(ref stored_ext) = user.external_user_id {
+                                if let Ok(Some(reason)) = check_global_ban(
+                                    &state.pool,
+                                    Some(&uid),
+                                    Some(stored_ext),
+                                    Some(&ip_hash),
+                                    norm_hwid.as_deref(),
+                                )
+                                .await
+                                {
+                                    let _ = send_error(
+                                        &out_tx,
+                                        "banned",
+                                        &format!("Доступ заблокирован: {reason}"),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
+                        }
                         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
                         if let Some(ref prev) = identity {
                             if state.hub.unregister_online_user(&prev.user_id, prev.conn_id).await {

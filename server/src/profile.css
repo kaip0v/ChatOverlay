@@ -335,6 +335,18 @@
   color: var(--accent-mint);
 }
 
+.code-input {
+  margin-top: 4px;
+  padding: 6px 10px;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.btn-reset-left {
+  margin-right: auto;
+}
+
 .toast-notice {
   position: fixed;
   right: 20px;

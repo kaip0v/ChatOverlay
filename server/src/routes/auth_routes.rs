@@ -171,6 +171,16 @@ pub async fn auto_auth(
 
     let raw_ip = extract_raw_client_ip(&headers, peer);
     let ip_hash = hash_ip_str(&raw_ip, &state.config.ip_hash_salt);
+    if state
+        .auth_limiter
+        .check(&format!("auto_ip:{ip_hash}"))
+        .await
+        .is_err()
+    {
+        return Err(AppError::TooManyRequests(
+            "Too many auth requests, please wait".to_string(),
+        ));
+    }
     let ip_prefix = extract_ip_prefix(&raw_ip);
     let geo = extract_geo_coords(&headers, peer);
     let hwid_hash = normalize_hwid_hash(req.hwid_hash.as_deref());
@@ -527,9 +537,14 @@ pub async fn login(
     let username = req.username.trim();
     if state
         .auth_limiter
-        .check(&format!("login:{ip_hash}:{}", username.to_lowercase()))
+        .check(&format!("login_ip:{ip_hash}"))
         .await
         .is_err()
+        || state
+            .auth_limiter
+            .check(&format!("login:{ip_hash}:{}", username.to_lowercase()))
+            .await
+            .is_err()
     {
         return Err(AppError::TooManyRequests(
             "Too many login attempts, please wait".to_string(),
@@ -604,17 +619,36 @@ pub async fn refresh(
     check_http_build_code(&headers, &state)?;
     let raw_ip = extract_raw_client_ip(&headers, peer);
     let ip_hash = hash_ip_str(&raw_ip, &state.config.ip_hash_salt);
+    if state
+        .auth_limiter
+        .check(&format!("refresh_ip:{ip_hash}"))
+        .await
+        .is_err()
+    {
+        return Err(AppError::TooManyRequests(
+            "Too many refresh requests, please wait".to_string(),
+        ));
+    }
     let ip_prefix = extract_ip_prefix(&raw_ip);
     let geo = extract_geo_coords(&headers, peer);
     let hwid_hash = normalize_hwid_hash(req.hwid_hash.as_deref());
     let token_hash = hash_token(req.refresh_token.trim());
     let now_ms = chrono::Utc::now().timestamp_millis();
 
+    let mut tx = state.pool.begin().await?;
     let row = sqlx::query(
-        "SELECT id, user_id, family_id, revoked_at, expires_at FROM sessions WHERE refresh_token_hash = ?1",
+        r#"
+        SELECT s.id, s.user_id, s.family_id, s.revoked_at, s.expires_at,
+               COALESCE(el.external_user_id, u.log_external_user_id) AS ext_id
+        FROM sessions s
+        JOIN users u ON u.id = s.user_id
+        LEFT JOIN external_links el ON el.user_id = s.user_id
+        WHERE s.refresh_token_hash = ?1
+        LIMIT 1
+        "#,
     )
     .bind(&token_hash)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
     let Some(row) = row else {
@@ -626,14 +660,16 @@ pub async fn refresh(
     let family_id: String = row.try_get("family_id")?;
     let revoked_at: Option<i64> = row.try_get("revoked_at")?;
     let expires_at: i64 = row.try_get("expires_at")?;
+    let stored_ext_id: Option<String> = row.try_get("ext_id")?;
 
     if revoked_at.is_some() {
         tracing::warn!(user_id = %user_id, family_id = %family_id, "Refresh token reuse detected; revoking all sessions");
         sqlx::query("UPDATE sessions SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL")
             .bind(&user_id)
             .bind(now_ms)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         return Err(AppError::Unauthorized(
             "Session compromised; all sessions revoked".to_string(),
         ));
@@ -643,10 +679,31 @@ pub async fn refresh(
         return Err(AppError::Unauthorized("Refresh token expired".to_string()));
     }
 
+    let revoke_upd = sqlx::query(
+        "UPDATE sessions SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+    )
+    .bind(&session_id)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
+    if revoke_upd.rows_affected() == 0 {
+        tracing::warn!(user_id = %user_id, family_id = %family_id, "Concurrent refresh race detected; revoking all sessions");
+        sqlx::query("UPDATE sessions SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL")
+            .bind(&user_id)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Err(AppError::Unauthorized(
+            "Session compromised; all sessions revoked".to_string(),
+        ));
+    }
+    tx.commit().await?;
+
     if let Some(reason) = check_global_ban(
         &state.pool,
         Some(&user_id),
-        None,
+        stored_ext_id.as_deref(),
         Some(&ip_hash),
         hwid_hash.as_deref(),
     )
@@ -654,12 +711,6 @@ pub async fn refresh(
     {
         return Err(AppError::Forbidden(format!("Account banned: {reason}")));
     }
-
-    sqlx::query("UPDATE sessions SET revoked_at = ?2 WHERE id = ?1")
-        .bind(&session_id)
-        .bind(now_ms)
-        .execute(&state.pool)
-        .await?;
 
     let outcome = record_telemetry_and_check_anomalies(
         &state.pool,
