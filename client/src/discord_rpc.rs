@@ -168,8 +168,16 @@ pub fn build_activity_payload(
         "url": base
     })];
 
-    let (details, state, large_image, large_text) = if let Some(pid) =
-        snap.place_id.as_deref().filter(|s| !s.is_empty())
+    let (details, state, large_image, large_text): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    ) = if let Some(pid) = snap
+        .place_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         let resolved_title = meta
             .and_then(|m| m.game_name.as_deref())
@@ -188,7 +196,7 @@ pub fn build_activity_payload(
                 "Using ChatOverlay over the game",
             )
             .to_string();
-            (details, state, large_image, "Roblox".to_string())
+            (Some(details), Some(state), large_image, "Roblox".to_string())
         } else {
             let details = clamp_rpc_text(
                 resolved_title.unwrap_or(&format!("Roblox (Place {pid})")),
@@ -200,28 +208,22 @@ pub fn build_activity_payload(
                 Lang::En => format!("Using ChatOverlay on server: {count}"),
             };
             let large_text = details.clone();
-            (details, state, large_image, large_text)
+            (Some(details), Some(state), large_image, large_text)
         }
     } else {
-        (
-            tr(lang, "В главном меню Roblox", "In Roblox Main Menu").to_string(),
-            tr(
-                lang,
-                "Использует ChatOverlay поверх игры",
-                "Using ChatOverlay over the game",
-            )
-            .to_string(),
-            None,
-            "Roblox".to_string(),
-        )
+        (None, None, None, "ROBLOX".to_string())
     };
 
     let mut activity = json!({
-        "details": details,
-        "state": state,
         "buttons": buttons,
         "instance": false
     });
+    if let Some(d) = details {
+        activity["details"] = json!(d);
+    }
+    if let Some(s) = state {
+        activity["state"] = json!(s);
+    }
     let resolved_large_image = large_image.unwrap_or_else(|| fallback_roblox_icon_url(public_base_url));
     activity["assets"] = json!({
         "large_image": resolved_large_image,
@@ -511,6 +513,7 @@ fn run_worker(
     let mut session_started_at: Option<i64> = None;
     let mut prev_session_key: (bool, Option<String>) = (false, None);
     let mut last_unavailable_log: Option<Instant> = None;
+    let mut last_sent_activity: Option<Value> = None;
     let mut dirty = false;
 
     loop {
@@ -546,8 +549,18 @@ fn run_worker(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if current_snap.enabled && current_snap.roblox_running && transport.is_none() {
-                    dirty = true;
+                if current_snap.enabled && current_snap.roblox_running {
+                    if transport.is_none() {
+                        dirty = true;
+                    } else if let Some(pid) = current_snap.place_id.as_deref().filter(|s| !s.is_empty()) {
+                        let cache_stale = place_cache
+                            .get(pid)
+                            .map(|(_, ts)| ts.elapsed() >= Duration::from_secs(600))
+                            .unwrap_or(true);
+                        if cache_stale {
+                            dirty = true;
+                        }
+                    }
                 }
             }
         }
@@ -560,6 +573,7 @@ fn run_worker(
         if !current_snap.enabled || !current_snap.roblox_running {
             session_started_at = None;
             prev_session_key = (false, None);
+            last_sent_activity = None;
             if let Some(tr) = transport.take() {
                 tr.close(&rt);
             }
@@ -573,23 +587,28 @@ fn run_worker(
             session_started_at = Some(chrono::Utc::now().timestamp());
         }
 
-        let place_meta = current_snap.place_id.as_deref().and_then(|pid| {
-            let fresh = place_cache
-                .get(pid)
-                .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(600))
-                .map(|(m, _)| m.clone());
-            if let Some(hit) = fresh {
-                return Some(hit);
-            }
-            let fetched = rt.block_on(fetch_place_metadata(&http, &public_base, pid));
-            if let Some(ref m) = fetched {
-                if server_app_id.is_none() {
-                    server_app_id = m.discord_app_id.clone();
+        let place_meta = current_snap
+            .place_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| {
+                let cached = place_cache.get(pid);
+                if let Some((m, ts)) = cached {
+                    if ts.elapsed() < Duration::from_secs(600) {
+                        return Some(m.clone());
+                    }
                 }
-                place_cache.insert(pid.to_string(), (m.clone(), Instant::now()));
-            }
-            fetched
-        });
+                let stale_fallback = cached.map(|(m, _)| m.clone());
+                let fetched = rt.block_on(fetch_place_metadata(&http, &public_base, pid));
+                if let Some(ref m) = fetched {
+                    if server_app_id.is_none() {
+                        server_app_id = m.discord_app_id.clone();
+                    }
+                    place_cache.insert(pid.to_string(), (m.clone(), Instant::now()));
+                }
+                fetched.or(stale_fallback)
+            });
 
         if local_override.is_none() && server_app_id.is_none() && !fetched_server_cfg {
             fetched_server_cfg = true;
@@ -620,6 +639,7 @@ fn run_worker(
             if let Some(tr) = transport.take() {
                 tr.close(&rt);
             }
+            last_sent_activity = None;
             active_app_id = Some(app_id.clone());
         }
 
@@ -627,6 +647,7 @@ fn run_worker(
             match RpcTransport::connect(&app_id, &rt) {
                 Ok(tr) => {
                     transport = Some(tr);
+                    last_sent_activity = None;
                     last_unavailable_log = None;
                 }
                 Err(reason) => {
@@ -648,10 +669,16 @@ fn run_worker(
             session_started_at,
             &public_base,
         );
+        if last_sent_activity.as_ref() == activity.as_ref() {
+            continue;
+        }
         if let Some(ref mut tr) = transport {
-            if let Err(err) = tr.set_activity(activity, &rt) {
+            if let Err(err) = tr.set_activity(activity.clone(), &rt) {
                 tracing::debug!(error = %err, "Discord RPC activity update failed; resetting pipe");
                 transport = None;
+                last_sent_activity = None;
+            } else {
+                last_sent_activity = activity;
             }
         }
     }
@@ -760,7 +787,9 @@ mod tests {
             lobby_act["assets"]["large_image"],
             "https://chatoverlay.online/roblox-icon.png"
         );
-        assert_eq!(lobby_act["assets"]["large_text"], "Roblox");
+        assert_eq!(lobby_act["assets"]["large_text"], "ROBLOX");
+        assert!(lobby_act.get("details").is_none());
+        assert!(lobby_act.get("state").is_none());
     }
 
     #[test]

@@ -207,6 +207,8 @@ pub struct AdminYearlyAnalyticsStatus {
     pub target_start_ms: i64,
     pub target_end_ms: i64,
     pub is_active_2027: bool,
+    pub collection_started_ymd: Option<i32>,
+    pub combined_stats: YearlyYearStats,
     pub stats_2026: YearlyYearStats,
     pub stats_2027: YearlyYearStats,
     pub db_size_bytes: i64,
@@ -478,14 +480,31 @@ impl YearlyCollector {
         let start_2027 = year_start_msk_ms(2027);
         let end_2027 = year_start_msk_ms(2028);
 
-        let stats_2026 = query_year_stats(pool, 2026).await.unwrap_or(YearlyYearStats {
-            year: 2026,
-            ..Default::default()
-        });
-        let stats_2027 = query_year_stats(pool, 2027).await.unwrap_or(YearlyYearStats {
-            year: 2027,
-            ..Default::default()
-        });
+        let stats_2026 = query_year_stats_range(pool, 2026, 2026, 2026)
+            .await
+            .unwrap_or(YearlyYearStats {
+                year: 2026,
+                ..Default::default()
+            });
+        let stats_2027 = query_year_stats_range(pool, 2027, 2027, 2027)
+            .await
+            .unwrap_or(YearlyYearStats {
+                year: 2027,
+                ..Default::default()
+            });
+        let combined_stats = query_year_stats_range(pool, 2027, 2026, 2027)
+            .await
+            .unwrap_or(YearlyYearStats {
+                year: 2027,
+                ..Default::default()
+            });
+        let collection_started_ymd = sqlx::query_scalar::<_, Option<i32>>(
+            "SELECT MIN(day_ymd) FROM yearly_user_daily WHERE year BETWEEN 2026 AND 2027",
+        )
+        .fetch_one(pool)
+        .await
+        .ok()
+        .flatten();
         let db_size_bytes = query_sqlite_size_bytes(pool).await.unwrap_or(0);
 
         let guard = self.buf.lock().expect("yearly analytics mutex poisoned");
@@ -495,6 +514,8 @@ impl YearlyCollector {
             target_start_ms: start_2027,
             target_end_ms: end_2027,
             is_active_2027: now_ms >= start_2027,
+            collection_started_ymd,
+            combined_stats,
             stats_2026,
             stats_2027,
             db_size_bytes,
@@ -624,7 +645,12 @@ async fn persist_batch(pool: &SqlitePool, batch: &YearlyBatch) -> Result<(), sql
     Ok(())
 }
 
-async fn query_year_stats(pool: &SqlitePool, year: i32) -> Result<YearlyYearStats, sqlx::Error> {
+async fn query_year_stats_range(
+    pool: &SqlitePool,
+    label_year: i32,
+    from_year: i32,
+    to_year: i32,
+) -> Result<YearlyYearStats, sqlx::Error> {
     let daily_row = sqlx::query(
         r#"
         SELECT
@@ -634,36 +660,40 @@ async fn query_year_stats(pool: &SqlitePool, year: i32) -> Result<YearlyYearStat
             COALESCE(SUM(messages_count), 0) AS total_messages,
             COALESCE(SUM(sessions_count), 0) AS total_sessions
         FROM yearly_user_daily
-        WHERE year = ?1
+        WHERE year BETWEEN ?1 AND ?2
         "#,
     )
-    .bind(year)
+    .bind(from_year)
+    .bind(to_year)
     .fetch_one(pool)
     .await?;
 
     let place_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM yearly_user_places WHERE year = ?1",
+        "SELECT COUNT(*) FROM (SELECT DISTINCT roblox_user_id, place_id FROM yearly_user_places WHERE year BETWEEN ?1 AND ?2)",
     )
-    .bind(year)
+    .bind(from_year)
+    .bind(to_year)
     .fetch_one(pool)
     .await?;
 
     let pair_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM yearly_user_pairs WHERE year = ?1",
+        "SELECT COUNT(*) FROM (SELECT DISTINCT user_a, user_b FROM yearly_user_pairs WHERE year BETWEEN ?1 AND ?2)",
     )
-    .bind(year)
+    .bind(from_year)
+    .bind(to_year)
     .fetch_one(pool)
     .await?;
 
     let peak_in_game: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(peak_in_game), 0) FROM yearly_global_daily WHERE year = ?1",
+        "SELECT COALESCE(MAX(peak_in_game), 0) FROM yearly_global_daily WHERE year BETWEEN ?1 AND ?2",
     )
-    .bind(year)
+    .bind(from_year)
+    .bind(to_year)
     .fetch_one(pool)
     .await?;
 
     Ok(YearlyYearStats {
-        year,
+        year: label_year,
         unique_users: daily_row.get::<i64, _>("unique_users"),
         daily_rows: daily_row.get::<i64, _>("daily_rows"),
         place_rows,
@@ -1032,5 +1062,11 @@ mod tests {
         assert_eq!(range.emoji_count, 2);
         assert_eq!(range.mentions_sent_count, 1);
         assert_eq!(range.max_session_minutes, 3);
+
+        let admin_status = collector.query_admin_status(&pool).await;
+        assert_eq!(admin_status.collection_started_ymd, Some(20261231));
+        assert_eq!(admin_status.combined_stats.unique_users, 1);
+        assert_eq!(admin_status.combined_stats.total_messages, 3);
+        assert_eq!(admin_status.combined_stats.total_sessions, 2);
     }
 }

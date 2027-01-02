@@ -50,7 +50,7 @@ fn admin_csp_headers() -> [(&'static str, &'static str); 6] {
     [
         (
             "Content-Security-Policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
         ),
         ("X-Frame-Options", "DENY"),
         ("X-Content-Type-Options", "nosniff"),
@@ -74,6 +74,39 @@ pub(super) fn static_asset_with_status(
     resp
 }
 
+fn public_html_headers() -> [(&'static str, &'static str); 6] {
+    [
+        (
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
+        ),
+        ("X-Frame-Options", "DENY"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "strict-origin-when-cross-origin"),
+        ("Cache-Control", "public, max-age=60, must-revalidate"),
+        ("Strict-Transport-Security", "max-age=31536000"),
+    ]
+}
+
+pub(super) fn public_base_url(state: &AppState) -> &str {
+    let base = state.config.public_base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        "https://chatoverlay.online"
+    } else {
+        base
+    }
+}
+
+pub(super) fn render_public_html(body: String) -> Response {
+    let mut resp = (StatusCode::OK, body).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    for (k, v) in public_html_headers() {
+        headers.insert(k, HeaderValue::from_static(v));
+    }
+    resp
+}
+
 pub(super) fn static_asset(content_type: &'static str, body: &'static str) -> Response {
     static_asset_with_status(StatusCode::OK, content_type, body)
 }
@@ -83,6 +116,18 @@ fn static_bytes(content_type: &'static str, body: &'static [u8]) -> Response {
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=300, must-revalidate"));
+    resp
+}
+
+fn og_png_bytes(body: &'static [u8]) -> Response {
+    let mut resp = (StatusCode::OK, body).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400, must-revalidate"),
+    );
+    headers.insert("Access-Control-Allow-Origin", HeaderValue::from_static("*"));
     resp
 }
 
@@ -106,8 +151,45 @@ pub async fn badge_tolyan_png() -> Response {
     static_bytes("image/png", include_bytes!("../../../assets/badges/tolyan.png"))
 }
 
+pub async fn og_home_png() -> Response {
+    og_png_bytes(include_bytes!("../../../assets/og/og-home.png"))
+}
+
+pub async fn og_privacy_png() -> Response {
+    og_png_bytes(include_bytes!("../../../assets/og/og-privacy.png"))
+}
+
+pub async fn og_sessions_png() -> Response {
+    og_png_bytes(include_bytes!("../../../assets/og/og-sessions.png"))
+}
+
+pub async fn og_cabinet_png() -> Response {
+    og_png_bytes(include_bytes!("../../../assets/og/og-cabinet.png"))
+}
+
 pub async fn scene_voxel_svg() -> Response {
     static_bytes("image/svg+xml; charset=utf-8", include_bytes!("../scene-voxel.svg"))
+}
+
+pub async fn preview_game_webp() -> Response {
+    static_bytes(
+        "image/webp",
+        include_bytes!("../../../assets/screenshots/preview-game-2k.webp"),
+    )
+}
+
+pub async fn montserrat_medium_ttf() -> Response {
+    static_bytes(
+        "font/ttf",
+        include_bytes!("../../../client/assets/fonts/Montserrat-Medium.ttf"),
+    )
+}
+
+pub async fn montserrat_semibold_ttf() -> Response {
+    static_bytes(
+        "font/ttf",
+        include_bytes!("../../../client/assets/fonts/Montserrat-SemiBold.ttf"),
+    )
 }
 
 pub async fn admin_page() -> Response {
@@ -137,8 +219,9 @@ pub async fn web_common_js() -> Response {
     static_asset("application/javascript; charset=utf-8", include_str!("../web_common.js"))
 }
 
-pub async fn home_page() -> Response {
-    static_asset("text/html; charset=utf-8", include_str!("../home.html"))
+pub async fn home_page(State(state): State<AppState>) -> Response {
+    let html = include_str!("../home.html").replace("{{OG_BASE_URL}}", public_base_url(&state));
+    render_public_html(html)
 }
 
 pub async fn home_css() -> Response {
@@ -149,8 +232,9 @@ pub async fn home_js() -> Response {
     static_asset("application/javascript; charset=utf-8", include_str!("../home.js"))
 }
 
-pub async fn sessions_page() -> Response {
-    static_asset("text/html; charset=utf-8", include_str!("../sessions.html"))
+pub async fn sessions_page(State(state): State<AppState>) -> Response {
+    let html = include_str!("../sessions.html").replace("{{OG_BASE_URL}}", public_base_url(&state));
+    render_public_html(html)
 }
 
 pub async fn sessions_css() -> Response {
@@ -195,7 +279,8 @@ pub async fn get_admin_session(
 }
 
 pub async fn robots_txt() -> Response {
-    let mut resp = (StatusCode::OK, "User-agent: *\nDisallow: /\n").into_response();
+    let body = "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n";
+    let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -2180,5 +2265,118 @@ mod tests {
                 .unwrap();
         assert!(!summary_revoked.can_hide_server);
         let _ = admin;
+    }
+
+    #[tokio::test]
+    async fn public_pages_render_open_graph_splashes_and_assets_and_robots_allows_og() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let state = AppState::new(pool, test_config());
+
+        let home_resp = home_page(State(state.clone())).await;
+        let home_html = String::from_utf8(
+            axum::body::to_bytes(home_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(home_html.contains("https://chatoverlay.online/og/home.png?v=0.1.17"));
+        assert!(!home_html.contains("{{OG_BASE_URL}}"));
+
+        let sessions_resp = sessions_page(State(state.clone())).await;
+        let sessions_html = String::from_utf8(
+            axum::body::to_bytes(sessions_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(sessions_html.contains("https://chatoverlay.online/og/sessions.png?v=0.1.17"));
+        assert!(sessions_html.contains("id=\"authConsentCheck\""));
+
+        let cab_resp = crate::routes::web_routes::cabinet_page(State(state.clone())).await;
+        let cab_html = String::from_utf8(
+            axum::body::to_bytes(cab_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(cab_html.contains("https://chatoverlay.online/og/cabinet.png?v=0.1.17"));
+        assert!(cab_html.contains("id=\"authConsentCheck\""));
+
+        let priv_resp = crate::routes::web_routes::legal_page(
+            State(state.clone()),
+            "/privacy".parse::<axum::http::Uri>().unwrap(),
+        )
+        .await;
+        let priv_html = String::from_utf8(
+            axum::body::to_bytes(priv_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(priv_html.contains("https://chatoverlay.online/og/privacy.png?v=0.1.17"));
+        assert!(priv_html.contains("https://chatoverlay.online/privacy"));
+        assert!(!priv_html.contains("{{LEGAL_OG_TITLE}}"));
+
+        let rules_resp = crate::routes::web_routes::legal_page(
+            State(state.clone()),
+            "/rules".parse::<axum::http::Uri>().unwrap(),
+        )
+        .await;
+        let rules_html = String::from_utf8(
+            axum::body::to_bytes(rules_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(rules_html.contains("https://chatoverlay.online/rules"));
+        assert!(rules_html.contains("Правила сервиса"));
+
+        let admin_resp = admin_page().await;
+        let admin_html = String::from_utf8(
+            axum::body::to_bytes(admin_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!admin_html.contains("alertCount"));
+        assert!(!admin_html.contains("modalAlertsList"));
+        assert!(admin_html.contains("recapCombinedUsersVal"));
+
+        for resp in [
+            og_home_png().await,
+            og_privacy_png().await,
+            og_sessions_png().await,
+            og_cabinet_png().await,
+        ] {
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+
+        let robots = String::from_utf8(
+            axum::body::to_bytes(robots_txt().await.into_body(), 4096)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(robots.contains("Allow: /"));
+        assert!(robots.contains("Disallow: /admin"));
+        assert_eq!(
+            home_page(State(state.clone()))
+                .await
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=60, must-revalidate")
+        );
     }
 }

@@ -14,10 +14,12 @@
   let previewTab = 'general';
   let isPassive = false;
   let isSettings = false;
+  let isCollapsed = false;
+  let isCornerMenuOpen = false;
+  let isDotsHovered = false;
   let lastOverviewPayload = null;
   let detectedOs = 'windows';
   let activeDownloadTab = 'windows';
-  let activeGuideTab = 'windows';
   let urlForcedDownloadTab = null;
 
   function detectClientOsSync() {
@@ -53,7 +55,6 @@
     if (!urlForcedDownloadTab) {
       setDownloadOsTab(preferredTab, false);
     }
-    setLaunchGuideTab(preferredTab);
     updateDetectedOsBadges();
   }
 
@@ -76,24 +77,9 @@
     const heroOs = el('heroOsSummary');
     if (heroOs) {
       heroOs.textContent = isMac
-        ? 'macOS 12+ (Universal) · Windows 10/11'
-        : 'Windows 10/11 · macOS (Universal)';
+        ? 'macOS · Windows 10/11'
+        : 'Windows 10/11 · macOS';
     }
-  }
-
-  function setLaunchGuideTab(os) {
-    activeGuideTab = os === 'macos' ? 'macos' : 'windows';
-    const isMac = activeGuideTab === 'macos';
-    if (el('guideTabWin')) {
-      el('guideTabWin').classList.toggle('is-active', !isMac);
-      el('guideTabWin').setAttribute('aria-selected', !isMac ? 'true' : 'false');
-    }
-    if (el('guideTabMac')) {
-      el('guideTabMac').classList.toggle('is-active', isMac);
-      el('guideTabMac').setAttribute('aria-selected', isMac ? 'true' : 'false');
-    }
-    if (el('guideBodyWin')) el('guideBodyWin').classList.toggle('hidden', isMac);
-    if (el('guideBodyMac')) el('guideBodyMac').classList.toggle('hidden', !isMac);
   }
 
   function setDownloadOsTab(os, animate) {
@@ -213,7 +199,7 @@
         { kind: 'normal', globe: true, offline: false, text: 'удобно отвечать с телефона прямо через сайт' }
       ],
       dm: [
-        { kind: 'normal', globe: false, offline: false, text: '[ЛС] заходи на наш сервер, мы уже на месте' }
+        { kind: 'normal', globe: false, offline: false, profileIdx: 1, dmDir: 'from', text: 'заходи на наш сервер, мы уже на месте' }
       ]
     },
     en: {
@@ -224,11 +210,19 @@
         { kind: 'normal', globe: true, offline: false, text: 'super handy to reply from mobile right on the site' }
       ],
       dm: [
-        { kind: 'normal', globe: false, offline: false, text: '[DM] hop onto our server, we are already here' }
+        { kind: 'normal', globe: false, offline: false, profileIdx: 1, dmDir: 'from', text: 'hop onto our server, we are already here' }
       ]
     }
   };
   const userPreviewLines = [];
+  const userDmLines = [];
+
+  function profileShownName(p) {
+    if (!p) return 'Player';
+    return (p.custom_nick && p.custom_nick.trim())
+      ? p.custom_nick.trim()
+      : (p.display_name || p.username || 'Player');
+  }
 
   function activePool() {
     const out = [];
@@ -238,18 +232,54 @@
     return out;
   }
 
-  function appendTextWithMentions(parent, text) {
-    const parts = String(text || '').split(/(@[A-Za-z0-9_А-Яа-яёЁ]+)/g);
-    for (const part of parts) {
-      if (part.startsWith('@') && part.length > 1) {
-        const pill = document.createElement('span');
-        pill.className = 'real-mention-pill';
-        pill.textContent = part;
-        parent.appendChild(pill);
-      } else if (part) {
-        parent.appendChild(document.createTextNode(part));
+  function appendTextWithMentions(parent, text, pool) {
+    const str = String(text || '');
+    const candidates = [];
+    for (const u of (pool || [])) {
+      for (const raw of [u.custom_nick, u.display_name, u.external_username, u.username]) {
+        const s = raw && String(raw).trim();
+        if (s && candidates.indexOf(s) === -1) candidates.push(s);
       }
     }
+    candidates.sort((a, b) => b.length - a.length);
+
+    let i = 0;
+    let buf = '';
+    while (i < str.length) {
+      if (str[i] === '@') {
+        const rest = str.slice(i + 1);
+        const lowerRest = rest.toLowerCase();
+        let matched = '';
+        for (const c of candidates) {
+          if (lowerRest.startsWith(c.toLowerCase())) {
+            const nextCh = rest.slice(c.length, c.length + 1);
+            if (!nextCh || !/[A-Za-z0-9_А-Яа-яёЁ]/.test(nextCh)) {
+              matched = rest.slice(0, c.length);
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          const m = rest.match(/^[A-Za-z0-9_А-Яа-яёЁ]+/);
+          if (m) matched = m[0];
+        }
+        if (matched) {
+          if (buf) {
+            parent.appendChild(document.createTextNode(buf));
+            buf = '';
+          }
+          const pill = document.createElement('span');
+          pill.className = 'real-mention-pill';
+          pill.textContent = '@' + matched;
+          parent.appendChild(pill);
+          i += 1 + matched.length;
+          continue;
+        }
+      }
+      buf += str[i];
+      i += 1;
+    }
+    if (buf) parent.appendChild(document.createTextNode(buf));
   }
 
   function appendPreviewIdentity(inline, p, opts) {
@@ -267,22 +297,37 @@
     while (box.firstChild) box.removeChild(box.firstChild);
 
     const pool = activePool();
-    const firstShown = (pool[0].custom_nick && pool[0].custom_nick.trim()) || pool[0].display_name || pool[0].username;
-    if (el('previewDmTab')) el('previewDmTab').textContent = '@' + firstShown;
-    if (el('chatTyping')) el('chatTyping').textContent = firstShown + CO.t(' печатает...', ' is typing...');
+    const firstShown = profileShownName(pool[0]);
+    const dmPeerShown = profileShownName(pool[1]);
+    const typerA = profileShownName(pool[1]);
+    const typerB = profileShownName(pool[2]);
+    const dmMenuName = el('previewDmName');
+    if (dmMenuName) {
+      while (dmMenuName.firstChild) dmMenuName.removeChild(dmMenuName.firstChild);
+      appendPreviewIdentity(dmMenuName, pool[1]);
+    }
+    if (el('chatTyping')) {
+      el('chatTyping').textContent = previewTab === 'dm'
+        ? dmPeerShown + CO.t(' печатает...', ' is typing...')
+        : typerA + ', ' + typerB + CO.t(' печатают...', ' are typing...');
+    }
+    updateCornerPill();
 
     const langScripts = PREVIEW_SCRIPTS[CO.getLang()] || PREVIEW_SCRIPTS.ru;
     const baseList = (langScripts[previewTab] || []).map((entry, idx) => ({
-      profile: pool[idx % pool.length],
+      profile: pool[(entry.profileIdx !== undefined ? entry.profileIdx : idx) % pool.length],
       kind: entry.kind,
       globe: entry.globe,
       offline: entry.offline,
+      dmDir: entry.dmDir || null,
       mentioned: entry.mentionedIdx !== undefined,
       text: entry.mentionedIdx !== undefined
         ? ('@' + firstShown + ' ' + entry.text.replace(/^\/\/\s*/, '// '))
         : entry.text
     }));
-    const combined = previewTab === 'general' ? baseList.concat(userPreviewLines) : baseList;
+    const combined = previewTab === 'general'
+      ? baseList.concat(userPreviewLines)
+      : (previewTab === 'dm' ? baseList.concat(userDmLines) : baseList);
 
     for (const m of combined) {
       const row = document.createElement('div');
@@ -291,14 +336,19 @@
       const inline = document.createElement('div');
       inline.className = 'real-msg-inline';
 
+      if (previewTab === 'dm' && m.dmDir) {
+        const dmTag = document.createElement('span');
+        dmTag.className = 'real-dm-tag';
+        dmTag.textContent = m.dmDir === 'to' ? '[PM к] ' : '[PM от] ';
+        inline.appendChild(dmTag);
+      }
+
       appendPreviewIdentity(inline, m.profile, { globe: m.globe, offline: m.offline });
 
       const colon = document.createElement('span');
       colon.className = 'real-colon';
       if (!m.offline) {
-        const shown = (m.profile.custom_nick && m.profile.custom_nick.trim())
-          ? m.profile.custom_nick.trim()
-          : (m.profile.display_name || m.profile.username || 'Player');
+        const shown = profileShownName(m.profile);
         colon.style.color = CO.nickEndColor(
           m.profile.role_color,
           m.profile.external_username || m.profile.username || shown
@@ -309,7 +359,7 @@
 
       const text = document.createElement('span');
       text.className = 'real-text' + (m.kind === 'rp' ? ' is-rp' : (m.kind === 'ooc' ? ' is-ooc' : ''));
-      appendTextWithMentions(text, m.text);
+      appendTextWithMentions(text, m.text, pool);
       inline.appendChild(text);
 
       row.appendChild(inline);
@@ -341,6 +391,9 @@
     if (el('liveRoomsCount')) el('liveRoomsCount').textContent = String(rooms);
     if (el('liveTotalOnline')) el('liveTotalOnline').textContent = String(total);
     if (el('previewServerCount')) el('previewServerCount').textContent = String(Math.max(1, inGame));
+    if (el('previewMenuOnlineBadge')) {
+      el('previewMenuOnlineBadge').textContent = Math.max(1, inGame) + ' ' + CO.t('онл.', 'onl.');
+    }
 
     if (Array.isArray(data.preview_profiles) && data.preview_profiles.length > 0 && previewProfiles.length === 0) {
       previewProfiles = data.preview_profiles;
@@ -362,7 +415,7 @@
       if (el('dlModalVersion')) el('dlModalVersion').textContent = verStr;
       if (el('dlWinSize')) el('dlWinSize').textContent = sizeStr;
       if (el('dlMacSize')) {
-        el('dlMacSize').textContent = (macAsset && macAsset.size_bytes) ? formatBytes(macAsset.size_bytes) : 'Universal · .dmg';
+        el('dlMacSize').textContent = (macAsset && macAsset.size_bytes) ? formatBytes(macAsset.size_bytes) : '.dmg';
       }
       if (el('footerReleaseMeta')) {
         el('footerReleaseMeta').textContent = verStr + ' · ' + sizeStr + ' · Windows 10/11 & macOS';
@@ -385,17 +438,83 @@
     }
   }
 
+  function updateCornerPill() {
+    const pill = el('previewCornerPill');
+    if (!pill) return;
+    while (pill.firstChild) pill.removeChild(pill.firstChild);
+    if (isDotsHovered) {
+      pill.classList.remove('hidden');
+      pill.textContent = CO.t('Чаты и настройки', 'Chats & settings');
+      return;
+    }
+    if (previewTab === 'dm') {
+      const pool = activePool();
+      const dot = document.createElement('span');
+      dot.className = 'real-corner-pill-dot';
+      const lbl = document.createElement('span');
+      lbl.className = 'real-corner-pill-nick';
+      CO.renderIdentityInline(lbl, pool[1], { iconSize: 11 });
+      pill.appendChild(dot);
+      pill.appendChild(lbl);
+      pill.classList.remove('hidden');
+      return;
+    }
+    pill.classList.add('hidden');
+  }
+
+  function updateCornerMenuI18n() {
+    if (el('previewMenuSettingsLabel')) el('previewMenuSettingsLabel').textContent = CO.t('Настройки', 'Settings');
+    if (el('previewMenuServerLbl')) el('previewMenuServerLbl').textContent = CO.t('СЕРВЕР', 'SERVER');
+    if (el('previewMenuDmLbl')) el('previewMenuDmLbl').textContent = CO.t('ЛИЧНЫЕ (1)', 'DIRECT MESSAGES (1)');
+    const onlineCnt = lastOverviewPayload ? Math.max(1, lastOverviewPayload.in_game_online ?? 14) : 14;
+    if (el('previewMenuOnlineBadge')) el('previewMenuOnlineBadge').textContent = onlineCnt + ' ' + CO.t('онл.', 'onl.');
+    const toggleLbl = isCollapsed
+      ? CO.t('Открыть чат', 'Open chat')
+      : CO.t('Закрыть чат', 'Close chat');
+    if (el('previewToggleTip')) el('previewToggleTip').textContent = toggleLbl;
+    if (el('previewToggleBtn')) el('previewToggleBtn').setAttribute('aria-label', toggleLbl);
+    if (el('previewCornerBtn')) el('previewCornerBtn').setAttribute('aria-label', CO.t('Чаты и настройки', 'Chats & settings'));
+    updateCornerPill();
+  }
+
+  function setCornerMenuOpen(open) {
+    isCornerMenuOpen = open;
+    if (el('previewCornerMenu')) el('previewCornerMenu').classList.toggle('hidden', !open);
+    if (el('previewCornerBtn')) {
+      el('previewCornerBtn').classList.toggle('is-open', open);
+      el('previewCornerBtn').setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    updateCornerPill();
+  }
+
+  function setPreviewCollapsed(collapsed) {
+    isCollapsed = collapsed;
+    if (collapsed) {
+      setCornerMenuOpen(false);
+      if (isSettings) setPreviewSettings(false);
+    }
+    if (el('realOverlayWrap')) el('realOverlayWrap').classList.toggle('is-collapsed', collapsed);
+    if (el('previewToggleBtn')) {
+      el('previewToggleBtn').classList.toggle('is-open', !collapsed);
+      el('previewToggleBtn').setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    }
+    updateCornerMenuI18n();
+  }
+
   function setPreviewSettings(open) {
     isSettings = open;
+    if (open) setCornerMenuOpen(false);
+    if (open && isCollapsed) setPreviewCollapsed(false);
     el('realChatView').classList.toggle('hidden', open);
     el('chatSettingsView').classList.toggle('hidden', !open);
-    el('previewChatBtn').classList.toggle('is-active', !open);
-    el('previewSettingsBtn').classList.toggle('is-active', open);
   }
 
   function setPreviewPassive(passive) {
     isPassive = passive;
-    if (isPassive && isSettings) setPreviewSettings(false);
+    if (isPassive) {
+      setCornerMenuOpen(false);
+      if (isSettings) setPreviewSettings(false);
+    }
     el('realOverlayWrap').classList.toggle('is-passive', isPassive);
     el('modeToggleBtn').setAttribute('aria-pressed', isPassive ? 'true' : 'false');
     el('modeIndicatorBadge').textContent = isPassive
@@ -413,14 +532,44 @@
       document.querySelectorAll('.real-tab').forEach((t) => {
         const active = t.dataset.tab === previewTab;
         t.classList.toggle('is-active', active);
-        t.setAttribute('aria-selected', active ? 'true' : 'false');
+        t.setAttribute('aria-checked', active ? 'true' : 'false');
       });
+      setCornerMenuOpen(false);
       renderPreviewMessages();
     });
   });
 
-  if (el('previewChatBtn')) el('previewChatBtn').addEventListener('click', () => setPreviewSettings(false));
-  if (el('previewSettingsBtn')) el('previewSettingsBtn').addEventListener('click', () => {
+  if (el('previewToggleBtn')) {
+    el('previewToggleBtn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      setPreviewCollapsed(!isCollapsed);
+    });
+  }
+  if (el('previewCornerBtn')) {
+    el('previewCornerBtn').addEventListener('mouseenter', () => {
+      isDotsHovered = true;
+      updateCornerPill();
+    });
+    el('previewCornerBtn').addEventListener('mouseleave', () => {
+      isDotsHovered = false;
+      updateCornerPill();
+    });
+    el('previewCornerBtn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (isPassive) setPreviewPassive(false);
+      setCornerMenuOpen(!isCornerMenuOpen);
+    });
+  }
+  if (el('previewCornerPill')) {
+    el('previewCornerPill').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (previewTab === 'dm') {
+        setCornerMenuOpen(!isCornerMenuOpen);
+      }
+    });
+  }
+  if (el('previewSettingsBtn')) el('previewSettingsBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
     if (isPassive) setPreviewPassive(false);
     setPreviewSettings(!isSettings);
   });
@@ -429,7 +578,10 @@
 
   if (el('chatInput') && el('previewCounter')) {
     el('chatInput').addEventListener('input', () => {
-      el('previewCounter').textContent = String(el('chatInput').value.length);
+      const len = el('chatInput').value.length;
+      const counter = el('previewCounter');
+      counter.textContent = String(len);
+      counter.classList.toggle('is-empty', len === 0);
     });
   }
 
@@ -447,49 +599,97 @@
         kind = 'ooc';
       }
       const p = activePool()[0];
-      userPreviewLines.push({
+      const msgObj = {
         profile: p,
-        globe: true,
+        globe: false,
         offline: false,
+        dmDir: previewTab === 'dm' ? 'to' : null,
         kind,
         text: body
-      });
+      };
+      if (previewTab === 'dm') {
+        userDmLines.push(msgObj);
+      } else {
+        userPreviewLines.push(msgObj);
+      }
       el('chatInput').value = '';
       el('previewCounter').textContent = '0';
-      if (previewTab !== 'general') {
-        previewTab = 'general';
-        document.querySelectorAll('.real-tab').forEach((t) => {
-          const active = t.dataset.tab === 'general';
-          t.classList.toggle('is-active', active);
-          t.setAttribute('aria-selected', active ? 'true' : 'false');
-        });
-      }
+      el('previewCounter').classList.add('is-empty');
       renderPreviewMessages();
     });
   }
 
-  function initPreviewReveals() {
-    const prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const previewFrame = el('previewFrame');
-    const previewBgWrap = el('previewBgWrap');
+  function syncPreviewStageScale() {
+    const inner = el('previewStageInner');
+    const stage = el('previewStage2k');
+    if (!inner || !stage) return;
+    const w = inner.clientWidth || 1192;
+    const isNarrow = window.innerWidth <= 640;
+    const zoom = isNarrow ? 1.65 : 1.0;
+    const scale = (w / 1280) * zoom;
+    stage.style.setProperty('--stage-scale', scale.toFixed(6));
+  }
 
-    if (!prefersReduced && previewFrame && previewBgWrap) {
-      let ticking = false;
-      window.addEventListener('scroll', () => {
-        if (!ticking) {
-          window.requestAnimationFrame(() => {
-            const rect = previewFrame.getBoundingClientRect();
-            const vh = window.innerHeight || 800;
-            if (rect.bottom > 0 && rect.top < vh) {
-              const offset = ((rect.top + rect.height * 0.5) - vh * 0.5) * 0.04;
-              const clamped = Math.max(-18, Math.min(18, offset));
-              previewBgWrap.style.transform = 'translate3d(0,' + clamped.toFixed(1) + 'px,0)';
-            }
-            ticking = false;
-          });
-          ticking = true;
-        }
-      }, { passive: true });
+  function initPreviewReveals() {
+    const inner = el('previewStageInner');
+    const frame = el('previewFrame');
+    syncPreviewStageScale();
+    if (inner && typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncPreviewStageScale);
+      ro.observe(inner);
+    }
+    window.addEventListener('resize', syncPreviewStageScale, { passive: true });
+
+    let pointerInsidePreview = false;
+    if (frame) {
+      frame.addEventListener('mouseenter', () => { pointerInsidePreview = true; });
+      frame.addEventListener('mouseleave', () => { pointerInsidePreview = false; });
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (isCornerMenuOpen) setCornerMenuOpen(false);
+        if (isSettings) setPreviewSettings(false);
+        return;
+      }
+      if (
+        e.key === '/' &&
+        pointerInsidePreview &&
+        document.activeElement &&
+        document.activeElement.tagName !== 'INPUT' &&
+        document.activeElement.tagName !== 'TEXTAREA'
+      ) {
+        e.preventDefault();
+        if (isCollapsed) setPreviewCollapsed(false);
+        if (isPassive) setPreviewPassive(false);
+        if (isSettings) setPreviewSettings(false);
+        if (el('chatInput')) el('chatInput').focus();
+      }
+    });
+
+    document.addEventListener('click', (e) => {
+      if (
+        isCornerMenuOpen &&
+        el('previewCornerMenu') &&
+        !el('previewCornerMenu').contains(e.target) &&
+        el('previewCornerBtn') &&
+        !el('previewCornerBtn').contains(e.target)
+      ) {
+        setCornerMenuOpen(false);
+      }
+    });
+
+    if (inner) {
+      inner.addEventListener('click', (e) => {
+        if (!isPassive) return;
+        const ripple = el('previewClickRipple');
+        if (!ripple) return;
+        const rect = inner.getBoundingClientRect();
+        ripple.style.left = (e.clientX - rect.left) + 'px';
+        ripple.style.top = (e.clientY - rect.top) + 'px';
+        ripple.classList.remove('is-popping');
+        void ripple.offsetWidth;
+        ripple.classList.add('is-popping');
+      });
     }
   }
 
@@ -502,7 +702,6 @@
 
   detectedOs = detectClientOsSync();
   setDownloadOsTab(urlForcedDownloadTab || (detectedOs === 'macos' ? 'macos' : 'windows'), false);
-  setLaunchGuideTab(detectedOs === 'macos' ? 'macos' : 'windows');
   refineClientOs();
 
   if (urlForcedDownloadTab) {
@@ -534,19 +733,18 @@
   });
   if (el('dlTabWindows')) el('dlTabWindows').addEventListener('click', () => setDownloadOsTab('windows', true));
   if (el('dlTabMacos')) el('dlTabMacos').addEventListener('click', () => setDownloadOsTab('macos', true));
-  if (el('guideTabWin')) el('guideTabWin').addEventListener('click', () => setLaunchGuideTab('windows'));
-  if (el('guideTabMac')) el('guideTabMac').addEventListener('click', () => setLaunchGuideTab('macos'));
-  wireCopyCommand('btnCopyGuideMacCmd');
   wireCopyCommand('btnCopyModalMacCmd');
 
   renderPreviewMessages();
   renderPreviewSettingsProfile();
+  updateCornerMenuI18n();
   initPreviewReveals();
   CO.boot({
     onOverview: handleOverview,
     onLangChange: () => {
       renderPreviewMessages();
       renderPreviewSettingsProfile();
+      updateCornerMenuI18n();
       setPreviewPassive(isPassive);
       updateDetectedOsBadges();
       if (lastOverviewPayload) handleOverview(lastOverviewPayload);

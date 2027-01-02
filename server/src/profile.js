@@ -547,6 +547,7 @@
   }
 
   renderAuthErrorBanner();
+  CO.bindAuthConsentGate('btnGoogleLogin', 'authConsentCheck', 'authConsentLabel', 'authConsentError');
   CO.boot({
     onMe: applySessionState,
     onLogout: () => CO.loadMe(),

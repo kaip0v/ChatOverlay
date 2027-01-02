@@ -102,7 +102,7 @@
         </div>
       </section>
 
-      <!-- TAB 1: MODERATION (Reports + HWID Alerts -> Manual Link Requests -> Active Bans) -->
+      <!-- TAB 1: MODERATION (Reports + Manual Link Requests -> Active Bans) -->
       <div id="moderationPane" class="moderation-stack">
         <div class="grid-2col">
           <section class="surface-card col-pane">
@@ -121,38 +121,23 @@
             <div id="reports" class="stack"></div>
           </section>
 
-          <section class="surface-card col-pane">
+          <section id="manualLinksSection" class="surface-card col-pane">
             <div class="pane-head">
               <div class="pane-title-group">
-                <span class="pane-icon-tile is-warn" aria-hidden="true">
+                <span class="pane-icon-tile" aria-hidden="true">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                    <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+                    <circle cx="8.5" cy="7" r="4"/>
+                    <polyline points="17 11 19 13 23 9"/>
                   </svg>
                 </span>
-                <h2>Проверка устройств (HWID)</h2>
+                <h2>Заявки на привязку профиля Roblox</h2>
               </div>
-              <span id="alertCount" class="pill-count warn tabular">0</span>
+              <span id="manualLinksPaneCount" class="pill-count tabular">0</span>
             </div>
-            <div id="alerts" class="stack"></div>
+            <div id="manualLinksList" class="stack"></div>
           </section>
         </div>
-
-        <section id="manualLinksSection" class="surface-card card mod-section">
-          <div class="pane-head">
-            <div class="pane-title-group">
-              <span class="pane-icon-tile" aria-hidden="true">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
-                  <circle cx="8.5" cy="7" r="4"/>
-                  <polyline points="17 11 19 13 23 9"/>
-                </svg>
-              </span>
-              <h2>Заявки на привязку профиля Roblox</h2>
-            </div>
-            <span id="manualLinksPaneCount" class="pill-count tabular">0</span>
-          </div>
-          <div id="manualLinksList" class="stack"></div>
-        </section>
 
         <section id="bansSection" class="surface-card card mod-section">
           <div class="pane-head">
@@ -345,82 +330,47 @@
           </div>
         </section>
 
-        <div class="grid-2col">
-          <section class="surface-card col-pane recap-section-card">
-            <div class="pane-head">
-              <div class="pane-title-group">
-                <span class="pane-icon-tile is-violet" aria-hidden="true">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                    <rect x="3" y="4" width="18" height="18" rx="2"/>
-                    <line x1="16" y1="2" x2="16" y2="6"/>
-                    <line x1="8" y1="2" x2="8" y2="6"/>
-                    <line x1="3" y1="10" x2="21" y2="10"/>
-                  </svg>
-                </span>
-                <h2>Целевой сбор — 2027</h2>
-              </div>
-              <span id="recap2027StatusTag" class="tag tabular">Ожидает 01.01</span>
+        <section class="surface-card card recap-section-card">
+          <div class="pane-head">
+            <div class="pane-title-group">
+              <span class="pane-icon-tile is-violet" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="18" rx="2"/>
+                  <line x1="16" y1="2" x2="16" y2="6"/>
+                  <line x1="8" y1="2" x2="8" y2="6"/>
+                  <line x1="3" y1="10" x2="21" y2="10"/>
+                </svg>
+              </span>
+              <h2>Единый сбор итогов 2027</h2>
             </div>
-            <div class="recap-metrics-2col">
-              <div class="recap-metric">
-                <span class="recap-metric-lbl">Игроков учтено</span>
-                <strong class="recap-metric-val tabular" id="recap27UsersVal">0</strong>
-                <span class="recap-metric-sub tabular" id="recap27DailyRowsVal">дней-строк: 0</span>
-              </div>
-              <div class="recap-metric">
-                <span class="recap-metric-lbl">Онлайн в игре</span>
-                <strong class="recap-metric-val tabular" id="recap27MinutesVal">0 мин (0.0 ч)</strong>
-                <span class="recap-metric-sub tabular" id="recap27PeakVal">пик в игре: 0</span>
-              </div>
-              <div class="recap-metric">
-                <span class="recap-metric-lbl">Сообщения и сессии</span>
-                <strong class="recap-metric-val tabular" id="recap27MessagesVal">0 сообщ.</strong>
-                <span class="recap-metric-sub tabular" id="recap27SessionsVal">сессий входа: 0</span>
-              </div>
-              <div class="recap-metric">
-                <span class="recap-metric-lbl">Игры и пары (≥ 5м)</span>
-                <strong class="recap-metric-val tabular" id="recap27PairsVal">0 пар</strong>
-                <span class="recap-metric-sub tabular" id="recap27PlacesVal">игровых записей: 0</span>
-              </div>
+            <span id="recap2027StatusTag" class="tag tag-mint tabular">Активен</span>
+          </div>
+          <div class="recap-storage-grid">
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Игроков учтено</span>
+              <strong class="recap-metric-val tabular" id="recapCombinedUsersVal">0</strong>
+              <span class="recap-metric-sub tabular" id="recapCombinedDailyRowsVal">дней-строк: 0</span>
             </div>
-          </section>
-
-          <section class="surface-card col-pane recap-section-card">
-            <div class="pane-head">
-              <div class="pane-title-group">
-                <span class="pane-icon-tile" aria-hidden="true">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
-                  </svg>
-                </span>
-                <h2>Предсбор — 2026 (обкатка)</h2>
-              </div>
-              <span class="tag tag-mint tabular">Активен</span>
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Онлайн в игре</span>
+              <strong class="recap-metric-val tabular" id="recapCombinedMinutesVal">0 мин (0.0 ч)</strong>
+              <span class="recap-metric-sub tabular" id="recapCombinedPeakVal">пик в игре: 0</span>
             </div>
-            <div class="recap-metrics-2col">
-              <div class="recap-metric">
-                <span class="recap-metric-lbl">Игроков учтено</span>
-                <strong class="recap-metric-val tabular" id="recap26UsersVal">0</strong>
-                <span class="recap-metric-sub tabular" id="recap26DailyRowsVal">дней-строк: 0</span>
-              </div>
-              <div class="recap-metric">
-                <span class="recap-metric-lbl">Онлайн в игре</span>
-                <strong class="recap-metric-val tabular" id="recap26MinutesVal">0 мин (0.0 ч)</strong>
-                <span class="recap-metric-sub tabular" id="recap26PeakVal">пик в игре: 0</span>
-              </div>
-              <div class="recap-metric">
-                <span class="recap-metric-lbl">Сообщения и сессии</span>
-                <strong class="recap-metric-val tabular" id="recap26MessagesVal">0 сообщ.</strong>
-                <span class="recap-metric-sub tabular" id="recap26SessionsVal">сессий входа: 0</span>
-              </div>
-              <div class="recap-metric">
-                <span class="recap-metric-lbl">Игры и пары (≥ 5м)</span>
-                <strong class="recap-metric-val tabular" id="recap26PairsVal">0 пар</strong>
-                <span class="recap-metric-sub tabular" id="recap26PlacesVal">игровых записей: 0</span>
-              </div>
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Сообщения и сессии</span>
+              <strong class="recap-metric-val tabular" id="recapCombinedMessagesVal">0 сообщ.</strong>
+              <span class="recap-metric-sub tabular" id="recapCombinedSessionsVal">сессий входа: 0</span>
             </div>
-          </section>
-        </div>
+            <div class="recap-metric">
+              <span class="recap-metric-lbl">Игры и пары (≥ 5м)</span>
+              <strong class="recap-metric-val tabular" id="recapCombinedPairsVal">0 пар</strong>
+              <span class="recap-metric-sub tabular" id="recapCombinedPlacesVal">игровых записей: 0</span>
+            </div>
+          </div>
+          <div id="recapCombinedNote" class="recap-breakdown-note tabular">
+            Данные с конца декабря 2026 и весь 2027 год собираются в единый годовой итог без потерь на переходе года.
+          </div>
+        </section>
 
         <section class="surface-card card recap-storage-card">
           <div class="pane-head">
@@ -618,11 +568,6 @@
       <section class="subcard top-gap">
         <h3>Веб-кабинет (почта и связанные профили)</h3>
         <div id="modalWebCabinetBox" class="stack"></div>
-      </section>
-
-      <section class="subcard top-gap">
-        <h3>Подозрительные события и смены HWID</h3>
-        <div id="modalAlertsList" class="stack"></div>
       </section>
     </div>
   </div>

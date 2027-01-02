@@ -463,6 +463,9 @@ pub struct ChatOverlayApp {
     last_frame_time: f64,
     pending_cursor_to_end: bool,
     game_missing_since: Option<Instant>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    no_game_since: Option<Instant>,
+    pending_enter_idle: bool,
     available_update: Option<UpdateManifest>,
     update_busy: bool,
     update_status_note: Option<String>,
@@ -628,7 +631,7 @@ impl OverlayLayoutMetrics {
 }
 
 impl ChatOverlayApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, open_settings_on_start: bool) -> Self {
         install_montserrat_fonts(&cc.egui_ctx);
 
         let mut visuals = egui::Visuals::dark();
@@ -749,6 +752,7 @@ impl ChatOverlayApp {
             }));
         }
 
+        let initial_ui_scale = config.ui_scale;
         Self {
             config,
             win32,
@@ -784,7 +788,11 @@ impl ChatOverlayApp {
             force_viewport_resize: false,
             last_input_bar_h: 0.0,
             context_menu: None,
-            modal: ModalPanel::None,
+            modal: if open_settings_on_start {
+                ModalPanel::Settings
+            } else {
+                ModalPanel::None
+            },
             report_draft: None,
             admin_reports: Vec::new(),
             admin_ban_ext_id: String::new(),
@@ -820,13 +828,19 @@ impl ChatOverlayApp {
             room_member_profiles: HashMap::new(),
             room_members_synced: false,
             extra_modal_rects: Vec::new(),
-            pending_ui_scale: None,
+            pending_ui_scale: if open_settings_on_start {
+                Some(initial_ui_scale)
+            } else {
+                None
+            },
             scroll_states: HashMap::new(),
             msg_layout_cache: HashMap::new(),
             feed_was_hidden: false,
             last_frame_time: 0.0,
             pending_cursor_to_end: false,
             game_missing_since: None,
+            no_game_since: None,
+            pending_enter_idle: false,
             available_update: None,
             update_busy: false,
             update_status_note: None,
@@ -2035,12 +2049,24 @@ impl ChatOverlayApp {
                         self.unread_general = 0;
                     }
                 }
+                TrayAction::ShowOverlay => {
+                    self.chat_collapsed = false;
+                    if self.modal == ModalPanel::None {
+                        self.unread_general = 0;
+                    }
+                    self.win32.focus_overlay();
+                }
                 TrayAction::OpenSettings => {
                     self.chat_collapsed = false;
                     self.context_menu = None;
                     self.pending_ui_scale = Some(self.config.ui_scale);
                     self.modal = ModalPanel::Settings;
                     self.win32.focus_overlay();
+                }
+                TrayAction::EnterIdle => {
+                    tracing::info!("Manual sleep mode requested from tray");
+                    self.pending_enter_idle = true;
+                    ctx.request_repaint();
                 }
                 TrayAction::OpenLog => {
                     let path = export_log_for_viewing();
@@ -2652,6 +2678,14 @@ impl ChatOverlayApp {
             return;
         }
         self.process_tray_actions(ctx);
+        if self.pending_enter_idle {
+            self.pending_enter_idle = false;
+            self.discord_rpc.shutdown();
+            self.tray.cleanup_now();
+            crate::platform::spawn_idle_handoff();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         self.process_net_events();
         self.sync_game_session();
         self.sync_typing_outbound();
@@ -2670,6 +2704,38 @@ impl ChatOverlayApp {
         let target = self
             .win32
             .query_target_window(&self.config.target_process_name);
+
+        #[cfg(target_os = "windows")]
+        {
+            const AUTO_IDLE_AFTER: Duration = Duration::from_secs(120);
+            let can_auto_idle = self.e2e_driver.is_none()
+                && self.config.only_when_game_active
+                && !self.config.target_process_name.trim().is_empty();
+            let ui_visible_on_screen = !self.config.only_when_game_active
+                || (target.running_and_visible && target.foreground)
+                || self.modal != ModalPanel::None;
+            let ui_busy = self.modal != ModalPanel::None
+                || self.input_active
+                || self.create_group_draft.open
+                || self.invite_member_modal.group_id.is_some()
+                || self.report_draft.is_some()
+                || self.update_busy
+                || (ui_visible_on_screen && self.win32.is_own_window_foreground());
+            let game_alive = target.running_and_visible
+                || self
+                    .win32
+                    .is_target_process_running(&self.config.target_process_name);
+            if can_auto_idle && !game_alive && !ui_busy {
+                let since = self.no_game_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= AUTO_IDLE_AFTER {
+                    tracing::info!("Target game absent for 120s; entering lightweight idle mode");
+                    self.pending_enter_idle = true;
+                    ctx.request_repaint();
+                }
+            } else {
+                self.no_game_since = None;
+            }
+        }
         if let Ok(mut ds) = self.diag_state.try_lock() {
             let cur_uid = self.current_user.as_ref().map(|u| u.id.as_str());
             let cur_uname = self.current_user.as_ref().map(|u| u.username.as_str());
@@ -2728,7 +2794,8 @@ impl ChatOverlayApp {
             lang: current_lang(),
         });
         let should_show = if self.config.only_when_game_active {
-            target.running_and_visible && target.foreground
+            (target.running_and_visible && target.foreground)
+                || self.modal != ModalPanel::None
         } else {
             true
         };
@@ -2748,12 +2815,12 @@ impl ChatOverlayApp {
         } else {
             layout.header_reserve_y
         };
-        let target_logical_w = if target.running_and_visible && target.width > 100 {
+        let target_logical_w = if target.width > 100 {
             (target.width as f32 / ppp).max(640.0)
         } else {
             1280.0
         };
-        let target_logical_h = if target.running_and_visible && target.height > 100 {
+        let target_logical_h = if target.height > 100 {
             (target.height as f32 / ppp).max(480.0)
         } else {
             800.0
@@ -3492,6 +3559,7 @@ impl ChatOverlayApp {
                                     }
                                 }
 
+                                let known_mention_users = self.collect_known_mention_users(&active_msgs);
                                 let mut ann_idx = 0usize;
                                 for msg in &active_msgs {
                                     while ann_idx < active_anns.len()
@@ -3535,6 +3603,7 @@ impl ChatOverlayApp {
                                         msg,
                                         &self.config,
                                         &self.emoji,
+                                        &known_mention_users,
                                         mentioned,
                                         author_offline,
                                         font_px,
@@ -10560,26 +10629,138 @@ impl ChatOverlayApp {
         });
         out
     }
+
+    fn collect_known_mention_users(&self, active_msgs: &[ChatMessage]) -> Vec<UserSummary> {
+        let mut by_id: HashMap<String, UserSummary> = HashMap::new();
+        let mut push_user = |u: &UserSummary| {
+            if !u.id.is_empty() && !by_id.contains_key(&u.id) {
+                by_id.insert(u.id.clone(), u.clone());
+            }
+        };
+        if let Some(ref me) = self.current_user {
+            push_user(me);
+        }
+        for profile in self.room_member_profiles.values() {
+            push_user(profile);
+        }
+        for gt in &self.group_threads {
+            for member in &gt.summary.members {
+                push_user(&member.user);
+            }
+        }
+        for dm in &self.dm_threads {
+            if let Some(ref peer) = dm.peer_user {
+                push_user(peer);
+            }
+        }
+        for msg in active_msgs.iter().rev() {
+            push_user(&msg.author);
+        }
+        let mut users: Vec<UserSummary> = by_id.into_values().collect();
+        users.sort_by(|a, b| a.id.cmp(&b.id));
+        users
+    }
+}
+
+fn is_mention_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ',' | '.' | '!' | '?' | ':' | ';' | ')' | ']' | '"' | '\'')
+}
+
+fn strip_prefix_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle.as_bytes();
+        if hb.len() >= nb.len() && hb[..nb.len()].eq_ignore_ascii_case(nb) {
+            return Some(nb.len());
+        }
+        return None;
+    }
+    let mut h_chars = haystack.char_indices();
+    let mut n_chars = needle.chars();
+    let mut consumed = 0usize;
+    loop {
+        match n_chars.next() {
+            None => return Some(consumed),
+            Some(nc) => {
+                let (idx, hc) = h_chars.next()?;
+                if hc != nc && hc.to_lowercase().ne(nc.to_lowercase()) {
+                    return None;
+                }
+                consumed = idx + hc.len_utf8();
+            }
+        }
+    }
+}
+
+fn user_mention_aliases(u: &UserSummary) -> [&str; 4] {
+    [
+        u.custom_nick.as_deref().unwrap_or(""),
+        u.external_username.as_deref().unwrap_or(""),
+        u.username.as_str(),
+        u.display_name.as_str(),
+    ]
+}
+
+fn match_mention_at<'a>(
+    after_at: &str,
+    known_users: &'a [UserSummary],
+) -> Option<(&'a UserSummary, usize)> {
+    let mut best: Option<(&'a UserSummary, usize)> = None;
+    for user in known_users {
+        for alias in user_mention_aliases(user) {
+            let alias_trimmed = alias.trim();
+            if alias_trimmed.is_empty() {
+                continue;
+            }
+            if let Some(consumed) = strip_prefix_ignore_case(after_at, alias_trimmed) {
+                let valid_end = after_at[consumed..]
+                    .chars()
+                    .next()
+                    .map(is_mention_boundary)
+                    .unwrap_or(true);
+                if valid_end && best.map(|(_, b)| consumed > b).unwrap_or(true) {
+                    best = Some((user, consumed));
+                }
+            }
+        }
+    }
+    best
 }
 
 fn text_mentions_any(text: &str, candidates: &[&str]) -> bool {
-    let valid: Vec<String> = candidates
+    let valid: Vec<&str> = candidates
         .iter()
-        .map(|s| s.trim().to_lowercase())
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
     if valid.is_empty() {
         return false;
     }
-    for tok in text.split_whitespace() {
-        if let Some(after_at) = tok.strip_prefix('@') {
-            let clean = after_at
-                .trim_end_matches(|c: char| matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | ')'))
-                .to_lowercase();
-            if !clean.is_empty() && valid.iter().any(|cand| cand == &clean) {
-                return true;
+    let mut prev_ch: Option<char> = None;
+    for (idx, ch) in text.char_indices() {
+        let is_start = prev_ch
+            .map(|p| p.is_whitespace() || matches!(p, '(' | '[' | '"' | '\''))
+            .unwrap_or(true);
+        if ch == '@' && is_start {
+            let after_at = &text[idx + 1..];
+            for cand in &valid {
+                if let Some(consumed) = strip_prefix_ignore_case(after_at, cand) {
+                    let valid_end = after_at[consumed..]
+                        .chars()
+                        .next()
+                        .map(is_mention_boundary)
+                        .unwrap_or(true);
+                    if valid_end {
+                        return true;
+                    }
+                }
             }
         }
+        prev_ch = Some(ch);
     }
     false
 }
@@ -10784,11 +10965,67 @@ fn split_inline_rp_spans(text: &str) -> Vec<(&str, bool)> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn append_text_with_emojis(
+    job: &mut egui::text::LayoutJob,
+    tok: &str,
+    emoji: &EmojiRegistry,
+    emoji_spacer: &str,
+    regular: &FontId,
+    fmt_font: &FontId,
+    fmt_color: Color32,
+    is_mention: bool,
+    is_shadow: bool,
+    char_cursor: &mut usize,
+    emoji_positions: &mut Vec<(u16, usize, usize)>,
+    mention_ranges: &mut Vec<(usize, usize)>,
+) {
+    let spacer_chars = emoji_spacer.chars().count();
+    let tok_start = *char_cursor;
+    for piece in emoji.split_text(tok) {
+        match piece {
+            TextOrEmoji::Text(sub) => {
+                let cnt = sub.chars().count();
+                job.append(
+                    sub,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: fmt_font.clone(),
+                        color: fmt_color,
+                        ..Default::default()
+                    },
+                );
+                *char_cursor += cnt;
+            }
+            TextOrEmoji::Emoji { index, .. } => {
+                job.append(
+                    emoji_spacer,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: regular.clone(),
+                        color: Color32::TRANSPARENT,
+                        ..Default::default()
+                    },
+                );
+                if !is_shadow {
+                    emoji_positions.push((index, *char_cursor, *char_cursor + spacer_chars));
+                }
+                *char_cursor += spacer_chars;
+            }
+        }
+    }
+    if is_mention && !is_shadow {
+        mention_ranges.push((tok_start, *char_cursor));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_body_segments(
     job: &mut egui::text::LayoutJob,
     text: &str,
     emoji: &EmojiRegistry,
     emoji_spacer: &str,
+    known_users: &[UserSummary],
+    show_username: bool,
     font_px: f32,
     is_retro: bool,
     base_color: Color32,
@@ -10816,8 +11053,6 @@ fn append_body_segments(
         vec![(text, false)]
     };
 
-    let spacer_chars = emoji_spacer.chars().count();
-
     for (span_text, is_rp_span) in spans {
         let seg_color = if is_rp_span {
             rp_inline_color.unwrap_or(base_color)
@@ -10825,14 +11060,20 @@ fn append_body_segments(
             base_color
         };
 
-        // Split preserving whitespace runs so word wrapping happens naturally at spaces.
+        // Split preserving whitespace runs so word wrapping happens naturally at spaces,
+        // and resolve `@mentions` to the viewer's preferred display/username format.
         let mut i = 0;
         let bytes = span_text.as_bytes();
         while i < bytes.len() {
-            if bytes[i].is_ascii_whitespace() {
+            let cur_ch = span_text[i..].chars().next().unwrap_or(' ');
+            if cur_ch.is_whitespace() {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
+                while i < span_text.len() {
+                    let ch = span_text[i..].chars().next().unwrap_or('a');
+                    if !ch.is_whitespace() {
+                        break;
+                    }
+                    i += ch.len_utf8();
                 }
                 let ws = &span_text[start..i];
                 job.append(
@@ -10847,57 +11088,130 @@ fn append_body_segments(
                 *char_cursor += ws.chars().count();
             } else {
                 let start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                let tok = &span_text[start..i];
-                let is_mention = tok.starts_with('@') && tok.len() > 1;
-                let (fmt_font, fmt_color) = if is_shadow {
-                    (
-                        if is_mention { semibold.clone() } else { regular.clone() },
-                        shadow_color,
-                    )
-                } else if is_mention {
-                    (semibold.clone(), Color32::from_rgb(0xE0, 0xE5, 0xFF))
-                } else {
-                    (regular.clone(), seg_color)
-                };
-
-                let tok_start = *char_cursor;
-                for piece in emoji.split_text(tok) {
-                    match piece {
-                        TextOrEmoji::Text(sub) => {
-                            let cnt = sub.chars().count();
-                            job.append(
-                                sub,
-                                0.0,
-                                egui::TextFormat {
-                                    font_id: fmt_font.clone(),
-                                    color: fmt_color,
-                                    ..Default::default()
-                                },
-                            );
-                            *char_cursor += cnt;
-                        }
-                        TextOrEmoji::Emoji { index, .. } => {
-                            job.append(
-                                emoji_spacer,
-                                0.0,
-                                egui::TextFormat {
-                                    font_id: regular.clone(),
-                                    color: Color32::TRANSPARENT,
-                                    ..Default::default()
-                                },
-                            );
-                            if !is_shadow {
-                                emoji_positions.push((index, *char_cursor, *char_cursor + spacer_chars));
-                            }
-                            *char_cursor += spacer_chars;
-                        }
+                let prev_char = span_text[..start].chars().next_back();
+                let is_mention_start = prev_char
+                    .map(|p| p.is_whitespace() || matches!(p, '(' | '[' | '"' | '\''))
+                    .unwrap_or(true);
+                if is_mention_start && bytes[start] == b'@' {
+                    if let Some((matched_user, consumed)) =
+                        match_mention_at(&span_text[start + 1..], known_users)
+                    {
+                        let resolved_nick = effective_user_nick(matched_user, show_username);
+                        let rendered_mention = format!("@{resolved_nick}");
+                        let fmt_color = if is_shadow {
+                            shadow_color
+                        } else {
+                            Color32::from_rgb(0xE0, 0xE5, 0xFF)
+                        };
+                        append_text_with_emojis(
+                            job,
+                            &rendered_mention,
+                            emoji,
+                            emoji_spacer,
+                            &regular,
+                            &semibold,
+                            fmt_color,
+                            true,
+                            is_shadow,
+                            char_cursor,
+                            emoji_positions,
+                            mention_ranges,
+                        );
+                        i = start + 1 + consumed;
+                        continue;
                     }
                 }
-                if is_mention && !is_shadow {
-                    mention_ranges.push((tok_start, *char_cursor));
+
+                // Emit leading wrapper punctuation `( [ " '` before `@mention` as plain text so `@user` matches cleanly.
+                if matches!(cur_ch, '(' | '[' | '"' | '\'')
+                    && span_text.as_bytes().get(start + 1) == Some(&b'@')
+                {
+                    let punct = &span_text[start..start + 1];
+                    job.append(
+                        punct,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: regular.clone(),
+                            color: if is_shadow { shadow_color } else { seg_color },
+                            ..Default::default()
+                        },
+                    );
+                    *char_cursor += 1;
+                    i = start + 1;
+                    continue;
+                }
+
+                while i < span_text.len() {
+                    let ch = span_text[i..].chars().next().unwrap_or(' ');
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    i += ch.len_utf8();
+                }
+                let tok = &span_text[start..i];
+                let core_mention = if is_mention_start && tok.starts_with('@') && tok.len() > 1 {
+                    let trimmed = tok[1..].trim_end_matches(|c: char| is_mention_boundary(c));
+                    if !trimmed.is_empty() && !trimmed.starts_with('@') {
+                        Some(&tok[..1 + trimmed.len()])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(mention_part) = core_mention {
+                    let fmt_color = if is_shadow {
+                        shadow_color
+                    } else {
+                        Color32::from_rgb(0xE0, 0xE5, 0xFF)
+                    };
+                    append_text_with_emojis(
+                        job,
+                        mention_part,
+                        emoji,
+                        emoji_spacer,
+                        &regular,
+                        &semibold,
+                        fmt_color,
+                        true,
+                        is_shadow,
+                        char_cursor,
+                        emoji_positions,
+                        mention_ranges,
+                    );
+                    let tail = &tok[mention_part.len()..];
+                    if !tail.is_empty() {
+                        append_text_with_emojis(
+                            job,
+                            tail,
+                            emoji,
+                            emoji_spacer,
+                            &regular,
+                            &regular,
+                            if is_shadow { shadow_color } else { seg_color },
+                            false,
+                            is_shadow,
+                            char_cursor,
+                            emoji_positions,
+                            mention_ranges,
+                        );
+                    }
+                } else {
+                    append_text_with_emojis(
+                        job,
+                        tok,
+                        emoji,
+                        emoji_spacer,
+                        &regular,
+                        &regular,
+                        if is_shadow { shadow_color } else { seg_color },
+                        false,
+                        is_shadow,
+                        char_cursor,
+                        emoji_positions,
+                        mention_ranges,
+                    );
                 }
             }
         }
@@ -10910,6 +11224,7 @@ fn render_message_row(
     msg: &ChatMessage,
     config: &AppConfig,
     emoji: &EmojiRegistry,
+    known_mention_users: &[UserSummary],
     mentioned: bool,
     author_offline: bool,
     font_px: f32,
@@ -11345,6 +11660,8 @@ fn render_message_row(
                 &msg.text,
                 emoji,
                 &emoji_spacer_str,
+                known_mention_users,
+                config.show_username,
                 font_px,
                 is_retro,
                 body_color,
@@ -12730,6 +13047,8 @@ mod tests {
         assert!(text_mentions_any("привет @Tester1, как дела?", &["tester1"]));
         assert!(!text_mentions_any("привет @Tester12", &["tester1"]));
         assert!(text_mentions_any("@Alex_RP!", &["driver", "Alex_RP"]));
+        assert!(text_mentions_any("эй @John Doe, сюда!", &["John Doe"]));
+        assert!(!text_mentions_any("mail@tester1.ru", &["tester1"]));
 
         let u = UserSummary {
             id: "1".into(),
@@ -12761,6 +13080,83 @@ mod tests {
         u2.custom_nick = None;
         assert_eq!(effective_user_nick(&u2, false), "CoolDisplay");
         assert_eq!(effective_user_nick(&u2, true), "RealUsername");
+    }
+
+    #[test]
+    fn cross_mode_mentions_render_according_to_viewer_show_username_setting() {
+        let emoji = EmojiRegistry::load();
+        let mut target = test_user();
+        target.id = "u_target".into();
+        target.username = "kaip0v".into();
+        target.external_username = Some("kaip0v".into());
+        target.display_name = "Даня".into();
+
+        let mut multi_word = test_user();
+        multi_word.id = "u_multi".into();
+        multi_word.username = "ivan_123".into();
+        multi_word.external_username = Some("ivan_123".into());
+        multi_word.display_name = "Ivan Boss".into();
+        multi_word.custom_nick = None;
+
+        let mut custom_user = test_user();
+        custom_user.id = "u_custom".into();
+        custom_user.username = "petr_777".into();
+        custom_user.external_username = Some("petr_777".into());
+        custom_user.display_name = "PetrRbx".into();
+        custom_user.custom_nick = Some("Custom Boss".into());
+
+        let known = vec![target.clone(), multi_word.clone(), custom_user.clone()];
+
+        let render_text = |raw: &str, show_username: bool| -> (String, Vec<(usize, usize)>) {
+            let mut job = egui::text::LayoutJob::default();
+            let mut cursor = 0usize;
+            let mut ep = Vec::new();
+            let mut mr = Vec::new();
+            append_body_segments(
+                &mut job,
+                raw,
+                &emoji,
+                " ",
+                &known,
+                show_username,
+                14.0,
+                false,
+                Color32::WHITE,
+                None,
+                false,
+                &mut cursor,
+                &mut ep,
+                &mut mr,
+            );
+            (job.text, mr)
+        };
+
+        // Mentioned by username -> display viewer sees display_name; username viewer keeps username
+        let (as_disp, mr_disp) = render_text("Привет @kaip0v, заходи!", false);
+        assert_eq!(as_disp, "Привет @Даня, заходи!");
+        assert_eq!(mr_disp, vec![(7, 12)]); // "@Даня" without trailing comma
+
+        let (as_user, _) = render_text("Привет @kaip0v, заходи!", true);
+        assert_eq!(as_user, "Привет @kaip0v, заходи!");
+
+        // Mentioned by display_name (including multi-word) -> username viewer sees username
+        let (from_disp_to_user, _) = render_text("Эй @Даня! И @Ivan Boss?", true);
+        assert_eq!(from_disp_to_user, "Эй @kaip0v! И @ivan_123?");
+
+        // Mentioned by username -> custom_nick / multi-word display_name renders intact inside one pill
+        let (multi_disp, multi_mr) = render_text("Зови @ivan_123 и @petr_777!", false);
+        assert_eq!(multi_disp, "Зови @Ivan Boss и @Custom Boss!");
+        assert_eq!(multi_mr, vec![(5, 15), (18, 30)]);
+
+        // Leading wrapper punctuation `(@user)` and `"@Ivan Boss"` preserve cross-format replacement & pill bounds
+        let (paren_disp, paren_mr) = render_text("(@kaip0v) и \"@Ivan Boss\"!", false);
+        assert_eq!(paren_disp, "(@Даня) и \"@Ivan Boss\"!");
+        assert_eq!(paren_mr, vec![(1, 6), (11, 21)]);
+
+        // Unmatched `@unknown,` strips trailing punctuation from pill and ignores `@,` / `@@`
+        let (unk_txt, unk_mr) = render_text("Эй @unknown_user, @, @@!", false);
+        assert_eq!(unk_txt, "Эй @unknown_user, @, @@!");
+        assert_eq!(unk_mr, vec![(3, 16)]);
     }
 
     fn test_user() -> UserSummary {
@@ -12878,6 +13274,8 @@ mod tests {
             last_frame_time: 0.0,
             pending_cursor_to_end: false,
             game_missing_since: None,
+            no_game_since: None,
+            pending_enter_idle: false,
             available_update: None,
             update_busy: false,
             update_status_note: None,

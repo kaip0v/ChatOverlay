@@ -15,6 +15,31 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 
 pub const ROOM_RING_BUFFER_CAPACITY: usize = 40;
+/// TTL for cached Roblox game titles & 512x512 icons so updates to a place propagate regularly.
+pub const PLACE_META_CACHE_TTL_MS: i64 = 6 * 60 * 60 * 1000;
+const MAX_PLACE_META_RAM_ENTRIES: usize = 4096;
+
+fn insert_place_cache_bounded(
+    cache: &mut HashMap<String, (String, i64)>,
+    place_id: String,
+    value: String,
+    ts_ms: i64,
+) {
+    if cache.len() >= MAX_PLACE_META_RAM_ENTRIES && !cache.contains_key(&place_id) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        cache.retain(|_, (_, t)| now_ms.saturating_sub(*t) < PLACE_META_CACHE_TTL_MS);
+        if cache.len() >= MAX_PLACE_META_RAM_ENTRIES {
+            let remove_count = (cache.len() / 4).max(1);
+            let mut keys: Vec<(String, i64)> =
+                cache.iter().map(|(k, (_, t))| (k.clone(), *t)).collect();
+            keys.sort_by_key(|(_, t)| *t);
+            for (k, _) in keys.into_iter().take(remove_count) {
+                cache.remove(&k);
+            }
+        }
+    }
+    cache.insert(place_id, (value, ts_ms));
+}
 
 #[derive(Debug, Clone)]
 pub struct KickSignal {
@@ -124,8 +149,8 @@ pub struct AppState {
     pub announcements_cache: Arc<RwLock<Vec<AdminAnnouncementView>>>,
     pub recent_room_announcements: Arc<RwLock<HashMap<String, VecDeque<ChatAnnouncement>>>>,
     pub recent_global_announcements: Arc<RwLock<VecDeque<ChatAnnouncement>>>,
-    pub place_names_cache: Arc<RwLock<HashMap<String, String>>>,
-    pub place_icons_cache: Arc<RwLock<HashMap<String, String>>>,
+    pub place_names_cache: Arc<RwLock<HashMap<String, (String, i64)>>>,
+    pub place_icons_cache: Arc<RwLock<HashMap<String, (String, i64)>>>,
     pub analytics: Arc<YearlyCollector>,
 }
 
@@ -200,7 +225,9 @@ impl AppState {
     }
 
     pub async fn resolve_place_names(&self, place_ids: &[String]) -> HashMap<String, String> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut out = HashMap::new();
+        let mut stale_names: HashMap<String, String> = HashMap::new();
         let mut missing = Vec::new();
         {
             let cache = self.place_names_cache.read().await;
@@ -208,9 +235,14 @@ impl AppState {
                 if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
                     continue;
                 }
-                if let Some(name) = cache.get(pid) {
-                    out.insert(pid.clone(), name.clone());
-                } else if !missing.contains(pid) {
+                if let Some((name, ts)) = cache.get(pid) {
+                    if now_ms.saturating_sub(*ts) < PLACE_META_CACHE_TTL_MS {
+                        out.insert(pid.clone(), name.clone());
+                        continue;
+                    }
+                    stale_names.insert(pid.clone(), name.clone());
+                }
+                if !missing.contains(pid) {
                     missing.push(pid.clone());
                 }
             }
@@ -223,7 +255,7 @@ impl AppState {
         let mut still_missing = Vec::new();
         for pid in &missing {
             if let Ok(Some(row)) = sqlx::query(
-                "SELECT game_name, icon_url FROM place_meta_cache WHERE place_id = ?1 LIMIT 1",
+                "SELECT game_name, icon_url, name_updated_at, icon_updated_at, updated_at FROM place_meta_cache WHERE place_id = ?1 LIMIT 1",
             )
             .bind(pid)
             .fetch_optional(&self.pool)
@@ -231,21 +263,49 @@ impl AppState {
             {
                 let gname: Option<String> = row.try_get("game_name").ok().flatten();
                 let icon: Option<String> = row.try_get("icon_url").ok().flatten();
-                if let Some(ref ic) = icon {
-                    if !ic.trim().is_empty() {
-                        self.place_icons_cache
-                            .write()
-                            .await
-                            .insert(pid.clone(), ic.clone());
+                let fallback_ts: i64 = row.try_get::<i64, _>("updated_at").unwrap_or(0);
+                let name_ts: i64 = row
+                    .try_get::<i64, _>("name_updated_at")
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .unwrap_or(fallback_ts);
+                let icon_ts: i64 = row
+                    .try_get::<i64, _>("icon_updated_at")
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .unwrap_or(fallback_ts);
+                let name_fresh =
+                    name_ts > 0 && now_ms.saturating_sub(name_ts) < PLACE_META_CACHE_TTL_MS;
+                let icon_fresh =
+                    icon_ts > 0 && now_ms.saturating_sub(icon_ts) < PLACE_META_CACHE_TTL_MS;
+
+                if icon_fresh {
+                    if let Some(ref ic) = icon {
+                        let ic_trim = ic.trim();
+                        if ic_trim.starts_with("https://") && ic_trim.len() <= 512 {
+                            let mut icons_guard = self.place_icons_cache.write().await;
+                            insert_place_cache_bounded(
+                                &mut icons_guard,
+                                pid.clone(),
+                                ic_trim.to_string(),
+                                icon_ts,
+                            );
+                        }
                     }
                 }
                 if let Some(name) = gname.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                    self.place_names_cache
-                        .write()
-                        .await
-                        .insert(pid.clone(), name.clone());
-                    out.insert(pid.clone(), name);
-                    continue;
+                    if name_fresh {
+                        let mut names_guard = self.place_names_cache.write().await;
+                        insert_place_cache_bounded(
+                            &mut names_guard,
+                            pid.clone(),
+                            name.clone(),
+                            name_ts,
+                        );
+                        out.insert(pid.clone(), name);
+                        continue;
+                    }
+                    stale_names.entry(pid.clone()).or_insert(name);
                 }
             }
             still_missing.push(pid.clone());
@@ -260,6 +320,13 @@ impl AppState {
             .user_agent("ChatOverlay/0.1 (+https://chatoverlay.online)")
             .build()
         else {
+            for pid in &missing {
+                if !out.contains_key(pid) {
+                    if let Some(stale) = stale_names.remove(pid) {
+                        out.insert(pid.clone(), stale);
+                    }
+                }
+            }
             return out;
         };
 
@@ -271,38 +338,43 @@ impl AppState {
             .into_iter()
             .flatten()
             .collect();
-        if pairs.is_empty() {
-            return out;
-        }
 
         let mut uid_to_places: HashMap<u64, Vec<String>> = HashMap::new();
         for (pid, uid) in pairs {
             uid_to_places.entry(uid).or_default().push(pid);
         }
-        let uids_csv = uid_to_places
-            .keys()
-            .map(|u| u.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let games_url = format!("https://games.roblox.com/v1/games?universeIds={uids_csv}");
         let mut resolved_pairs: Vec<(String, String)> = Vec::new();
-        if let Ok(resp) = client.get(games_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    if let Some(arr) = val["data"].as_array() {
-                        let mut cache = self.place_names_cache.write().await;
-                        for g in arr {
-                            let Some(uid) = g["id"].as_u64() else {
-                                continue;
-                            };
-                            let Some(name) = g["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                                continue;
-                            };
-                            if let Some(pids) = uid_to_places.get(&uid) {
-                                for pid in pids {
-                                    cache.insert(pid.clone(), name.to_string());
-                                    out.insert(pid.clone(), name.to_string());
-                                    resolved_pairs.push((pid.clone(), name.to_string()));
+        if !uid_to_places.is_empty() {
+            let uids_csv = uid_to_places
+                .keys()
+                .map(|u| u.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let games_url = format!("https://games.roblox.com/v1/games?universeIds={uids_csv}");
+            if let Ok(resp) = client.get(games_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        if let Some(arr) = val["data"].as_array() {
+                            let refreshed_at = chrono::Utc::now().timestamp_millis();
+                            let mut cache = self.place_names_cache.write().await;
+                            for g in arr {
+                                let Some(uid) = g["id"].as_u64() else {
+                                    continue;
+                                };
+                                let Some(name) = g["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                                    continue;
+                                };
+                                if let Some(pids) = uid_to_places.get(&uid) {
+                                    for pid in pids {
+                                        insert_place_cache_bounded(
+                                            &mut cache,
+                                            pid.clone(),
+                                            name.to_string(),
+                                            refreshed_at,
+                                        );
+                                        out.insert(pid.clone(), name.to_string());
+                                        resolved_pairs.push((pid.clone(), name.to_string()));
+                                    }
                                 }
                             }
                         }
@@ -311,22 +383,30 @@ impl AppState {
             }
         }
         if !resolved_pairs.is_empty() {
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            let refreshed_at = chrono::Utc::now().timestamp_millis();
             for (pid, name) in resolved_pairs {
                 let _ = sqlx::query(
                     r#"
-                    INSERT INTO place_meta_cache (place_id, game_name, icon_url, updated_at)
-                    VALUES (?1, ?2, NULL, ?3)
+                    INSERT INTO place_meta_cache (place_id, game_name, icon_url, updated_at, name_updated_at, icon_updated_at)
+                    VALUES (?1, ?2, NULL, ?3, ?3, 0)
                     ON CONFLICT(place_id) DO UPDATE SET
                         game_name = COALESCE(excluded.game_name, place_meta_cache.game_name),
-                        updated_at = excluded.updated_at
+                        updated_at = excluded.updated_at,
+                        name_updated_at = excluded.name_updated_at
                     "#,
                 )
                 .bind(pid)
                 .bind(name)
-                .bind(now_ms)
+                .bind(refreshed_at)
                 .execute(&self.pool)
                 .await;
+            }
+        }
+        for pid in &missing {
+            if !out.contains_key(pid) {
+                if let Some(stale) = stale_names.remove(pid) {
+                    out.insert(pid.clone(), stale);
+                }
             }
         }
         out
@@ -338,16 +418,50 @@ impl AppState {
         if pid.is_empty() || pid.len() > 24 || !pid.chars().all(|c| c.is_ascii_digit()) {
             return RpcPlaceInfo::default();
         }
-        let mut cached_name = self.place_names_cache.read().await.get(pid).cloned();
-        let mut cached_icon = self.place_icons_cache.read().await.get(pid).cloned();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut cached_name: Option<String> = None;
+        let mut stale_name: Option<String> = None;
+        if let Some((name, ts)) = self.place_names_cache.read().await.get(pid).cloned() {
+            if now_ms.saturating_sub(ts) < PLACE_META_CACHE_TTL_MS {
+                cached_name = Some(name);
+            } else {
+                stale_name = Some(name);
+            }
+        }
+        let mut cached_icon: Option<String> = None;
+        let mut stale_icon: Option<String> = None;
+        if let Some((icon, ts)) = self.place_icons_cache.read().await.get(pid).cloned() {
+            if now_ms.saturating_sub(ts) < PLACE_META_CACHE_TTL_MS {
+                cached_icon = Some(icon);
+            } else {
+                stale_icon = Some(icon);
+            }
+        }
+
         if cached_name.is_none() || cached_icon.is_none() {
             if let Ok(Some(row)) = sqlx::query(
-                "SELECT game_name, icon_url FROM place_meta_cache WHERE place_id = ?1 LIMIT 1",
+                "SELECT game_name, icon_url, name_updated_at, icon_updated_at, updated_at FROM place_meta_cache WHERE place_id = ?1 LIMIT 1",
             )
             .bind(pid)
             .fetch_optional(&self.pool)
             .await
             {
+                let fallback_ts: i64 = row.try_get::<i64, _>("updated_at").unwrap_or(0);
+                let name_ts: i64 = row
+                    .try_get::<i64, _>("name_updated_at")
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .unwrap_or(fallback_ts);
+                let icon_ts: i64 = row
+                    .try_get::<i64, _>("icon_updated_at")
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .unwrap_or(fallback_ts);
+                let name_fresh =
+                    name_ts > 0 && now_ms.saturating_sub(name_ts) < PLACE_META_CACHE_TTL_MS;
+                let icon_fresh =
+                    icon_ts > 0 && now_ms.saturating_sub(icon_ts) < PLACE_META_CACHE_TTL_MS;
+
                 if cached_name.is_none() {
                     if let Some(name) = row
                         .try_get::<Option<String>, _>("game_name")
@@ -356,11 +470,18 @@ impl AppState {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                     {
-                        self.place_names_cache
-                            .write()
-                            .await
-                            .insert(pid.to_string(), name.clone());
-                        cached_name = Some(name);
+                        if name_fresh {
+                            let mut names_guard = self.place_names_cache.write().await;
+                            insert_place_cache_bounded(
+                                &mut names_guard,
+                                pid.to_string(),
+                                name.clone(),
+                                name_ts,
+                            );
+                            cached_name = Some(name);
+                        } else if stale_name.is_none() {
+                            stale_name = Some(name);
+                        }
                     }
                 }
                 if cached_icon.is_none() {
@@ -369,13 +490,20 @@ impl AppState {
                         .ok()
                         .flatten()
                         .map(|s| s.trim().to_string())
-                        .filter(|s| s.starts_with("https://"))
+                        .filter(|s| s.starts_with("https://") && s.len() <= 512)
                     {
-                        self.place_icons_cache
-                            .write()
-                            .await
-                            .insert(pid.to_string(), icon.clone());
-                        cached_icon = Some(icon);
+                        if icon_fresh {
+                            let mut icons_guard = self.place_icons_cache.write().await;
+                            insert_place_cache_bounded(
+                                &mut icons_guard,
+                                pid.to_string(),
+                                icon.clone(),
+                                icon_ts,
+                            );
+                            cached_icon = Some(icon);
+                        } else if stale_icon.is_none() {
+                            stale_icon = Some(icon);
+                        }
                     }
                 }
             }
@@ -396,14 +524,22 @@ impl AppState {
             .user_agent("ChatOverlay/0.1 (+https://chatoverlay.online)")
             .build()
         else {
-            return info;
+            return RpcPlaceInfo {
+                game_name: info.game_name.or(stale_name),
+                icon_url: info.icon_url.or(stale_icon),
+            };
         };
 
         let Some((_, uid)) = fetch_place_universe_id(&client, pid).await else {
-            return info;
+            return RpcPlaceInfo {
+                game_name: info.game_name.or(stale_name),
+                icon_url: info.icon_url.or(stale_icon),
+            };
         };
 
-        let mut updated_db = false;
+        let mut fetched_name: Option<String> = None;
+        let mut fetched_icon: Option<String> = None;
+        let refreshed_at = chrono::Utc::now().timestamp_millis();
         if info.game_name.is_none() {
             let games_url = format!("https://games.roblox.com/v1/games?universeIds={uid}");
             if let Ok(resp) = client.get(games_url).send().await {
@@ -414,12 +550,15 @@ impl AppState {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            self.place_names_cache
-                                .write()
-                                .await
-                                .insert(pid.to_string(), name.to_string());
+                            let mut names_guard = self.place_names_cache.write().await;
+                            insert_place_cache_bounded(
+                                &mut names_guard,
+                                pid.to_string(),
+                                name.to_string(),
+                                refreshed_at,
+                            );
                             info.game_name = Some(name.to_string());
-                            updated_db = true;
+                            fetched_name = Some(name.to_string());
                         }
                     }
                 }
@@ -438,39 +577,58 @@ impl AppState {
                             .map(str::trim)
                             .filter(|u| u.starts_with("https://") && u.len() <= 512)
                         {
-                            self.place_icons_cache
-                                .write()
-                                .await
-                                .insert(pid.to_string(), img.to_string());
+                            let mut icons_guard = self.place_icons_cache.write().await;
+                            insert_place_cache_bounded(
+                                &mut icons_guard,
+                                pid.to_string(),
+                                img.to_string(),
+                                refreshed_at,
+                            );
                             info.icon_url = Some(img.to_string());
-                            updated_db = true;
+                            fetched_icon = Some(img.to_string());
                         }
                     }
                 }
             }
         }
 
-        if updated_db {
-            let now_ms = chrono::Utc::now().timestamp_millis();
+        if fetched_name.is_some() || fetched_icon.is_some() {
+            let new_name_ts = if fetched_name.is_some() {
+                refreshed_at
+            } else {
+                0
+            };
+            let new_icon_ts = if fetched_icon.is_some() {
+                refreshed_at
+            } else {
+                0
+            };
             let _ = sqlx::query(
                 r#"
-                INSERT INTO place_meta_cache (place_id, game_name, icon_url, updated_at)
-                VALUES (?1, ?2, ?3, ?4)
+                INSERT INTO place_meta_cache (place_id, game_name, icon_url, updated_at, name_updated_at, icon_updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                 ON CONFLICT(place_id) DO UPDATE SET
                     game_name = COALESCE(excluded.game_name, place_meta_cache.game_name),
                     icon_url = COALESCE(excluded.icon_url, place_meta_cache.icon_url),
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    name_updated_at = CASE WHEN excluded.name_updated_at > 0 THEN excluded.name_updated_at ELSE place_meta_cache.name_updated_at END,
+                    icon_updated_at = CASE WHEN excluded.icon_updated_at > 0 THEN excluded.icon_updated_at ELSE place_meta_cache.icon_updated_at END
                 "#,
             )
             .bind(pid)
-            .bind(info.game_name.as_deref())
-            .bind(info.icon_url.as_deref())
-            .bind(now_ms)
+            .bind(fetched_name.as_deref())
+            .bind(fetched_icon.as_deref())
+            .bind(refreshed_at)
+            .bind(new_name_ts)
+            .bind(new_icon_ts)
             .execute(&self.pool)
             .await;
         }
 
-        info
+        RpcPlaceInfo {
+            game_name: info.game_name.or(stale_name),
+            icon_url: info.icon_url.or(stale_icon),
+        }
     }
 
     pub async fn refresh_announcements_cache(&self) {

@@ -47,8 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadIconW, LoadImageW,
     MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GUITHREADINFO, GWL_EXSTYLE, GWLP_WNDPROC,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
+    KillTimer, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GUITHREADINFO, GWL_EXSTYLE, GWLP_WNDPROC,
     HICON, HWND_TOPMOST, ICONINFO, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR,
     MB_OK, MF_SEPARATOR, MF_STRING, MNC_CLOSE, MSG, SC_KEYMENU, SM_CXSCREEN, SM_CXSMICON,
     SM_CYSCREEN, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
     WM_MENUCHAR, WM_NULL, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR,
-    WM_THEMECHANGED, WNDCLASSW, WNDPROC, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WNDPROC, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
@@ -215,7 +215,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
         pub fn sync_watch_settings(&self, target_exe: &str, only_when_game_active: bool) {
             self.only_when_active_shared
                 .store(only_when_game_active, Ordering::Relaxed);
+            ACTIVE_TRAY_ONLY_WHEN_ACTIVE.store(only_when_game_active, Ordering::Relaxed);
             if let Ok(mut guard) = self.target_exe_shared.lock() {
+                if *guard != target_exe {
+                    *guard = target_exe.to_string();
+                }
+            }
+            if let Ok(mut guard) = ACTIVE_TRAY_TARGET_EXE
+                .get_or_init(|| Mutex::new(String::new()))
+                .lock()
+            {
                 if *guard != target_exe {
                     *guard = target_exe.to_string();
                 }
@@ -276,19 +285,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
             }
         }
 
+        fn desktop_fallback_target_state() -> TargetWindowState {
+            let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+            let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+            TargetWindowState {
+                running_and_visible: false,
+                foreground: false,
+                left: 0,
+                top: 0,
+                width: if sw >= 200 { sw } else { 2560 },
+                height: if sh >= 200 { sh } else { 1440 },
+            }
+        }
+
         pub fn query_target_window(&mut self, target_exe: &str) -> TargetWindowState {
             self.ensure_initialized();
             if target_exe.trim().is_empty() {
-                let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-                let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-                return TargetWindowState {
-                    running_and_visible: true,
-                    foreground: true,
-                    left: 0,
-                    top: 0,
-                    width: if sw >= 200 { sw } else { 2560 },
-                    height: if sh >= 200 { sh } else { 1440 },
-                };
+                let mut st = Self::desktop_fallback_target_state();
+                st.running_and_visible = true;
+                st.foreground = true;
+                return st;
             }
 
             let cached = self.game_hwnd.and_then(|hwnd| {
@@ -319,13 +335,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
                     self.last_target_found = Some(false);
                 }
                 self.game_hwnd = None;
-                return TargetWindowState::default();
+                return Self::desktop_fallback_target_state();
             };
 
             let w = rect.right - rect.left;
             let h = rect.bottom - rect.top;
             if w < 200 || h < 200 || rect.left <= -30000 {
-                return TargetWindowState::default();
+                return Self::desktop_fallback_target_state();
             }
 
             if self.last_target_found != Some(true) || self.game_hwnd != Some(game_hwnd) {
@@ -590,7 +606,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
             }
 
             if visible {
-                if let Some((x, y)) = anchor_xy {
+                let effective_anchor = anchor_xy.or_else(|| {
+                    if self.last_pos == Some((-32000, -32000)) {
+                        Some((8, 8))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((x, y)) = effective_anchor {
                     if self.last_pos != Some((x, y)) {
                         unsafe {
                             let _ = SetWindowPos(
@@ -891,6 +914,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
         let mut last_hotkey_down = false;
         let mut last_fg_match: Option<bool> = None;
         let mut last_game_rect: Option<(i32, i32, i32, i32)> = None;
+        let mut game_absent_since: Option<Instant> = None;
+        let mut last_absent_proc_check = Instant::now() - Duration::from_secs(5);
+        let mut last_idle_wake_ping = Instant::now() - Duration::from_secs(10);
 
         loop {
             std::thread::sleep(Duration::from_millis(33));
@@ -1007,6 +1033,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
                 if is_vis {
                     should_wake = true;
                 }
+            }
+
+            if only_active && !exe.trim().is_empty() {
+                if game_match.is_some() {
+                    game_absent_since = None;
+                } else if last_absent_proc_check.elapsed() >= Duration::from_secs(2) {
+                    last_absent_proc_check = Instant::now();
+                    if is_game_process_running_standalone(exe.trim()) {
+                        game_absent_since = None;
+                    } else {
+                        let since = game_absent_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_secs(120)
+                            && last_idle_wake_ping.elapsed() >= Duration::from_secs(5)
+                        {
+                            last_idle_wake_ping = Instant::now();
+                            should_wake = true;
+                        }
+                    }
+                }
+            } else {
+                game_absent_since = None;
             }
 
             if is_vis {
@@ -1277,16 +1324,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     }
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
+const WM_EXTERNAL_WAKE: u32 = WM_APP + 2;
 const CMD_TOGGLE_CHAT: usize = 1001;
 const CMD_SETTINGS: usize = 1002;
 const CMD_OPEN_LOG: usize = 1003;
 const CMD_QUIT: usize = 1004;
+const CMD_ENTER_IDLE: usize = 1005;
+
+const CMD_IDLE_WAKE: usize = 2001;
+const CMD_IDLE_SETTINGS: usize = 2002;
+const CMD_IDLE_LOG: usize = 2003;
+const CMD_IDLE_QUIT: usize = 2004;
+const IDLE_POLL_TIMER_ID: usize = 1;
 
 static mut TRAY_TX: Option<mpsc::Sender<TrayAction>> = None;
 static mut TRAY_CTX: Option<egui::Context> = None;
 static mut OWN_OVERLAY_HWND: Option<Arc<AtomicIsize>> = None;
 static mut CURRENT_TRAY_HICON: isize = 0;
 static mut WM_TASKBAR_CREATED: u32 = 0;
+static ACTIVE_TRAY_ONLY_WHEN_ACTIVE: AtomicBool = AtomicBool::new(true);
+static ACTIVE_TRAY_TARGET_EXE: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
 
 pub struct TrayHandle {
     rx: mpsc::Receiver<TrayAction>,
@@ -1319,6 +1376,12 @@ impl TrayHandle {
         if raw != 0 {
             unsafe {
                 let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            for _ in 0..25 {
+                if self.tray_hwnd_raw.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
     }
@@ -1373,11 +1436,25 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     };
     let t_toggle = to_wide_null(crate::i18n::t("Открыть / скрыть чат", "Open / Hide Chat"));
     let t_settings = to_wide_null(crate::i18n::t("Настройки", "Settings"));
+    let t_sleep = to_wide_null(crate::i18n::t(
+        "Перевести в спящий режим",
+        "Enter sleep mode",
+    ));
     let t_log = to_wide_null(crate::i18n::t("Открыть ChatOverlay.log", "Open ChatOverlay.log"));
     let t_quit = to_wide_null(crate::i18n::t("Выход (закрыть ChatOverlay)", "Exit ChatOverlay"));
 
     let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_CHAT, PCWSTR(t_toggle.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, PCWSTR(t_settings.as_ptr()));
+    let allow_manual_sleep = ACTIVE_TRAY_ONLY_WHEN_ACTIVE.load(Ordering::Relaxed) && {
+        let exe = ACTIVE_TRAY_TARGET_EXE
+            .get()
+            .and_then(|m| m.lock().ok().map(|g| g.clone()))
+            .unwrap_or_default();
+        !exe.trim().is_empty() && !is_game_process_running_standalone(&exe)
+    };
+    if allow_manual_sleep {
+        let _ = AppendMenuW(menu, MF_STRING, CMD_ENTER_IDLE, PCWSTR(t_sleep.as_ptr()));
+    }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_LOG, PCWSTR(t_log.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1402,6 +1479,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     match cmd.0 as usize {
         CMD_TOGGLE_CHAT => emit_action(TrayAction::ToggleChat),
         CMD_SETTINGS => emit_action(TrayAction::OpenSettings),
+        CMD_ENTER_IDLE => emit_action(TrayAction::EnterIdle),
         CMD_OPEN_LOG => {
             let path = export_log_for_viewing();
             tracing::info!(path = %path.display(), "Opening exported log from tray");
@@ -1480,6 +1558,14 @@ unsafe extern "system" fn tray_wnd_proc(
     let taskbar_msg = WM_TASKBAR_CREATED;
     if taskbar_msg != 0 && msg == taskbar_msg {
         refresh_tray_icon(hwnd, true);
+        return LRESULT(0);
+    }
+    if msg == WM_EXTERNAL_WAKE {
+        if wparam.0 == 1 {
+            emit_action(TrayAction::OpenSettings);
+        } else {
+            emit_action(TrayAction::ShowOverlay);
+        }
         return LRESULT(0);
     }
     if msg == WM_TRAY_ICON {
@@ -1566,6 +1652,7 @@ unsafe fn run_tray_loop(hwnd_slot: Arc<AtomicIsize>) {
     }
 
     remove_tray_icon(hwnd);
+    hwnd_slot.store(0, Ordering::SeqCst);
     let prev = CURRENT_TRAY_HICON;
     CURRENT_TRAY_HICON = 0;
     if prev != 0 {
@@ -1597,21 +1684,42 @@ unsafe fn taskbar_small_icon_size() -> (i32, i32) {
     )
 }
 
-unsafe fn create_tray_icon() -> Option<HICON> {
+/// Converts RGBA bytes into a dimmed monochrome grayscale icon for sleep/idle tray state.
+pub fn desaturate_rgba_for_idle(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let a = px[3] as f32;
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        let gray = (luma * 0.72).clamp(0.0, 255.0).round() as u8;
+        let alpha = (a * 0.88).clamp(0.0, 255.0).round() as u8;
+        out.push(gray);
+        out.push(gray);
+        out.push(gray);
+        out.push(alpha);
+    }
+    out
+}
+
+unsafe fn create_tray_icon_variant(idle_muted: bool) -> Option<HICON> {
     let (cx, cy) = taskbar_small_icon_size();
     let target = cx.max(cy);
 
-    if let Ok(hinst) = GetModuleHandleW(None) {
-        if let Ok(handle) = LoadImageW(
-            Some(hinst.into()),
-            PCWSTR(1usize as *const u16),
-            IMAGE_ICON,
-            cx,
-            cy,
-            LR_DEFAULTCOLOR,
-        ) {
-            if !handle.0.is_null() {
-                return Some(HICON(handle.0));
+    if !idle_muted {
+        if let Ok(hinst) = GetModuleHandleW(None) {
+            if let Ok(handle) = LoadImageW(
+                Some(hinst.into()),
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            ) {
+                if !handle.0.is_null() {
+                    return Some(HICON(handle.0));
+                }
             }
         }
     }
@@ -1636,6 +1744,12 @@ unsafe fn create_tray_icon() -> Option<HICON> {
     if w <= 0 || h <= 0 || icon_data.rgba.len() != (w * h * 4) as usize {
         return None;
     }
+
+    let rgba_buf = if idle_muted {
+        desaturate_rgba_for_idle(&icon_data.rgba)
+    } else {
+        icon_data.rgba
+    };
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -1662,10 +1776,10 @@ unsafe fn create_tray_icon() -> Option<HICON> {
     let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, px_count * 4);
     for i in 0..px_count {
         let s = i * 4;
-        dst[s] = icon_data.rgba[s + 2];
-        dst[s + 1] = icon_data.rgba[s + 1];
-        dst[s + 2] = icon_data.rgba[s];
-        dst[s + 3] = icon_data.rgba[s + 3];
+        dst[s] = rgba_buf[s + 2];
+        dst[s + 1] = rgba_buf[s + 1];
+        dst[s + 2] = rgba_buf[s];
+        dst[s + 3] = rgba_buf[s + 3];
     }
 
     let hbm_mask: HBITMAP = CreateBitmap(w, h, 1, 1, None);
@@ -1685,6 +1799,320 @@ unsafe fn create_tray_icon() -> Option<HICON> {
     let _ = DeleteObject(hbm_color.into());
     let _ = DeleteObject(hbm_mask.into());
     created
+}
+
+unsafe fn create_tray_icon() -> Option<HICON> {
+    create_tray_icon_variant(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleExitReason {
+    WakeOverlay,
+    OpenSettings,
+    Quit,
+}
+
+static mut IDLE_TARGET_EXE: String = String::new();
+static mut IDLE_EXIT_REASON: IdleExitReason = IdleExitReason::Quit;
+static mut IDLE_TRAY_HICON: isize = 0;
+
+unsafe fn build_idle_tray_nid(hwnd: HWND, hicon: Option<HICON>) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: if hicon.is_some() {
+            NIF_MESSAGE | NIF_ICON | NIF_TIP
+        } else {
+            NIF_MESSAGE | NIF_TIP
+        },
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: hicon.unwrap_or_default(),
+        ..Default::default()
+    };
+    let tip_text = format!(
+        "ChatOverlay v{} — {}",
+        env!("CARGO_PKG_VERSION"),
+        crate::i18n::t(
+            "спящий режим (ожидание игры)",
+            "sleep mode (waiting for game)"
+        )
+    );
+    let tip: Vec<u16> = tip_text.encode_utf16().collect();
+    let copy_len = tip.len().min(nid.szTip.len() - 1);
+    nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+    nid
+}
+
+unsafe fn refresh_idle_tray_icon(hwnd: HWND, re_add: bool) {
+    let new_hicon = create_tray_icon_variant(true).or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
+    let nid = build_idle_tray_nid(hwnd, new_hicon);
+    let ok = if re_add {
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+    } else {
+        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+    };
+    if ok {
+        let prev = IDLE_TRAY_HICON;
+        IDLE_TRAY_HICON = new_hicon.map(|h| h.0 as isize).unwrap_or(0);
+        if prev != 0 {
+            let _ = DestroyIcon(HICON(prev as *mut _));
+        }
+    } else if let Some(ic) = new_hicon {
+        let _ = DestroyIcon(ic);
+    }
+}
+
+unsafe fn show_idle_tray_menu(hwnd: HWND) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let t_wake = to_wide_null(crate::i18n::t(
+        "Вывести из спящего режима",
+        "Wake from sleep",
+    ));
+    let t_settings = to_wide_null(crate::i18n::t("Настройки", "Settings"));
+    let t_log = to_wide_null(crate::i18n::t("Открыть ChatOverlay.log", "Open ChatOverlay.log"));
+    let t_quit = to_wide_null(crate::i18n::t("Выход (закрыть ChatOverlay)", "Exit ChatOverlay"));
+
+    let _ = AppendMenuW(menu, MF_STRING, CMD_IDLE_WAKE, PCWSTR(t_wake.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_IDLE_SETTINGS, PCWSTR(t_settings.as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, CMD_IDLE_LOG, PCWSTR(t_log.as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, CMD_IDLE_QUIT, PCWSTR(t_quit.as_ptr()));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        Some(0),
+        hwnd,
+        None,
+    );
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(menu);
+
+    match cmd.0 as usize {
+        CMD_IDLE_WAKE => {
+            IDLE_EXIT_REASON = IdleExitReason::WakeOverlay;
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        CMD_IDLE_SETTINGS => {
+            IDLE_EXIT_REASON = IdleExitReason::OpenSettings;
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        CMD_IDLE_LOG => {
+            let path = export_log_for_viewing();
+            let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+        }
+        CMD_IDLE_QUIT => {
+            IDLE_EXIT_REASON = IdleExitReason::Quit;
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn idle_tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let taskbar_msg = WM_TASKBAR_CREATED;
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        refresh_idle_tray_icon(hwnd, true);
+        return LRESULT(0);
+    }
+    if msg == WM_EXTERNAL_WAKE {
+        IDLE_EXIT_REASON = if wparam.0 == 1 {
+            IdleExitReason::OpenSettings
+        } else {
+            IdleExitReason::WakeOverlay
+        };
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == IDLE_POLL_TIMER_ID {
+        let exe = (&raw const IDLE_TARGET_EXE).as_ref().map(|s| s.as_str()).unwrap_or("");
+        if !exe.trim().is_empty() && is_game_process_running_standalone(exe) {
+            tracing::info!(target = %exe, "Target game detected in idle mode; waking overlay");
+            IDLE_EXIT_REASON = IdleExitReason::WakeOverlay;
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_TRAY_ICON {
+        let ev = (lparam.0 as u32) & 0xFFFF;
+        if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP || ev == WM_CONTEXTMENU {
+            show_idle_tray_menu(hwnd);
+            return LRESULT(0);
+        } else if ev == WM_LBUTTONDBLCLK {
+            IDLE_EXIT_REASON = IdleExitReason::WakeOverlay;
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            return LRESULT(0);
+        }
+    } else if msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE {
+        refresh_idle_tray_icon(hwnd, false);
+        return LRESULT(0);
+    } else if msg == WM_CLOSE {
+        let _ = KillTimer(Some(hwnd), IDLE_POLL_TIMER_ID);
+        remove_tray_icon(hwnd);
+        let _ = DestroyWindow(hwnd);
+        return LRESULT(0);
+    } else if msg == WM_DESTROY {
+        PostQuitMessage(0);
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn is_game_process_running_standalone(target_exe: &str) -> bool {
+    let exe = target_exe.trim();
+    if exe.is_empty() {
+        return false;
+    }
+    if !collect_pids_by_name(exe).is_empty() {
+        return true;
+    }
+    if exe.to_ascii_lowercase().contains("roblox") {
+        let empty = HashSet::new();
+        let mut ctx = TargetSearchCtx {
+            pids: &empty,
+            best_area: 0,
+            found: None,
+        };
+        let ptr = &mut ctx as *mut TargetSearchCtx<'_> as isize;
+        unsafe {
+            let _ = EnumWindows(Some(enum_title_fallback_proc), LPARAM(ptr));
+        }
+        return ctx.found.is_some();
+    }
+    false
+}
+
+pub fn notify_existing_instance_if_running(open_settings: bool, wake_idle: bool) -> bool {
+    let wp = WPARAM(usize::from(open_settings));
+    unsafe {
+        let active_cls = to_wide_null("ChatOverlayTrayClass");
+        let active_title = to_wide_null("ChatOverlayTray");
+        if let Ok(hwnd) = FindWindowW(PCWSTR(active_cls.as_ptr()), PCWSTR(active_title.as_ptr())) {
+            if !hwnd.0.is_null() {
+                if wake_idle {
+                    let _ = PostMessageW(Some(hwnd), WM_EXTERNAL_WAKE, wp, LPARAM(0));
+                }
+                return true;
+            }
+        }
+        let idle_cls = to_wide_null("ChatOverlayIdleTrayClass");
+        let idle_title = to_wide_null("ChatOverlayIdleTray");
+        if let Ok(hwnd) = FindWindowW(PCWSTR(idle_cls.as_ptr()), PCWSTR(idle_title.as_ptr())) {
+            if !hwnd.0.is_null() {
+                if wake_idle {
+                    let _ = PostMessageW(Some(hwnd), WM_EXTERNAL_WAKE, wp, LPARAM(0));
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn spawn_idle_handoff() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .args(["--idle", "--handoff"])
+            .spawn();
+    }
+}
+
+pub fn run_idle_tray_until_wake(target_exe: &str) {
+    unsafe {
+        IDLE_TARGET_EXE = target_exe.to_string();
+        IDLE_EXIT_REASON = IdleExitReason::Quit;
+
+        let taskbar_created = to_wide_null("TaskbarCreated");
+        WM_TASKBAR_CREATED = RegisterWindowMessageW(PCWSTR(taskbar_created.as_ptr()));
+
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = to_wide_null("ChatOverlayIdleTrayClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(idle_tray_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let title = to_wide_null("ChatOverlayIdleTray");
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WINDOW_STYLE(0),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        ) else {
+            tracing::error!("Failed to create idle tray helper window");
+            return;
+        };
+
+        let hicon =
+            create_tray_icon_variant(true).or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
+        IDLE_TRAY_HICON = hicon.map(|h| h.0 as isize).unwrap_or(0);
+        let nid = build_idle_tray_nid(hwnd, hicon);
+        for _ in 0..5 {
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+
+        SetTimer(Some(hwnd), IDLE_POLL_TIMER_ID, 1500, None);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        remove_tray_icon(hwnd);
+        let prev = IDLE_TRAY_HICON;
+        IDLE_TRAY_HICON = 0;
+        if prev != 0 {
+            let _ = DestroyIcon(HICON(prev as *mut _));
+        }
+
+        let exit_reason = IDLE_EXIT_REASON;
+        match exit_reason {
+            IdleExitReason::WakeOverlay => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .args(["--overlay", "--handoff"])
+                        .spawn();
+                }
+            }
+            IdleExitReason::OpenSettings => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .args(["--overlay", "--open-settings", "--handoff"])
+                        .spawn();
+                }
+            }
+            IdleExitReason::Quit => {}
+        }
+    }
 }
 
 pub fn read_machine_identifiers() -> (Option<String>, Option<String>) {
@@ -1742,6 +2170,38 @@ pub fn detect_system_lang() -> Lang {
     }
 }
 
+pub fn ensure_autostart_cmd_up_to_date() {
+    use windows::core::w;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let expected = format!("\"{}\" --autostart", exe.display());
+    let mut buf = [0u16; 1024];
+    let mut size_bytes = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            w!("ChatOverlay"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut size_bytes),
+        )
+    };
+    let current = if status.is_ok() && size_bytes >= 2 {
+        let len = (size_bytes as usize / 2).saturating_sub(1);
+        Some(String::from_utf16_lossy(&buf[..len]))
+    } else {
+        None
+    };
+    if current.as_deref() != Some(expected.as_str()) {
+        tracing::info!(prev = ?current, "Migrating Windows autostart command to --autostart");
+        let _ = set_autostart(true);
+    }
+}
+
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
         .encode_utf16()
@@ -1763,7 +2223,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 
         let res = if enabled {
             let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-            let cmd = format!("\"{}\"", exe.display());
+            let cmd = format!("\"{}\" --autostart", exe.display());
             let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_slice = std::slice::from_raw_parts(
                 wide.as_ptr() as *const u8,
@@ -1978,4 +2438,31 @@ pub fn uses_manual_browser_update() -> bool {
 
 pub fn platform_notice() -> Option<&'static str> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desaturate_rgba_for_idle_produces_dimmed_monochrome_pixels() {
+        let src = [
+            255, 40, 80, 255, // vibrant red-pink
+            0, 180, 255, 128, // semi-transparent cyan
+            0, 0, 0, 0,       // fully transparent
+        ];
+        let dst = desaturate_rgba_for_idle(&src);
+        assert_eq!(dst.len(), src.len());
+        // RGB channels become monochrome (R == G == B) and dimmed
+        assert_eq!(dst[0], dst[1]);
+        assert_eq!(dst[1], dst[2]);
+        assert!(dst[0] > 0 && dst[0] < 200);
+        assert!(dst[3] < 255 && dst[3] > 200);
+
+        assert_eq!(dst[4], dst[5]);
+        assert_eq!(dst[5], dst[6]);
+        assert!(dst[7] < 128 && dst[7] > 100);
+
+        assert_eq!(&dst[8..12], &[0, 0, 0, 0]);
+    }
 }

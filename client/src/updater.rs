@@ -423,6 +423,7 @@ pub fn apply_windows_self_update_and_relaunch(new_bytes: &[u8]) -> Result<(), St
     let target_exe = apply_windows_self_update_at(&current_exe, new_bytes)?;
 
     std::process::Command::new(&target_exe)
+        .arg("--handoff")
         .spawn()
         .map_err(|e| format!("Обновление установлено, но перезапуск не удался: {e}"))?;
     Ok(())

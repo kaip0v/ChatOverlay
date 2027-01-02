@@ -1134,6 +1134,16 @@ input[type="color"] {
   color: var(--ink-legal);
 }
 
+.recap-breakdown-note {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--ink-muted);
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(23, 22, 27, 0.56);
+  border: 1px solid var(--border-chat);
+}
+
 /* ================= ADMIN MOBILE ADAPTATION ================= */
 @media (max-width: 760px) {
   .admin-main {

@@ -5,9 +5,10 @@ pub mod web_routes;
 use crate::error::AppError;
 use crate::state::AppState;
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::extract::{Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, USER_AGENT};
 use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -25,7 +26,14 @@ pub fn api_router() -> Router<AppState> {
         .route("/apple-touch-icon.png", get(admin_routes::apple_touch_icon))
         .route("/roblox-icon.png", get(admin_routes::roblox_rpc_icon))
         .route("/badges/tolyan.png", get(admin_routes::badge_tolyan_png))
+        .route("/og/home.png", get(admin_routes::og_home_png))
+        .route("/og/privacy.png", get(admin_routes::og_privacy_png))
+        .route("/og/sessions.png", get(admin_routes::og_sessions_png))
+        .route("/og/cabinet.png", get(admin_routes::og_cabinet_png))
         .route("/scene-voxel.svg", get(admin_routes::scene_voxel_svg))
+        .route("/preview-game-2k.webp", get(admin_routes::preview_game_webp))
+        .route("/fonts/montserrat-medium.ttf", get(admin_routes::montserrat_medium_ttf))
+        .route("/fonts/montserrat-semibold.ttf", get(admin_routes::montserrat_semibold_ttf))
         .route("/", get(admin_routes::home_page))
         .route("/web-common.css", get(admin_routes::web_common_css))
         .route("/web-common.js", get(admin_routes::web_common_js))
@@ -198,6 +206,37 @@ pub fn api_router() -> Router<AppState> {
             post(admin_routes::create_roblox_account_handler),
         )
         .fallback(web_routes::not_found_fallback)
+        .layer(middleware::from_fn(log_preview_crawlers))
+}
+
+async fn log_preview_crawlers(req: Request, next: Next) -> Response {
+    let ua = req
+        .headers()
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let ua_lower = ua.to_ascii_lowercase();
+    let is_crawler = ua_lower.contains("telegram")
+        || ua_lower.contains("discord")
+        || ua_lower.contains("twitterbot")
+        || ua_lower.contains("whatsapp")
+        || ua_lower.contains("vkshare")
+        || ua_lower.contains("slackbot")
+        || ua_lower.contains("facebookexternalhit");
+    let method = req.method().clone();
+    let uri = req.uri().path().to_string();
+    let resp = next.run(req).await;
+    if is_crawler {
+        tracing::info!(
+            method = %method,
+            path = %uri,
+            status = %resp.status().as_u16(),
+            ua = %ua,
+            "Preview crawler request"
+        );
+    }
+    resp
 }
 
 async fn health_check(State(state): State<AppState>) -> Result<Json<Value>, AppError> {

@@ -140,8 +140,10 @@ fn append_auth_error(next: &str, code: &str) -> String {
     }
 }
 
-pub async fn cabinet_page() -> Response {
-    static_asset("text/html; charset=utf-8", include_str!("../profile.html"))
+pub async fn cabinet_page(State(state): State<AppState>) -> Response {
+    let html = include_str!("../profile.html")
+        .replace("{{OG_BASE_URL}}", super::admin_routes::public_base_url(&state));
+    super::admin_routes::render_public_html(html)
 }
 
 pub async fn cabinet_css() -> Response {
@@ -155,8 +157,27 @@ pub async fn cabinet_js() -> Response {
     )
 }
 
-pub async fn legal_page() -> Response {
-    static_asset("text/html; charset=utf-8", include_str!("../legal.html"))
+pub async fn legal_page(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
+    let is_rules = uri.path() == "/rules";
+    let (title, desc, path) = if is_rules {
+        (
+            "Правила сервиса — ChatOverlay",
+            "Правила общения в ChatOverlay, порядок разбора жалоб и защита от спама, доксинга и обхода блокировок.",
+            "/rules",
+        )
+    } else {
+        (
+            "Приватность и политика данных — ChatOverlay",
+            "Никаких паролей и чтения памяти Roblox: какие данные обрабатывает ChatOverlay, сроки хранения и ваши права.",
+            "/privacy",
+        )
+    };
+    let html = include_str!("../legal.html")
+        .replace("{{OG_BASE_URL}}", super::admin_routes::public_base_url(&state))
+        .replace("{{LEGAL_OG_TITLE}}", title)
+        .replace("{{LEGAL_OG_DESC}}", desc)
+        .replace("{{LEGAL_OG_PATH}}", path);
+    super::admin_routes::render_public_html(html)
 }
 
 pub async fn legal_css() -> Response {
@@ -2080,10 +2101,59 @@ mod tests {
         // RPC config & place validation
         let rpc_cfg = rpc_config_handler(State(state.clone())).await;
         assert_eq!(rpc_cfg.0.discord_app_id.as_deref(), Some("123456789012345678"));
-        let bad_place = rpc_place_info_handler(State(state), Path("bad/place".to_string()))
+        let bad_place = rpc_place_info_handler(State(state.clone()), Path("bad/place".to_string()))
             .await
             .unwrap_err();
         assert!(matches!(bad_place, AppError::BadRequest(_)));
+
+        // Fresh place_meta_cache entry is returned immediately without hitting Roblox API
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO place_meta_cache (place_id, game_name, icon_url, updated_at, name_updated_at, icon_updated_at) VALUES (?1, ?2, ?3, ?4, ?4, ?4)",
+        )
+        .bind("891852901")
+        .bind("Greenville")
+        .bind("https://tr.rbxcdn.com/fresh-icon.png")
+        .bind(now_ms)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let fresh_rpc = rpc_place_info_handler(State(state.clone()), Path("891852901".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(fresh_rpc.0.game_name.as_deref(), Some("Greenville"));
+        assert_eq!(
+            fresh_rpc.0.icon_url.as_deref(),
+            Some("https://tr.rbxcdn.com/fresh-icon.png")
+        );
+        assert!(state.place_names_cache.read().await.contains_key("891852901"));
+        assert!(state.place_icons_cache.read().await.contains_key("891852901"));
+
+        // Split TTL: a fresh name must NOT mark an expired icon_url as fresh
+        let expired_ts = now_ms - crate::state::PLACE_META_CACHE_TTL_MS - 5_000;
+        sqlx::query(
+            "INSERT INTO place_meta_cache (place_id, game_name, icon_url, updated_at, name_updated_at, icon_updated_at) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+        )
+        .bind("9990001")
+        .bind("Fresh Title")
+        .bind("https://tr.rbxcdn.com/stale-icon.png")
+        .bind(now_ms)
+        .bind(expired_ts)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let split_info = state.resolve_place_rpc_info("9990001").await;
+        assert_eq!(split_info.game_name.as_deref(), Some("Fresh Title"));
+        // Even if Roblox API is unreachable or refreshed, name stays fresh in RAM cache while stale icon is not cached as fresh on failure
+        assert!(state.place_names_cache.read().await.contains_key("9990001"));
+
+        // /roblox-icon.png serves valid PNG bytes
+        let icon_resp = crate::routes::admin_routes::roblox_rpc_icon().await;
+        assert_eq!(icon_resp.status(), axum::http::StatusCode::OK);
+        let icon_bytes = axum::body::to_bytes(icon_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(icon_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
     #[test]

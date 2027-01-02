@@ -98,12 +98,12 @@
     'home.modal_title': 'Download ChatOverlay',
     'home.modal_sub': 'Choose your operating system or grab the ready-to-run build',
     'home.your_os': 'Your OS',
-    'home.win_spec': 'Windows 10 / 11 (x64) · Portable, no installer',
+    'home.win_spec': 'Windows 10 / 11 · Portable, no installer',
     'home.dl_win_btn': 'Download ChatOverlay.exe',
     'home.dl_mirror': 'GitHub Mirror',
     'home.win_guide_title': 'Launch tip',
     'home.win_guide_html': 'If <strong>Windows SmartScreen</strong> shows a warning on first launch — click <strong>“More info” → “Run anyway”</strong>. To display over Roblox, use Windowed or Borderless Fullscreen mode.',
-    'home.mac_spec': 'macOS 12+ · Universal (Apple Silicon M1–M4 & Intel)',
+    'home.mac_spec': 'macOS · Ready-to-run app',
     'home.dl_mac_btn': 'Download ChatOverlay (.dmg)',
     'home.dl_mac_tgz': '.app.tar.gz archive',
     'home.mac_guide_title': 'How to run on macOS (3 steps)',
@@ -185,6 +185,9 @@
     'sessions.gate_title': 'Sign in to Sessions & Web Chat',
     'sessions.gate_desc': 'Viewing active servers and sending messages is available after signing in with Google.',
     'sessions.google_btn': 'Sign in with Google',
+    'sessions.rules_tip_html': 'No passwords are stored. By signing in, you accept the <a href="/rules" class="inline-link" target="_blank" rel="noopener noreferrer">Service Rules</a>.',
+    'auth.consent_html': 'I consent to processing my Google data (ID, e-mail, name) under the <a href="/privacy" class="inline-link" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.',
+    'auth.consent_err': 'Please check the consent box above to continue.',
     'sessions.title': 'Sessions',
     'sessions.filter_ph': 'Filter by ID or nick…',
     'sessions.refresh': 'Refresh',
@@ -201,7 +204,7 @@
     'cab.gate_title': 'Sign in to Cabinet',
     'cab.gate_sub': 'Link one or more Roblox profiles to chat with players directly from the website.',
     'cab.google_btn': 'Sign in with Google',
-    'cab.google_tip_html': 'Website login works strictly via <strong>Google</strong> — keeping your cabinet secure with no stored passwords and easy recovery from any device.',
+    'cab.google_tip_html': 'No passwords are stored — login is secured via <strong>Google</strong>. By signing in, you also accept the <a href="/rules" class="inline-link" target="_blank" rel="noopener noreferrer">Service Rules</a>.',
     'cab.title': 'Cabinet',
     'cab.sub_html': 'You can link multiple Roblox profiles and switch between them freely on the <a href="/sessions" class="inline-link">Sessions & Chat</a> tab.',
     'cab.open_chat': 'Open web chat',
@@ -1046,6 +1049,40 @@
     window.addEventListener('resize', hideFloatingTip);
   }
 
+  function bindAuthConsentGate(buttonId, checkId, labelId, errId) {
+    const btn = el(buttonId);
+    const chk = el(checkId);
+    const lbl = el(labelId);
+    const err = el(errId);
+    if (!btn || !chk) return () => {};
+
+    const sync = () => {
+      const allowed = Boolean(chk.checked);
+      btn.classList.toggle('is-consent-locked', !allowed);
+      btn.setAttribute('aria-disabled', allowed ? 'false' : 'true');
+      if (allowed) {
+        if (lbl) lbl.classList.remove('is-error');
+        if (err) err.classList.add('hidden');
+      }
+    };
+
+    chk.addEventListener('change', sync);
+    btn.addEventListener('click', (ev) => {
+      if (btn.classList.contains('is-disabled')) {
+        ev.preventDefault();
+        return;
+      }
+      if (!chk.checked) {
+        ev.preventDefault();
+        if (lbl) lbl.classList.add('is-error');
+        if (err) err.classList.remove('hidden');
+        chk.focus();
+      }
+    });
+    sync();
+    return sync;
+  }
+
   function boot(pageHooks) {
     hooks = pageHooks || {};
     injectLangButtons();
@@ -1079,6 +1116,7 @@
     renderIdentityInline,
     initFloatingTooltips,
     initCursorInteractions,
+    bindAuthConsentGate,
     loadOverview,
     loadMe,
     reconnectEvents,

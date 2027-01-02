@@ -74,6 +74,7 @@ html {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   caret-color: var(--accent-mint);
+  overflow-x: clip;
 }
 
 html.co-i18n-lock body {
@@ -1188,4 +1189,61 @@ input, select, textarea {
     animation-iteration-count: 1 !important;
     transition-duration: 150ms !important;
   }
+}
+
+/* ================= 152-FZ MINIMAL SIGN-IN CONSENT ================= */
+.auth-consent-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 2px 2px 4px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--ink-body);
+  cursor: pointer;
+  text-wrap: pretty;
+  transition-property: color, background-color;
+  transition-duration: 150ms;
+  transition-timing-function: var(--ease-out);
+}
+
+.auth-consent-label:hover {
+  color: var(--ink-heading);
+}
+
+.auth-consent-label.is-error {
+  padding: 7px 10px;
+  background: rgba(242, 95, 92, 0.10);
+  box-shadow: inset 0 0 0 1px rgba(242, 95, 92, 0.65);
+}
+
+.auth-consent-input {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: #39d8b0;
+  cursor: pointer;
+}
+
+.auth-consent-error {
+  font-size: 12px;
+  line-height: 16px;
+  color: #ff9c9a;
+}
+
+.auth-gate-rules-note {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--ink-muted);
+  text-wrap: pretty;
+}
+
+.is-consent-locked {
+  opacity: 0.62;
+}
+
+.is-consent-locked:hover {
+  transform: none;
 }

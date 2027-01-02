@@ -22,7 +22,6 @@
   let toastTimer = null;
   const livePending = {
     reports: false,
-    alerts: false,
     bans: false,
     users: false,
     accounts: false,
@@ -273,10 +272,6 @@
       livePending.reports = false;
       tasks.push(api('/api/admin/reports').then(renderReports).catch(() => {}));
     }
-    if (livePending.alerts) {
-      livePending.alerts = false;
-      tasks.push(api('/api/admin/alerts').then(renderAlerts).catch(() => {}));
-    }
     if (livePending.bans) {
       livePending.bans = false;
       tasks.push(api('/api/admin/bans').then(renderBans).catch(() => {}));
@@ -365,9 +360,6 @@
         }
       } else if (evt.type === 'reports_changed') {
         livePending.reports = true;
-      } else if (evt.type === 'alerts_changed') {
-        livePending.alerts = true;
-        if (currentDetail) livePending.modal = true;
       } else if (evt.type === 'bans_changed') {
         livePending.bans = true;
         livePending.users = true;
@@ -863,6 +855,15 @@
     return `${days}д ${pad(hours)}ч ${pad(mins)}м ${pad(secs)}с`;
   }
 
+  function formatYmdRu(ymd) {
+    const n = Number(ymd || 0);
+    if (!n || n < 20000101) return null;
+    const y = Math.floor(n / 10000);
+    const m = Math.floor((n % 10000) / 100);
+    const d = n % 100;
+    return `${String(d).padStart(2, '0')}.${String(m).padStart(2, '0')}.${y}`;
+  }
+
   function updateRecapCountdownTick() {
     if (!recapStatusData) return;
     const srvNow = Date.now() + recapClockOffsetMs;
@@ -873,11 +874,15 @@
     const subEl = el('recapMonitorSub');
     if (!valEl) return;
 
+    const startedStr = formatYmdRu(recapStatusData.collection_started_ymd) || 'декабря 2026';
+    const combinedUsers = (recapStatusData.combined_stats && recapStatusData.combined_stats.unique_users)
+      ?? ((recapStatusData.stats_2027 && recapStatusData.stats_2027.unique_users) || 0);
+
     if (srvNow < startMs) {
-      if (lblEl) lblEl.textContent = 'Таймер запуска (МСК)';
+      if (lblEl) lblEl.textContent = 'Таймер старта 2027 (МСК)';
       valEl.textContent = formatCountdownParts(startMs - srvNow);
       if (subEl) {
-        subEl.textContent = 'Старт 01.01.2027 00:00 МСК · сейчас идёт фоновая обкатка сбора за 2026 год';
+        subEl.textContent = `Единый сбор уже идёт с ${startedStr} — предсбор декабря 2026 автоматически войдёт в итоги 2027`;
       }
     } else {
       if (!recapStatusData.is_active_2027 && !recapTriggeredRollover) {
@@ -890,8 +895,7 @@
         const pct = Math.min(100, Math.max(0, ((srvNow - startMs) / (endMs - startMs)) * 100));
         valEl.textContent = `День ${elapsedDays + 1} · ${pct.toFixed(1)}%`;
         if (subEl) {
-          const u27 = (recapStatusData.stats_2027 && recapStatusData.stats_2027.unique_users) || 0;
-          subEl.textContent = `Сбор 2027 активен (01.01.2027 — 01.01.2028 МСК) · учтено профилей: ${u27}`;
+          subEl.textContent = `Единый сбор с ${startedStr} по 31.12.2027 МСК · учтено профилей: ${combinedUsers}`;
         }
       } else {
         valEl.textContent = 'Год 2027 завершён';
@@ -916,15 +920,27 @@
     if (!data) return;
     recapStatusData = data;
     recapClockOffsetMs = Number(data.server_now_ms || Date.now()) - Date.now();
-    const active2027 = Boolean(data.is_active_2027);
+    const s26 = data.stats_2026 || {};
+    const s27 = data.stats_2027 || {};
+    const combined = data.combined_stats || s27;
 
-    fillRecapSlice('recap27', data.stats_2027 || {});
-    fillRecapSlice('recap26', data.stats_2026 || {});
+    fillRecapSlice('recapCombined', combined);
 
+    const startedStr = formatYmdRu(data.collection_started_ymd);
     const tag27 = el('recap2027StatusTag');
     if (tag27) {
-      tag27.textContent = active2027 ? 'Активен' : 'Ожидает 01.01';
-      tag27.className = active2027 ? 'tag tag-mint tabular' : 'tag tag-violet tabular';
+      tag27.textContent = startedStr ? `Активен · с ${startedStr}` : 'Активен';
+      tag27.className = 'tag tag-mint tabular';
+    }
+
+    const noteEl = el('recapCombinedNote');
+    if (noteEl) {
+      const m26 = Number(s26.total_minutes || 0);
+      const msg26 = Number(s26.total_messages || 0);
+      const m27 = Number(s27.total_minutes || 0);
+      const msg27 = Number(s27.total_messages || 0);
+      const prefix = startedStr ? `Старт сбора: ${startedStr}` : 'Единый сбор 2026–2027';
+      noteEl.textContent = `${prefix} · предсбор декабря 2026 (${m26} мин, ${msg26} сообщ.) + 2027 год (${m27} мин, ${msg27} сообщ.) объединены в общие итоги.`;
     }
 
     const dbMb = (Number(data.db_size_bytes || 0) / (1024 * 1024)).toFixed(2);
@@ -963,9 +979,8 @@
   async function loadAll() {
     const annSeq = ++annLoadSeq;
     try {
-      const [reports, alerts, bans, usersMeta, accountsMeta, anns, manualLinks, overview] = await Promise.all([
+      const [reports, bans, usersMeta, accountsMeta, anns, manualLinks, overview] = await Promise.all([
         api('/api/admin/reports'),
-        api('/api/admin/alerts'),
         api('/api/admin/bans'),
         api('/api/admin/users?page=' + usersPage + '&limit=' + USERS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('usersSortSelect').value || 'online') + '&q=' + encodeURIComponent((el('usersFilterInput').value || '').trim())),
         api('/api/admin/accounts?page=' + accountsPage + '&limit=' + ACCOUNTS_PAGE_SIZE + '&sort=' + encodeURIComponent(el('accountsSortSelect').value || 'last_login') + '&q=' + encodeURIComponent((el('accountsFilterInput').value || '').trim())),
@@ -976,7 +991,6 @@
       showAuthed(true);
       if (overview && overview.analytics) renderRecapAnalytics(overview.analytics);
       renderReports(reports);
-      renderAlerts(alerts);
       renderBans(bans);
       if (annSeq === annLoadSeq) renderAnnouncements(anns);
       renderManualLinks(manualLinks);
@@ -1252,78 +1266,6 @@
       card.appendChild(actions);
 
       root.appendChild(card);
-    }
-  }
-
-  function alertMeta(alertType) {
-    switch (alertType) {
-      case 'hwid_change': return ['Смена диска (HWID)', 'alert-badge alert-hwid'];
-      case 'ip_change': return ['Смена IP', 'alert-badge alert-ip'];
-      case 'multi_account': return ['Мультиаккаунт', 'alert-badge alert-multi'];
-      case 'verified_claim_attempt': return ['Подмена ID', 'alert-badge alert-spoof'];
-      default: return [alertType, 'alert-badge alert-multi'];
-    }
-  }
-
-  function buildAlertCard(a, compact) {
-    const card = mk('div', { className: 'subcard' });
-    const top = mk('div', { className: 'row between' });
-    const left = mk('div', { className: 'row' });
-    const [badgeText, badgeClass] = alertMeta(a.alert_type);
-    left.appendChild(mk('span', { className: badgeClass }, badgeText));
-    left.appendChild(mk('strong', null, a.display_name + ' (@' + a.username + ')'));
-    top.appendChild(left);
-    top.appendChild(mk('span', { className: 'muted' }, 'ID: ' + (a.external_user_id || '—') + ' • ' + fmtTime(a.created_at)));
-    card.appendChild(top);
-
-    const diff = mk('div', { className: 'diff-box' });
-    diff.appendChild(mk('div', null, a.details));
-    if (a.alert_type !== 'multi_account' && (a.old_value || a.new_value)) {
-      diff.appendChild(mk('div', { className: 'muted' }, 'Было: ' + (a.old_value || '—') + '  →  Стало: ' + (a.new_value || '—')));
-    }
-    if (a.related_accounts && a.related_accounts.length) {
-      diff.appendChild(mk('div', { className: 'muted' }, 'Связанные аккаунты: ' + a.related_accounts.join(', ')));
-    }
-    card.appendChild(diff);
-
-    if (a.status === 'open') {
-      const actions = mk('div', { className: 'row' });
-      const btnApprove = mk('button', { className: 'ok sm', type: 'button' }, 'Одобрить');
-      btnApprove.addEventListener('click', () => actAlert(a.id, 'approve'));
-      actions.appendChild(btnApprove);
-
-      const btnIgnore = mk('button', { className: 'sm', type: 'button' }, 'Игнорировать');
-      btnIgnore.addEventListener('click', () => actAlert(a.id, 'ignore'));
-      actions.appendChild(btnIgnore);
-
-      if (a.new_hwid_hash || a.new_ip_hash) {
-        const btnBlock = mk('button', { className: 'danger sm', type: 'button' }, 'Заблокировать устройство');
-        btnBlock.addEventListener('click', () => actAlert(a.id, 'block-device'));
-        actions.appendChild(btnBlock);
-      }
-
-      if (!compact) {
-        const btnProf = mk('button', { className: 'sm', type: 'button' }, 'Профиль');
-        btnProf.addEventListener('click', () => openUserModal(a.external_user_id || a.user_id));
-        actions.appendChild(btnProf);
-      }
-      card.appendChild(actions);
-    } else {
-      card.appendChild(mk('div', { className: 'muted' }, 'Статус: ' + a.status));
-    }
-    return card;
-  }
-
-  function renderAlerts(list) {
-    el('alertCount').textContent = String(list.length);
-    const root = el('alerts');
-    clearNode(root);
-    if (!list.length) {
-      root.appendChild(mk('div', { className: 'subcard muted' }, 'Подозрительных смен HWID нет.'));
-      return;
-    }
-    for (const a of list) {
-      root.appendChild(buildAlertCard(a, false));
     }
   }
 
@@ -1672,16 +1614,6 @@
         }
       }
     }
-
-    const alList = el('modalAlertsList');
-    clearNode(alList);
-    if (!d.open_alerts || !d.open_alerts.length) {
-      alList.appendChild(mk('div', { className: 'muted' }, 'Событий смены HWID нет'));
-    } else {
-      for (const a of d.open_alerts) {
-        alList.appendChild(buildAlertCard(a, true));
-      }
-    }
   }
 
   async function refreshModalIfOpen(preserveInputs) {
@@ -1907,15 +1839,6 @@
   async function revokeBan(id) {
     try {
       await api('/api/admin/bans/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
-      await loadAll();
-      await refreshModalIfOpen();
-    } catch (e) { setStatus('Ошибка: ' + e.message, true); }
-  }
-
-  async function actAlert(id, action) {
-    try {
-      await api('/api/admin/alerts/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
-      setStatus('Действие выполнено (' + action + ')');
       await loadAll();
       await refreshModalIfOpen();
     } catch (e) { setStatus('Ошибка: ' + e.message, true); }

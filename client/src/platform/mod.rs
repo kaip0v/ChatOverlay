@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleChat,
+    ShowOverlay,
     OpenSettings,
+    EnterIdle,
     OpenLog,
     Quit,
 }
@@ -90,6 +92,50 @@ pub fn is_safe_external_url(url: &str) -> bool {
 pub fn open_log_file_with_system_viewer(path: &Path) {
     imp::open_log_file_with_system_viewer(path);
 }
+
+#[cfg(target_os = "windows")]
+pub fn notify_existing_instance_if_running(open_settings: bool, wake_idle: bool) -> bool {
+    imp::notify_existing_instance_if_running(open_settings, wake_idle)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn notify_existing_instance_if_running(_open_settings: bool, _wake_idle: bool) -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_game_process_running_standalone(target_exe: &str) -> bool {
+    imp::is_game_process_running_standalone(target_exe)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_game_process_running_standalone(_target_exe: &str) -> bool {
+    true
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_idle_tray_until_wake(target_exe: &str) {
+    imp::run_idle_tray_until_wake(target_exe);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn run_idle_tray_until_wake(_target_exe: &str) {}
+
+#[cfg(target_os = "windows")]
+pub fn spawn_idle_handoff() {
+    imp::spawn_idle_handoff();
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn spawn_idle_handoff() {}
+
+#[cfg(target_os = "windows")]
+pub fn ensure_autostart_cmd_up_to_date() {
+    imp::ensure_autostart_cmd_up_to_date();
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_autostart_cmd_up_to_date() {}
 
 #[cfg(test)]
 mod tests {

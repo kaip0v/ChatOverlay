@@ -1028,8 +1028,13 @@
 
   selectedProfileUserId = localStorage.getItem('co_active_profile') || '';
 
+  CO.bindAuthConsentGate('btnSessionsGoogleLogin', 'authConsentCheck', 'authConsentLabel', 'authConsentError');
   CO.boot({
     onMe: (me) => {
+      const btnGoogle = el('btnSessionsGoogleLogin');
+      if (btnGoogle) {
+        btnGoogle.classList.toggle('is-disabled', Boolean(me && me.google_enabled === false));
+      }
       if (me && me.authenticated) {
         linkedProfiles = me.profiles || [];
         showAuthed(true);

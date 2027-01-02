@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "chatoverlay-client"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "base64 0.22.1",
  "chatoverlay-shared",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "chatoverlay-server"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "argon2",
  "axum",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "chatoverlay-shared"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "rmp-serde",
  "serde",

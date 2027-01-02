@@ -4,6 +4,23 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>ChatOverlay — Портативный чат-оверлей для Windows и macOS</title>
+  <meta name="description" content="Портативный чат-оверлей для Windows и macOS поверх Roblox — без инжекта и чтения памяти игры, с веб-чатом и RP-режимом." />
+  <meta name="theme-color" content="#0D0E12" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="ChatOverlay" />
+  <meta property="og:locale" content="ru_RU" />
+  <meta property="og:title" content="ChatOverlay — Портативный чат-оверлей для Windows и macOS" />
+  <meta property="og:description" content="Портативный чат-оверлей поверх Roblox без инжекта и чтения памяти: чат вашего сервера, личные сообщения, RP-режим и веб-доступ." />
+  <meta property="og:url" content="{{OG_BASE_URL}}/" />
+  <meta property="og:image" content="{{OG_BASE_URL}}/og/home.png?v=0.1.17" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="ChatOverlay — превью игрового чат-оверлея поверх Roblox" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="ChatOverlay — Портативный чат-оверлей для Windows и macOS" />
+  <meta name="twitter:description" content="Портативный чат-оверлей поверх Roblox без инжекта и чтения памяти: чат сервера, ЛС, RP-режим и веб-чат." />
+  <meta name="twitter:image" content="{{OG_BASE_URL}}/og/home.png?v=0.1.17" />
   <link rel="icon" href="/favicon.ico?v=0.1.8-app" sizes="any" />
   <link rel="icon" href="/logo.svg?v=0.1.8-app" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=0.1.8-app" />
@@ -96,97 +113,164 @@
       <!-- AUTHENTIC OVERLAY LIVE PREVIEW -->
       <section class="preview-section" id="preview" aria-label="Интерактивное превью реального оверлея ChatOverlay">
         <div class="preview-frame" id="previewFrame">
-          <div class="preview-bg-wrap" id="previewBgWrap">
-            <img
-              src="/scene-voxel.svg"
-              alt="Игровая сцена за прозрачным чат-оверлеем"
-              class="preview-bg-img"
-            />
-          </div>
-          <div class="preview-vignette" aria-hidden="true"></div>
-
-          <div class="preview-hint-pill">
-            <span class="preview-hint-dot" aria-hidden="true"></span>
-            <span data-i18n="home.preview_hint">Реальный вид оверлея · попробуйте написать, /me или ⚙</span>
-          </div>
-
-          <!-- Real ChatOverlay Client Widget -->
-          <div class="real-overlay-wrap" id="realOverlayWrap">
-            <!-- Top Context Capsule [ 💬• | ⚙ ] -->
-            <div class="real-capsule-row">
-              <div class="real-capsule">
-                <button type="button" class="real-cap-btn is-active" id="previewChatBtn" aria-label="Чат" title="Чат">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
-                  </svg>
-                  <span class="real-cap-dot" aria-hidden="true"></span>
-                </button>
-                <button type="button" class="real-cap-btn" id="previewSettingsBtn" aria-label="Настройки ChatOverlay" title="Настройки ChatOverlay">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="12" cy="12" r="3"/>
-                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-                  </svg>
-                </button>
-              </div>
-            </div>
-
-            <!-- Chat Window (Frameless rgba(15,16,20,0.72) matching egui overlay) -->
-            <div class="real-chat-view" id="realChatView">
-              <div class="real-chat-window" id="realChatWindow">
-                <div class="real-tabs" role="tablist" aria-label="Вкладки чата">
-                  <button type="button" class="real-tab is-active" role="tab" aria-selected="true" data-tab="general" data-i18n="home.tab_general">Общий</button>
-                  <button type="button" class="real-tab is-dm" id="previewDmTab" role="tab" aria-selected="false" data-tab="dm">@Nikita</button>
-                </div>
-                <div class="real-messages" id="chatMessages" aria-live="polite"></div>
-                <div class="real-typing" id="chatTyping">Nikita печатает...</div>
+          <div class="preview-stage-inner" id="previewStageInner">
+            <!-- 2560x1440 calibrated 1:1 coordinate layer matching ChatOverlay client layout -->
+            <div class="preview-stage-2k" id="previewStage2k">
+              <div class="preview-bg-wrap" id="previewBgWrap">
+                <img
+                  src="/preview-game-2k.webp"
+                  width="1280"
+                  height="720"
+                  alt="Игровая сцена за прозрачным чат-оверлеем"
+                  class="preview-bg-img"
+                />
               </div>
 
-              <!-- Separate Input Bar (5px below chat window) -->
-              <form class="real-input-bar" id="chatForm">
-                <input type="text" class="real-input" id="chatInput" maxlength="256" placeholder="Написать в чат... (/me, // OOC, @ник)" data-i18n-ph="home.input_ph" autocomplete="off" />
-                <span class="real-counter tabular" id="previewCounter">0</span>
-                <button type="submit" class="real-send-btn" aria-label="Отправить сообщение" title="Отправить">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
-                  </svg>
-                </button>
-              </form>
-            </div>
+              <!-- Authentic single topbar toggle pill at (172, 12), 46x44 -->
+              <button
+                type="button"
+                class="real-topbar-pill is-open"
+                id="previewToggleBtn"
+                aria-expanded="true"
+                aria-label="Закрыть чат"
+              >
+                <span class="real-topbar-hover-ring" aria-hidden="true"></span>
+                <svg class="real-bubble-svg" width="21" height="19" viewBox="0 0 22 20" fill="none" aria-hidden="true">
+                  <rect x="2" y="3" width="16" height="11.5" rx="2.8" stroke="currentColor" stroke-width="1.9"/>
+                  <polygon points="4.8,14.2 3.6,18 8.4,14.2" fill="currentColor"/>
+                  <line x1="5.6" y1="7.3" x2="14.4" y2="7.3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+                  <line x1="5.6" y1="10.4" x2="12.5" y2="10.4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+                </svg>
+                <span class="real-topbar-dot" id="previewTopbarDot" aria-hidden="true"></span>
+                <span class="real-topbar-tip" id="previewToggleTip" role="tooltip">Закрыть чат</span>
+              </button>
 
-            <!-- Real Settings Window (aligned width/height, frameless dark cards) -->
-            <div class="real-settings-window hidden" id="chatSettingsView">
-              <div class="real-settings-head">
-                <span class="real-settings-title" data-i18n="home.settings_title">Настройки ChatOverlay</span>
-                <div class="real-settings-right tabular">
-                  <span><span data-i18n="home.on_server">На сервере:</span> <strong id="previewServerCount">14</strong></span>
-                  <button type="button" class="real-close-btn" id="previewSettingsBackBtn" aria-label="Закрыть настройки">×</button>
-                </div>
-              </div>
+              <!-- Real ChatOverlay Client Widget at (8, 62), width 474px -->
+              <div class="real-overlay-wrap" id="realOverlayWrap">
+                <!-- Chat Window (Frameless rgba(15,16,20,0.72) matching egui overlay) -->
+                <div class="real-chat-view" id="realChatView">
+                  <div class="real-chat-window" id="realChatWindow">
+                    <!-- Floating top-right corner controls matching dots_pos (right-8, top+7) -->
+                    <div class="real-corner-controls" id="previewCornerControls">
+                      <div class="real-corner-pill hidden" id="previewCornerPill" role="status"></div>
+                      <button
+                        type="button"
+                        class="real-corner-dots"
+                        id="previewCornerBtn"
+                        aria-haspopup="true"
+                        aria-expanded="false"
+                        aria-label="Чаты и настройки"
+                      >
+                        <span class="real-dot-glyph" aria-hidden="true"></span>
+                        <span class="real-dot-glyph" aria-hidden="true"></span>
+                        <span class="real-dot-glyph" aria-hidden="true"></span>
+                      </button>
+                    </div>
 
-              <div class="real-setting-card">
-                <div class="real-setting-row-between">
-                  <span class="real-setting-card-title" data-i18n="home.profile_card">Профиль в чате</span>
-                  <span class="real-setting-meta tabular" id="previewSettingsRobloxId">Roblox ID: —</span>
-                </div>
-                <div class="real-setting-profile-line" id="previewSettingsProfileLine"></div>
-                <div class="real-setting-checks-row" id="previewSettingsChecksRow">
-                  <span class="real-check-chip muted" id="previewSettingsHintChip" data-i18n="home.profile_hint">Привязка к сайту — в одну кнопку</span>
-                </div>
-              </div>
+                    <!-- Corner dropdown popup (matching corner_menu_popup: 272px, 10px radius) -->
+                    <div class="real-corner-menu hidden" id="previewCornerMenu" role="menu" aria-label="Меню чата">
+                      <button type="button" class="real-menu-item real-menu-settings" id="previewSettingsBtn" role="menuitem">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <circle cx="12" cy="12" r="3"/>
+                          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+                        </svg>
+                        <span id="previewMenuSettingsLabel">Настройки</span>
+                      </button>
 
-              <div class="real-setting-card">
-                <div class="real-setting-card-title" data-i18n="home.behavior_card">Поведение и внешний вид</div>
-                <div class="real-setting-list">
-                  <div data-i18n="home.b1">✓ Действия в чате (*текст*, /me, /b)</div>
-                  <div data-i18n="home.b2">✓ Открывать ввод по / или по клику на строку</div>
-                  <div data-i18n="home.b3">✓ Прозрачность и прокликивание поверх окна игры</div>
-                  <div class="real-scale-row tabular">
-                    <span data-i18n="home.text_size">Размер текста:</span>
-                    <span class="real-scale-pill">1.00x</span>
+                      <div class="real-menu-section-lbl" id="previewMenuServerLbl">СЕРВЕР</div>
+                      <button
+                        type="button"
+                        class="real-menu-item real-tab is-active"
+                        id="previewTabGeneral"
+                        role="menuitemradio"
+                        aria-checked="true"
+                        data-tab="general"
+                      >
+                        <span id="previewMenuGeneralLabel" data-i18n="home.tab_general">Общий</span>
+                        <span class="real-menu-online-badge tabular" id="previewMenuOnlineBadge">14 онл.</span>
+                      </button>
+
+                      <div class="real-menu-section-lbl" id="previewMenuDmLbl">ЛИЧНЫЕ (1)</div>
+                      <button
+                        type="button"
+                        class="real-menu-item real-tab is-dm"
+                        id="previewDmTab"
+                        role="menuitemradio"
+                        aria-checked="false"
+                        data-tab="dm"
+                      >
+                        <span class="real-dm-dot" aria-hidden="true"></span>
+                        <span class="real-dm-name" id="previewDmName">@Nikita</span>
+                      </button>
+                    </div>
+
+                    <div class="real-messages" id="chatMessages" aria-live="polite"></div>
+                    <div class="real-typing" id="chatTyping">Nikita печатает...</div>
+                  </div>
+
+                  <!-- Separate Input Bar (5px below chat window, 40px tall) -->
+                  <form class="real-input-bar" id="chatForm">
+                    <input
+                      type="text"
+                      class="real-input"
+                      id="chatInput"
+                      maxlength="256"
+                      placeholder="Написать в чат... (/me, // OOC, @ник)"
+                      data-i18n-ph="home.input_ph"
+                      autocomplete="off"
+                    />
+                    <span class="real-counter tabular is-empty" id="previewCounter">0</span>
+                    <button type="submit" class="real-send-btn" aria-label="Отправить сообщение" title="Отправить">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
+                      </svg>
+                    </button>
+                  </form>
+                </div>
+
+                <!-- Real Settings Window (474x376 matching ModalPanel::Settings) -->
+                <div class="real-settings-window hidden" id="chatSettingsView">
+                  <div class="real-settings-head">
+                    <span class="real-settings-title" data-i18n="home.settings_title">Настройки ChatOverlay</span>
+                    <div class="real-settings-right tabular">
+                      <span><span data-i18n="home.on_server">На сервере:</span> <strong id="previewServerCount">14</strong></span>
+                      <button type="button" class="real-close-btn" id="previewSettingsBackBtn" aria-label="Закрыть настройки">×</button>
+                    </div>
+                  </div>
+
+                  <div class="real-setting-card">
+                    <div class="real-setting-row-between">
+                      <span class="real-setting-card-title" data-i18n="home.profile_card">Профиль в чате</span>
+                      <span class="real-setting-meta tabular" id="previewSettingsRobloxId">Roblox ID: —</span>
+                    </div>
+                    <div class="real-setting-profile-line" id="previewSettingsProfileLine"></div>
+                    <div class="real-setting-checks-row" id="previewSettingsChecksRow">
+                      <span class="real-check-chip muted" id="previewSettingsHintChip" data-i18n="home.profile_hint">Привязка к сайту — в одну кнопку</span>
+                    </div>
+                  </div>
+
+                  <div class="real-setting-card">
+                    <div class="real-setting-card-title" data-i18n="home.behavior_card">Поведение и внешний вид</div>
+                    <div class="real-setting-list">
+                      <div data-i18n="home.b1">✓ Действия в чате (*текст*, /me, /b)</div>
+                      <div data-i18n="home.b2">✓ Открывать ввод по / или по клику на строку</div>
+                      <div data-i18n="home.b3">✓ Прозрачность и прокликивание поверх окна игры</div>
+                      <div class="real-scale-row tabular">
+                        <span data-i18n="home.text_size">Размер текста:</span>
+                        <span class="real-scale-pill">1.00x</span>
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
+
+            <div class="preview-click-ripple" id="previewClickRipple" aria-hidden="true"></div>
+          </div>
+
+          <div class="preview-hint-pill">
+            <span class="preview-hint-dot" aria-hidden="true"></span>
+            <span data-i18n="home.preview_hint">Реальный вид оверлея · попробуйте написать, /me или ⚙</span>
           </div>
 
           <button type="button" class="mode-toggle-btn" id="modeToggleBtn" aria-pressed="false">
@@ -277,40 +361,6 @@
             <p class="step-desc" data-i18n-html="home.step3_html">Когда вы не печатаете, фон чата затухает, а клики мыши проходят насквозь в игру. Нажмите <code>/</code> или кликните по строке ввода, чтобы написать.</p>
           </article>
         </div>
-
-        <aside class="smartscreen-note launch-guide-card" id="launchGuideCard">
-          <div class="launch-guide-top">
-            <div class="launch-guide-head">
-              <div class="smartscreen-icon" aria-hidden="true">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-                </svg>
-              </div>
-              <span class="launch-guide-title" data-i18n="home.guide_title">Памятка первого запуска</span>
-            </div>
-            <div class="launch-guide-tabs" role="tablist" aria-label="Памятка по платформам">
-              <button type="button" class="launch-guide-tab is-active" id="guideTabWin" role="tab" aria-selected="true" data-guide-os="windows">Windows</button>
-              <button type="button" class="launch-guide-tab" id="guideTabMac" role="tab" aria-selected="false" data-guide-os="macos">macOS</button>
-            </div>
-          </div>
-
-          <div class="launch-guide-body" id="guideBodyWin" data-i18n-html="home.smartscreen_html">
-            <strong>Windows SmartScreen</strong> может показать предупреждение при первом запуске — это обычная реакция системы на программы без платного сертификата Microsoft.
-            <span class="smartscreen-action">Нажмите «Подробнее» → «Выполнить в любом случае»</span> или изучите проект на <a href="https://github.com/kaip0v/ChatOverlay" class="inline-link" target="_blank" rel="noopener noreferrer">GitHub</a>.
-          </div>
-
-          <div class="launch-guide-body hidden" id="guideBodyMac">
-            <ol class="guide-steps-list">
-              <li data-i18n-html="home.mac_step1_html">Откройте <code>.dmg</code> и перетащите <strong>ChatOverlay.app</strong> в папку <strong>«Программы» (Applications)</strong>.</li>
-              <li data-i18n-html="home.mac_step2_html">При первом запуске нажмите <strong>Control + клик (ПКМ) → «Открыть»</strong>. Если macOS предупредит о разработчике или повреждении файла, выполните в Терминале:</li>
-            </ol>
-            <div class="cmd-copy-row">
-              <code class="cmd-copy-code">xattr -cr /Applications/ChatOverlay.app</code>
-              <button type="button" class="btn-copy-cmd" id="btnCopyGuideMacCmd" data-i18n="cab.copy">Копировать</button>
-            </div>
-            <p class="guide-perm-note" data-i18n-html="home.mac_step3_html">Для работы поверх игры включите ChatOverlay в <strong>Системные настройки → Конфиденциальность и безопасность → «Универсальный доступ»</strong> и <strong>«Мониторинг ввода»</strong> (для клавиши <code>/</code>). Если Roblox открыт на весь экран в отдельном Space, переключите его в оконный / borderless режим.</p>
-          </div>
-        </aside>
       </section>
 
       <!-- PRIVACY -->
@@ -404,7 +454,7 @@
           <div>
             <div class="dl-modal-title-row">
               <h2 class="dl-modal-title" id="dlModalTitle" data-i18n="home.modal_title">Скачать ChatOverlay</h2>
-              <span class="tag tag-mint tabular" id="dlModalVersion">v0.1.16</span>
+              <span class="tag tag-mint tabular" id="dlModalVersion">v0.1.17</span>
             </div>
             <p class="dl-modal-sub" id="dlModalSubtitle" data-i18n="home.modal_sub">Выберите вашу операционную систему или скачайте готовую сборку</p>
           </div>
@@ -434,7 +484,7 @@
         <!-- WINDOWS PANEL -->
         <div id="dlPanelWindows" class="dl-os-panel is-visible">
           <div class="dl-spec-row tabular">
-            <span class="dl-spec-main" data-i18n="home.win_spec">Windows 10 / 11 (x64) · Portable без установки</span>
+            <span class="dl-spec-main" data-i18n="home.win_spec">Windows 10 / 11 · Без установки</span>
             <span class="dl-spec-size" id="dlWinSize">—</span>
           </div>
 
@@ -459,7 +509,7 @@
         <!-- MACOS PANEL -->
         <div id="dlPanelMacos" class="dl-os-panel is-hidden" aria-hidden="true">
           <div class="dl-spec-row tabular">
-            <span class="dl-spec-main" data-i18n="home.mac_spec">macOS 12+ · Universal (Apple Silicon M1–M4 и Intel)</span>
+            <span class="dl-spec-main" data-i18n="home.mac_spec">macOS · Готовое приложение</span>
             <span class="dl-spec-size" id="dlMacSize">.dmg</span>
           </div>
 
